@@ -1,9 +1,12 @@
 package org.kysecurity.notes.core
 
+import java.security.AlgorithmParameters
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.security.interfaces.ECPublicKey
 import java.security.interfaces.RSAPublicKey
+import java.security.spec.MGF1ParameterSpec
+import java.security.spec.PSSParameterSpec
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
@@ -51,9 +54,25 @@ object CertFloor {
     }
 
     private fun checkDigest(cert: X509Certificate) {
-        if (!SHA2_OR_BETTER.containsMatchIn(cert.sigAlgName.uppercase())) {
-            refuse(cert, "a ${cert.sigAlgName} signature")
+        val name = cert.sigAlgName.uppercase()
+        if (SHA2_OR_BETTER.containsMatchIn(name)) return
+        if (name == "RSASSA-PSS" || cert.sigAlgOID == "1.2.840.113549.1.1.10") {
+            val encoded = cert.sigAlgParams ?: refuse(cert, "an RSASSA-PSS signature without parameters (defaults to SHA-1)")
+            val spec = try {
+                AlgorithmParameters.getInstance("RSASSA-PSS").run {
+                    init(encoded)
+                    getParameterSpec(PSSParameterSpec::class.java)
+                }
+            } catch (_: Exception) {
+                refuse(cert, "an RSASSA-PSS signature with unreadable parameters")
+            }
+            val digestOk = SHA2_OR_BETTER.containsMatchIn(spec.digestAlgorithm.uppercase())
+            val mgfSpec = spec.mgfParameters as? MGF1ParameterSpec
+            val mgfOk = mgfSpec != null && SHA2_OR_BETTER.containsMatchIn(mgfSpec.digestAlgorithm.uppercase())
+            if (digestOk && mgfOk) return
+            refuse(cert, "an RSASSA-PSS signature with digest ${spec.digestAlgorithm}")
         }
+        refuse(cert, "a ${cert.sigAlgName} signature")
     }
 
     private fun refuse(cert: X509Certificate, what: String): Nothing =
