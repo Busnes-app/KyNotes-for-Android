@@ -42,7 +42,7 @@ class EncryptedNoteCache(context: Context) {
             }
             if (json.optString("userId") != userId) return null
             val snapshots = parseSnapshots(json.optJSONArray("snapshots") ?: JSONArray())
-            val trust = parseTrust(json.optJSONObject("trust") ?: JSONObject())
+            val trust = parseTrust(json.optJSONObject("trust") ?: JSONObject(), userId)
             val pending = parsePending(json.optJSONArray("pendingEdits") ?: JSONArray())
             CachedWorkspace(snapshots = snapshots, trust = trust, pendingEdits = pending)
         } catch (_: Exception) {
@@ -211,12 +211,16 @@ class EncryptedNoteCache(context: Context) {
     private fun serializeTrust(trust: TrustState): JSONObject = JSONObject().apply {
         val containers = JSONObject()
         for ((cid, f) in trust.containers) {
+            val stewardsArr = JSONArray()
+            for (uid in f.authorizedStewards) stewardsArr.put(uid)
             containers.put(
                 cid,
                 JSONObject()
                     .put("keyGeneration", f.keyGeneration)
                     .put("sharedGeneration", f.sharedGeneration)
-                    .put("migratedV2", f.migratedV2),
+                    .put("migratedV2", f.migratedV2)
+                    .put("stewardsEstablished", f.stewardsEstablished)
+                    .put("authorizedStewards", stewardsArr),
             )
         }
         val pins = JSONObject()
@@ -225,7 +229,7 @@ class EncryptedNoteCache(context: Context) {
         put("pinnedStewards", pins)
     }
 
-    private fun parseTrust(obj: JSONObject): TrustState {
+    private fun parseTrust(obj: JSONObject, userId: String): TrustState {
         val containers = LinkedHashMap<String, ContainerTrustFloor>()
         val cObj = obj.optJSONObject("containers")
         if (cObj != null) {
@@ -233,10 +237,30 @@ class EncryptedNoteCache(context: Context) {
             while (keys.hasNext()) {
                 val cid = keys.next()
                 val f = cObj.getJSONObject(cid)
+                val keyGen = f.optLong("keyGeneration", 0)
+                val established = if (f.has("stewardsEstablished")) {
+                    f.optBoolean("stewardsEstablished", true)
+                } else {
+                    // Fail closed when upgrading cached containers created before steward tracking.
+                    keyGen > 0L
+                }
+                val stewards = LinkedHashSet<String>()
+                val arr = f.optJSONArray("authorizedStewards")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i, "")
+                        if (s.isNotBlank()) stewards.add(s)
+                    }
+                }
+                if (established && stewards.isEmpty() && userId.isNotBlank()) {
+                    stewards.add(userId)
+                }
                 containers[cid] = ContainerTrustFloor(
-                    keyGeneration = f.optLong("keyGeneration", 0),
+                    keyGeneration = keyGen,
                     sharedGeneration = f.optLong("sharedGeneration", 0),
                     migratedV2 = f.optBoolean("migratedV2", false),
+                    stewardsEstablished = established,
+                    authorizedStewards = stewards.toSet(),
                 )
             }
         }

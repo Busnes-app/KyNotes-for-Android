@@ -1,0 +1,329 @@
+package org.kysecurity.notes.core
+
+import com.sun.net.httpserver.HttpServer
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.security.GeneralSecurityException
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+class NotesSyncEngineSecurityTest {
+    private lateinit var server: HttpServer
+    private lateinit var origin: String
+    private val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
+    private val client = NotesClient(api)
+    private val rng = SecureRandom()
+    private val b64 = Base64.getEncoder()
+
+    @Before
+    fun start() {
+        server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        origin = "http://127.0.0.1:${server.address.port}"
+    }
+
+    @After
+    fun stop() {
+        server.stop(0)
+    }
+
+    @Test
+    fun establishedNotebookRefusesUnauthorizedStewardAndBlocksPageUpload() {
+        val orgId = "org_test_01"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val rogueUserId = Ids.mint("usr", rng)
+        val rogueDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val pageId = Ids.mint("obj", rng)
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val rogueIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val aliceKeyGen1 = ByteArray(32).also { rng.nextBytes(it) }
+        val rogueKeyGen2 = ByteArray(32).also { rng.nextBytes(it) }
+
+        val aliceEnvGen1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = aliceKeyGen1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        val rogueEnvGen2 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = rogueKeyGen2,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 2L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = rogueIdentity.privateKey,
+            senderDeviceId = rogueDeviceId,
+        )
+        val metaGen1 = NoteCrypto.sealContent(
+            contentKey = aliceKeyGen1,
+            containerId = containerId,
+            boundId = containerId,
+            kind = ContentKind.CONTAINER_META,
+            plaintext = """{"name":"Private Journal","objects":2}""".toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+        val pageGen1 = NoteCrypto.sealContent(
+            contentKey = aliceKeyGen1,
+            containerId = containerId,
+            boundId = pageId,
+            kind = ContentKind.OBJECT,
+            plaintext = PayloadCodec.serialize(
+                ObjectPayload.Page(
+                    title = "Secret",
+                    body = NoteDocument.empty().toWireJson(),
+                    section = null,
+                    order = "a0",
+                    level = 0,
+                    legacy = emptyMap(),
+                ),
+            ).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+
+        val attackPhase = AtomicReference(false)
+        val objectUploads = AtomicInteger(0)
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            val body: ByteArray
+            var status = 200
+            var contentType = "application/json"
+
+            when {
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val gen = if (attackPhase.get()) 2L else 1L
+                    body = JSONArray().put(
+                        JSONObject()
+                            .put("id", containerId)
+                            .put("kind", "workbook")
+                            .put("metaCiphertext", b64.encodeToString(metaGen1))
+                            .put("metaVersion", 1L)
+                            .put("changeSeq", 1L)
+                            .put("keyGeneration", gen)
+                            .put("sharedGeneration", gen),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> {
+                    val arr = JSONArray().put(
+                        JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true),
+                    )
+                    if (attackPhase.get()) {
+                        arr.put(
+                            JSONObject().put("userId", rogueUserId).put("username", "rogue").put("role", "owner").put("approved", true),
+                        )
+                    }
+                    body = arr.toString().toByteArray(StandardCharsets.UTF_8)
+                }
+                method == "GET" && path == "/api/v1/users/$rogueUserId/identity" -> {
+                    body = JSONObject()
+                        .put("deviceId", rogueDeviceId)
+                        .put("orgId", orgId)
+                        .put("publicKey", b64.encodeToString(rogueIdentity.publicKey))
+                        .put("wrapAlg", "aes-256-gcm")
+                        .toString()
+                        .toByteArray(StandardCharsets.UTF_8)
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> {
+                    val arr = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(aliceEnvGen1)),
+                    )
+                    if (attackPhase.get()) {
+                        arr.put(
+                            JSONObject()
+                                .put("id", "env_2")
+                                .put("deviceId", aliceDeviceId)
+                                .put("keyGeneration", 2L)
+                                .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                                .put("envelope", b64.encodeToString(rogueEnvGen2)),
+                        )
+                    }
+                    body = arr.toString().toByteArray(StandardCharsets.UTF_8)
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/changes" -> {
+                    body = JSONObject()
+                        .put(
+                            "changes",
+                            JSONArray().put(
+                                JSONObject().put("id", pageId).put("kind", "object").put("changeSeq", 1L).put("deleted", false),
+                            ),
+                        )
+                        .put("nextCursor", "1")
+                        .put("hasMore", false)
+                        .toString()
+                        .toByteArray(StandardCharsets.UTF_8)
+                }
+                method == "GET" && path == "/api/v1/objects/$pageId" -> {
+                    contentType = "application/octet-stream"
+                    ex.responseHeaders.add("X-Kynotes-Version", "1")
+                    ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
+                    ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-03T00:00:00Z")
+                    body = pageGen1
+                }
+                method == "PUT" && path == "/api/v1/objects/$pageId" -> {
+                    objectUploads.incrementAndGet()
+                    body = JSONObject().put("version", 2L).put("commitReceipt", "rcpt").toString().toByteArray(StandardCharsets.UTF_8)
+                }
+                else -> {
+                    status = 404
+                    body = """{"error":"not_found"}""".toByteArray(StandardCharsets.UTF_8)
+                }
+            }
+            ex.responseHeaders.add("Content-Type", contentType)
+            ex.sendResponseHeaders(status, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        val trust = TrustState()
+
+        // Step 1: Establish the notebook legitimately with only Alice as steward.
+        val cachedPage: NotePage
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, trust, rng).use { initialEngine ->
+            val synced = initialEngine.syncAll(creds)
+            assertEquals(1, synced.size)
+            assertEquals(1, synced[0].pages.size)
+            cachedPage = synced[0].pages[0]
+            val floor = requireNotNull(trust.containers[containerId])
+            assertTrue(floor.stewardsEstablished)
+            assertEquals(setOf(aliceUserId), floor.authorizedStewards)
+        }
+
+        // Step 2: Compromised server injects an unauthorized steward and rotates to gen 2.
+        attackPhase.set(true)
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, trust, rng).use { reopenedEngine ->
+            // Sync observes gen 2 floor, but refuses the unauthorized steward's envelope.
+            reopenedEngine.syncAll(creds)
+            assertThrows(GeneralSecurityException::class.java) {
+                reopenedEngine.savePage(
+                    creds,
+                    containerId,
+                    cachedPage.copy(title = "Edited confidential note"),
+                )
+            }
+            assertEquals("Unauthorized steward must never trigger an object upload", 0, objectUploads.get())
+
+            // Step 3: Explicit user approval of the steward allows gen 2 writes.
+            reopenedEngine.approveSteward(containerId, rogueUserId, b64.encodeToString(rogueIdentity.publicKey))
+            val saved = reopenedEngine.savePage(
+                creds,
+                containerId,
+                cachedPage.copy(title = "Approved steward edit"),
+            )
+            assertTrue(saved is PageSaveOutcome.Saved)
+            assertEquals(1, objectUploads.get())
+        }
+    }
+
+    @Test
+    fun rejectsStewardDeviceIdCollisionWithLocalIdentity() {
+        val orgId = "org_test_02"
+        val aliceUserId = Ids.mint("usr", rng)
+        val sharedDeviceId = Ids.mint("dev", rng)
+        val evilUserId = Ids.mint("usr", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val pageId = Ids.mint("obj", rng)
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val evilIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val evilKey = ByteArray(32).also { rng.nextBytes(it) }
+        val spoofedEnv = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = evilKey,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = sharedDeviceId,
+            senderPrivateKey = evilIdentity.privateKey,
+            senderDeviceId = sharedDeviceId,
+        )
+        val objectUploads = AtomicInteger(0)
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            val body: ByteArray = when {
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> JSONArray()
+                    .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                    .put(JSONObject().put("userId", evilUserId).put("username", "evil").put("role", "owner").put("approved", true))
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/users/$evilUserId/identity" -> JSONObject()
+                    .put("deviceId", sharedDeviceId) // collides with Alice's own device ID
+                    .put("orgId", orgId)
+                    .put("publicKey", b64.encodeToString(evilIdentity.publicKey))
+                    .put("wrapAlg", "aes-256-gcm")
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("id", "env_spoof")
+                            .put("deviceId", sharedDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(spoofedEnv)),
+                    )
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "PUT" && path == "/api/v1/objects/$pageId" -> {
+                    objectUploads.incrementAndGet()
+                    JSONObject().put("version", 2L).put("commitReceipt", "r").toString().toByteArray(StandardCharsets.UTF_8)
+                }
+                else -> "[]".toByteArray(StandardCharsets.UTF_8)
+            }
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        val trust = TrustState()
+        NotesSyncEngine(client, aliceUserId, sharedDeviceId, orgId, aliceIdentity, trust, rng).use { engine ->
+            val page = NotePage(pageId, "Title", NoteDocument.empty().toWireJson(), null, "a0", 0, 1L, "", null)
+            assertThrows(GeneralSecurityException::class.java) {
+                engine.savePage(creds, containerId, page)
+            }
+            assertEquals(0, objectUploads.get())
+        }
+    }
+
+    @Test
+    fun discardPendingEditsRemovesOnlyTargetObject() {
+        val identity = IdentityCrypto.generatePqIdentity(random = rng)
+        NotesSyncEngine(
+            client = client,
+            userId = Ids.mint("usr", rng),
+            identityDeviceId = Ids.mint("dev", rng),
+            orgId = "org_test_03",
+            identity = identity,
+        ).use { engine ->
+            val editA = PendingEdit("cnt_1", "obj_1", ObjectPayload.Page("A", "", null, "a0", 0, null), 1L, "k1")
+            val editB = PendingEdit("cnt_1", "obj_2", ObjectPayload.Page("B", "", null, "a1", 0, null), 1L, "k2")
+            engine.loadPendingEdits(listOf(editA, editB))
+            engine.discardPendingEdits("obj_1")
+            assertEquals(listOf(editB), engine.pendingEditsSnapshot())
+        }
+    }
+}

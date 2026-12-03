@@ -240,9 +240,7 @@ fun BlockNoteEditor(
                         onValueChange = { text ->
                             if (document.isCanvas) return@BasicTextField
                             focusedIndex = idx
-                            val styles = block.spans.firstOrNull()?.styles ?: InlineStyles()
-                            val spans = if (text.isEmpty()) emptyList() else listOf(InlineSpan(text, styles))
-                            updateBlocks(blocks.toMutableList().apply { this[idx] = block.copy(spans = spans) })
+                            updateBlocks(blocks.toMutableList().apply { this[idx] = block.applyPlainTextEdit(text) })
                         },
                         readOnly = document.isCanvas,
                         textStyle = baseStyle.copy(color = MaterialTheme.colorScheme.onSurface),
