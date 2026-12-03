@@ -98,15 +98,16 @@ fun AppShell(
         if (account.userId.isBlank()) return null
         val held = identityVault.load(account.userId) ?: return null
         return held.use { identity ->
-            val engine = NotesSyncEngine(
+            NotesSyncEngine(
                 client = notesClient,
                 userId = identity.userId,
                 identityDeviceId = identity.deviceId,
                 orgId = identity.orgId,
                 identity = identity.keyPair,
                 trust = trust,
-            )
-            block(engine)
+            ).use { engine ->
+                block(engine)
+            }
         }
     }
 
