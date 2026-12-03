@@ -56,6 +56,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.kysecurity.notes.R
 import org.kysecurity.notes.core.CreatedShareLink
@@ -90,10 +92,11 @@ fun AppShell(
     notesClient: NotesClient,
     identityVault: IdentityVault,
     noteCache: EncryptedNoteCache,
+    workspaceMutex: Mutex = remember { Mutex() },
     railOnRight: Boolean,
     drafts: Map<String, PageDraft> = emptyMap(),
     onDraftChange: (String, PageDraft) -> Unit = { _, _ -> },
-    onClearDraft: (String) -> Unit = {},
+    onDraftSaved: (String, PageDraft?, Long?) -> Unit = { _, _, _ -> },
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
 ) {
@@ -152,14 +155,16 @@ fun AppShell(
         scope.launch {
             syncStatus = "Syncing…"
             try {
-                val (synced, pending) = withContext(Dispatchers.IO) {
-                    val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(it) }
-                    withEngine(cached) { engine ->
-                        engine.flushPendingEdits(creds)
-                        val fresh = engine.syncAll(creds)
-                        persistCache(fresh, engine)
-                        fresh to engine.pendingEditsSnapshot().size
-                    } ?: ((cached?.snapshots ?: emptyList()) to (cached?.pendingEdits?.size ?: 0))
+                val (synced, pending) = workspaceMutex.withLock {
+                    withContext(Dispatchers.IO) {
+                        val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(it) }
+                        withEngine(cached) { engine ->
+                            engine.flushPendingEdits(creds)
+                            val fresh = engine.syncAll(creds)
+                            persistCache(fresh, engine)
+                            fresh to engine.pendingEditsSnapshot().size
+                        } ?: ((cached?.snapshots ?: emptyList()) to (cached?.pendingEdits?.size ?: 0))
+                    }
                 }
                 snapshots = synced
                 pendingCount = pending
@@ -379,14 +384,17 @@ fun AppShell(
                         scope.launch {
                             syncStatus = "Creating notebook…"
                             try {
-                                val (nb, updated, nextPending) = withContext(Dispatchers.IO) {
-                                    val cached = noteCache.load(account.userId)
-                                    withEngine(cached) { engine ->
-                                        val createdNb = engine.createNotebook(creds, name)
-                                        val next = snapshots + createdNb
-                                        persistCache(next, engine)
-                                        Triple(createdNb, next, engine.pendingEditsSnapshot().size)
-                                    } ?: error("Encryption identity not unlocked")
+                                val (nb, updated, nextPending) = workspaceMutex.withLock {
+                                    withContext(Dispatchers.IO) {
+                                        val cached = noteCache.load(account.userId)
+                                        val base = cached?.snapshots ?: snapshots
+                                        withEngine(cached) { engine ->
+                                            val createdNb = engine.createNotebook(creds, name)
+                                            val next = base + createdNb
+                                            persistCache(next, engine)
+                                            Triple(createdNb, next, engine.pendingEditsSnapshot().size)
+                                        } ?: error("Encryption identity not unlocked")
+                                    }
                                 }
                                 snapshots = updated
                                 pendingCount = nextPending
@@ -402,18 +410,21 @@ fun AppShell(
                     onCreateSection = { containerId, title ->
                         scope.launch {
                             try {
-                                val (sec, updated, nextPending) = withContext(Dispatchers.IO) {
-                                    val cached = noteCache.load(account.userId)
-                                    withEngine(cached) { engine ->
-                                        val snap = snapshots.first { it.notebook.id == containerId }
-                                        val lastOrder = snap.sections.lastOrNull()?.order
-                                        val created = engine.createSection(creds, containerId, title, afterOrder = lastOrder)
-                                        val next = snapshots.map {
-                                            if (it.notebook.id == containerId) it.copy(sections = it.sections + created) else it
-                                        }
-                                        persistCache(next, engine)
-                                        Triple(created, next, engine.pendingEditsSnapshot().size)
-                                    } ?: error("Encryption identity not unlocked")
+                                val (sec, updated, nextPending) = workspaceMutex.withLock {
+                                    withContext(Dispatchers.IO) {
+                                        val cached = noteCache.load(account.userId)
+                                        val base = cached?.snapshots ?: snapshots
+                                        withEngine(cached) { engine ->
+                                            val snap = base.first { it.notebook.id == containerId }
+                                            val lastOrder = snap.sections.lastOrNull()?.order
+                                            val created = engine.createSection(creds, containerId, title, afterOrder = lastOrder)
+                                            val next = base.map {
+                                                if (it.notebook.id == containerId) it.copy(sections = it.sections + created) else it
+                                            }
+                                            persistCache(next, engine)
+                                            Triple(created, next, engine.pendingEditsSnapshot().size)
+                                        } ?: error("Encryption identity not unlocked")
+                                    }
                                 }
                                 snapshots = updated
                                 pendingCount = nextPending
@@ -426,24 +437,27 @@ fun AppShell(
                     onCreatePage = { containerId, sectionId ->
                         scope.launch {
                             try {
-                                val (page, updated, nextPending) = withContext(Dispatchers.IO) {
-                                    val cached = noteCache.load(account.userId)
-                                    withEngine(cached) { engine ->
-                                        val snap = snapshots.first { it.notebook.id == containerId }
-                                        val existing = NotebookHierarchy.pagesInSection(snap.pages, snap.sections, sectionId)
-                                        val created = engine.createPage(
-                                            creds = creds,
-                                            containerId = containerId,
-                                            sectionId = sectionId,
-                                            title = "",
-                                            afterOrder = existing.lastOrNull()?.order,
-                                        )
-                                        val next = snapshots.map {
-                                            if (it.notebook.id == containerId) it.copy(pages = it.pages + created) else it
-                                        }
-                                        persistCache(next, engine)
-                                        Triple(created, next, engine.pendingEditsSnapshot().size)
-                                    } ?: error("Encryption identity not unlocked")
+                                val (page, updated, nextPending) = workspaceMutex.withLock {
+                                    withContext(Dispatchers.IO) {
+                                        val cached = noteCache.load(account.userId)
+                                        val base = cached?.snapshots ?: snapshots
+                                        withEngine(cached) { engine ->
+                                            val snap = base.first { it.notebook.id == containerId }
+                                            val existing = NotebookHierarchy.pagesInSection(snap.pages, snap.sections, sectionId)
+                                            val created = engine.createPage(
+                                                creds = creds,
+                                                containerId = containerId,
+                                                sectionId = sectionId,
+                                                title = "",
+                                                afterOrder = existing.lastOrNull()?.order,
+                                            )
+                                            val next = base.map {
+                                                if (it.notebook.id == containerId) it.copy(pages = it.pages + created) else it
+                                            }
+                                            persistCache(next, engine)
+                                            Triple(created, next, engine.pendingEditsSnapshot().size)
+                                        } ?: error("Encryption identity not unlocked")
+                                    }
                                 }
                                 snapshots = updated
                                 pendingCount = nextPending
@@ -453,46 +467,57 @@ fun AppShell(
                             }
                         }
                     },
-                    onSavePage = { containerId, edited ->
+                    onSavePage = { containerId, edited, submittedDraft ->
                         scope.launch {
                             try {
-                                val (nextSnapshots, nextPending, msg) = withContext(Dispatchers.IO) {
-                                    val cached = noteCache.load(account.userId)
-                                    withEngine(cached) { engine ->
-                                        when (val outcome = engine.savePage(creds, containerId, edited)) {
-                                            is PageSaveOutcome.Saved -> {
-                                                val updated = snapshots.map { s ->
-                                                    if (s.notebook.id != containerId) s
-                                                    else s.copy(pages = s.pages.map { if (it.id == edited.id) outcome.page else it })
+                                val (nextSnapshots, nextPending, resultPair) = workspaceMutex.withLock {
+                                    withContext(Dispatchers.IO) {
+                                        val cached = noteCache.load(account.userId)
+                                        val base = cached?.snapshots ?: snapshots
+                                        withEngine(cached) { engine ->
+                                            when (val outcome = engine.savePage(creds, containerId, edited)) {
+                                                is PageSaveOutcome.Saved -> {
+                                                    val updated = base.map { s ->
+                                                        if (s.notebook.id != containerId) s
+                                                        else s.copy(pages = s.pages.map { if (it.id == edited.id) outcome.page else it })
+                                                    }
+                                                    persistCache(updated, engine)
+                                                    Triple(updated, engine.pendingEditsSnapshot().size, null to outcome.page.version)
                                                 }
-                                                persistCache(updated, engine)
-                                                Triple(updated, engine.pendingEditsSnapshot().size, null)
-                                            }
-                                            is PageSaveOutcome.RecoveredConflict -> {
-                                                val updated = snapshots.map { s ->
-                                                    if (s.notebook.id != containerId) s
-                                                    else s.copy(
-                                                        pages = s.pages.map { if (it.id == edited.id) outcome.serverPage else it } + outcome.conflictCopies,
+                                                is PageSaveOutcome.RecoveredConflict -> {
+                                                    val updated = base.map { s ->
+                                                        if (s.notebook.id != containerId) s
+                                                        else s.copy(
+                                                            pages = s.pages.map { if (it.id == edited.id) outcome.serverPage else it } + outcome.conflictCopies,
+                                                        )
+                                                    }
+                                                    persistCache(updated, engine)
+                                                    Triple(
+                                                        updated,
+                                                        engine.pendingEditsSnapshot().size,
+                                                        "Conflict detected: saved a sibling conflict copy" to null,
                                                     )
                                                 }
-                                                persistCache(updated, engine)
-                                                Triple(updated, engine.pendingEditsSnapshot().size, "Conflict detected: saved a sibling conflict copy")
-                                            }
-                                            is PageSaveOutcome.QueuedOffline -> {
-                                                val updated = snapshots.map { s ->
-                                                    if (s.notebook.id != containerId) s
-                                                    else s.copy(pages = s.pages.map { if (it.id == edited.id) edited else it })
+                                                is PageSaveOutcome.QueuedOffline -> {
+                                                    val updated = base.map { s ->
+                                                        if (s.notebook.id != containerId) s
+                                                        else s.copy(pages = s.pages.map { if (it.id == edited.id) edited else it })
+                                                    }
+                                                    persistCache(updated, engine)
+                                                    Triple(
+                                                        updated,
+                                                        engine.pendingEditsSnapshot().size,
+                                                        "Saved offline; will sync when online" to null,
+                                                    )
                                                 }
-                                                persistCache(updated, engine)
-                                                Triple(updated, engine.pendingEditsSnapshot().size, "Saved offline; will sync when online")
                                             }
-                                        }
-                                    } ?: error("Encryption identity not unlocked")
+                                        } ?: error("Encryption identity not unlocked")
+                                    }
                                 }
-                                onClearDraft(edited.id)
+                                onDraftSaved(edited.id, submittedDraft, resultPair.second)
                                 snapshots = nextSnapshots
                                 pendingCount = nextPending
-                                syncStatus = msg
+                                syncStatus = resultPair.first
                             } catch (e: Exception) {
                                 syncStatus = e.message ?: "Could not save page"
                             }
@@ -501,20 +526,23 @@ fun AppShell(
                     onDeletePage = { containerId, pageId ->
                         scope.launch {
                             try {
-                                val (updated, nextPending) = withContext(Dispatchers.IO) {
-                                    val cached = noteCache.load(account.userId)
-                                    withEngine(cached) { engine ->
-                                        engine.deleteObject(creds, pageId)
-                                        engine.discardPendingEdits(pageId)
-                                        val next = snapshots.map { s ->
-                                            if (s.notebook.id != containerId) s
-                                            else s.copy(pages = s.pages.filterNot { it.id == pageId })
-                                        }
-                                        persistCache(next, engine)
-                                        next to engine.pendingEditsSnapshot().size
-                                    } ?: error("Encryption identity not unlocked")
+                                val (updated, nextPending) = workspaceMutex.withLock {
+                                    withContext(Dispatchers.IO) {
+                                        val cached = noteCache.load(account.userId)
+                                        val base = cached?.snapshots ?: snapshots
+                                        withEngine(cached) { engine ->
+                                            engine.deleteObject(creds, pageId)
+                                            engine.discardPendingEdits(pageId)
+                                            val next = base.map { s ->
+                                                if (s.notebook.id != containerId) s
+                                                else s.copy(pages = s.pages.filterNot { it.id == pageId })
+                                            }
+                                            persistCache(next, engine)
+                                            next to engine.pendingEditsSnapshot().size
+                                        } ?: error("Encryption identity not unlocked")
+                                    }
                                 }
-                                onClearDraft(pageId)
+                                onDraftSaved(pageId, null, null)
                                 snapshots = updated
                                 pendingCount = nextPending
                                 if (selectedPageId == pageId) selectedPageId = null

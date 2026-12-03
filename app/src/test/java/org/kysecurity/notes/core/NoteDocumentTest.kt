@@ -97,4 +97,32 @@ class NoteDocumentTest {
         // Clearing the block produces empty spans.
         assertEquals(emptyList<InlineSpan>(), appended.applyPlainTextEdit("").spans)
     }
+
+    @Test
+    fun pageDraftsPreserveBaseVersionAcrossRefreshAndKeepNewerEditsDuringSave() {
+        val doc1 = NoteDocument(listOf(NoteBlock(BlockType.PARAGRAPH, listOf(InlineSpan("hello")))))
+        val doc2 = NoteDocument(listOf(NoteBlock(BlockType.PARAGRAPH, listOf(InlineSpan("hello world")))))
+        val pageV1 = NotePage("obj_1", "Original", doc1.toWireJson(), null, "a0", 0, 1L, "", null)
+
+        // User starts editing on v1, then a background refresh updates the page to v2.
+        val draft1 = PageDrafts.edit(null, pageV1.version, "Draft 1", doc1)
+        val refreshedPageV2 = pageV1.copy(version = 2L, title = "Remote v2")
+        val draft2 = PageDrafts.edit(draft1, refreshedPageV2.version, "Draft 1+", doc2)
+        assertEquals(1L, draft2.baseVersion)
+
+        // Saving uses the original baseVersion (1L), never the refreshed 2L, so conflict detection fires.
+        val toSave = PageDrafts.pageForSave(refreshedPageV2, draft2)
+        assertEquals(1L, toSave.version)
+        assertEquals("Draft 1+", toSave.title)
+
+        // While draft2 is saving, the user keeps typing -> draft3 has a newer revision.
+        val draft3 = PageDrafts.edit(draft2, refreshedPageV2.version, "Draft 1++", doc2)
+        val afterSaveWithNewerTyping = PageDrafts.afterSave(mapOf("obj_1" to draft3), "obj_1", draft2, savedVersion = 3L)
+        assertEquals("Draft 1++", afterSaveWithNewerTyping["obj_1"]?.title)
+        assertEquals(3L, afterSaveWithNewerTyping["obj_1"]?.baseVersion)
+
+        // When no newer edits arrived during save, completion clears the draft.
+        val afterCleanSave = PageDrafts.afterSave(mapOf("obj_1" to draft2), "obj_1", draft2, savedVersion = 3L)
+        assertTrue(afterCleanSave.isEmpty())
+    }
 }
