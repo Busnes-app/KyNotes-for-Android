@@ -60,7 +60,7 @@ fun SignInScreen(
     pendingScannedPairUri: String?,
     onClearScannedPairUri: () -> Unit,
     onRequestScanQr: () -> Unit,
-    onOpenBrowserUrl: (String) -> Unit,
+    onOpenBrowserUrl: (String) -> Boolean,
     onSignedIn: (StoredAccount) -> Unit,
 ) {
     val defaultTab = if (BuildConfig.DEFAULT_HOSTED) SignInTab.HOSTED else SignInTab.SELF_HOSTED
@@ -74,6 +74,7 @@ fun SignInScreen(
     var pairUriText by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    val noBrowserError = stringResource(R.string.signin_no_browser)
     val scope = rememberCoroutineScope()
 
     if (pendingScannedPairUri != null) {
@@ -174,7 +175,9 @@ fun SignInScreen(
                                             errorMessage = "Enter a valid HTTPS server URL."
                                             return@Button
                                         }
-                                        onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))
+                                        if (!onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
+                                            errorMessage = noBrowserError
+                                        }
                                     },
                                     enabled = !busy,
                                     modifier = Modifier.fillMaxWidth(),
@@ -331,7 +334,9 @@ fun SignInScreen(
                                         Button(
                                             onClick = {
                                                 val origin = PairUri.parseOrigin(serverUrl) ?: return@Button
-                                                onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))
+                                                if (!onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
+                                            errorMessage = noBrowserError
+                                        }
                                             },
                                             enabled = !busy,
                                             modifier = Modifier.fillMaxWidth(),

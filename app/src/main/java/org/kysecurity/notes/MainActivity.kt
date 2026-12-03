@@ -1,10 +1,12 @@
 package org.kysecurity.notes
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
@@ -50,6 +52,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             KyNotesTheme(selection = themeSelection) {
                 val active = account
+                BackHandler(enabled = active != null && showSettings) {
+                    showSettings = false
+                }
                 when {
                     active == null -> SignInScreen(
                         authApi = app.authApi,
@@ -119,9 +124,14 @@ class MainActivity : ComponentActivity() {
         qrLauncher.launch(options)
     }
 
-    private fun openExternalHttps(url: String) {
+    private fun openExternalHttps(url: String): Boolean {
         val parsed = Uri.parse(url)
-        if (!parsed.scheme.equals("https", ignoreCase = true)) return
-        startActivity(Intent(Intent.ACTION_VIEW, parsed))
+        if (!parsed.scheme.equals("https", ignoreCase = true)) return false
+        return try {
+            startActivity(Intent(Intent.ACTION_VIEW, parsed))
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        }
     }
 }
