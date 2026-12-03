@@ -90,6 +90,7 @@ class SignInController(
                 persistSignIn(
                     account = signedIn,
                     identity = held,
+                    clearSession = clearSession,
                     saveIdentity = saveIdentity,
                     clearIdentity = clearIdentity,
                     saveSession = saveSession,
@@ -132,8 +133,14 @@ class SignInController(
                         devicePrivateKeyB64 = b64.encodeToString(kp.privateKey),
                     )
                 }
-                clearIdentity()
-                saveSession(stored)
+                persistSignIn<StoredAccount, HeldIdentity>(
+                    account = stored,
+                    identity = null,
+                    clearSession = clearSession,
+                    saveIdentity = saveIdentity,
+                    clearIdentity = clearIdentity,
+                    saveSession = saveSession,
+                )
                 _awaitingSsoPair.value = false
                 _account.value = stored
             } catch (e: Exception) {

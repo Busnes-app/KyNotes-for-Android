@@ -1,13 +1,14 @@
 package org.kysecurity.notes.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 
 class SignInPersistenceTest {
-    private class FakeIdentity : AutoCloseable {
+    private class FakeIdentity(val label: String = "new") : AutoCloseable {
         var closed = false
         override fun close() {
             closed = true
@@ -15,70 +16,85 @@ class SignInPersistenceTest {
     }
 
     @Test
-    fun savesIdentityBeforeSessionAndClosesIdentity() {
+    fun clearsPriorSessionThenSavesIdentityThenSessionAndClosesIdentity() {
         val order = mutableListOf<String>()
-        val id = FakeIdentity()
+        var storedSession: String? = null
+        var storedIdentity: String? = null
+        val id = FakeIdentity("id-1")
         persistSignIn(
-            account = "acct",
+            account = "acct-1",
             identity = id,
-            saveIdentity = { order += "identity" },
-            clearIdentity = { order += "clear" },
-            saveSession = { order += "session" },
+            clearSession = { order += "clearSession"; storedSession = null },
+            saveIdentity = { order += "saveIdentity"; storedIdentity = it.label },
+            clearIdentity = { order += "clearIdentity"; storedIdentity = null },
+            saveSession = { order += "saveSession"; storedSession = it },
         )
-        assertEquals(listOf("identity", "session"), order)
+        assertEquals(listOf("clearSession", "saveIdentity", "saveSession"), order)
+        assertEquals("acct-1", storedSession)
+        assertEquals("id-1", storedIdentity)
         assertTrue(id.closed)
     }
 
     @Test
-    fun identitySaveFailureNeverWritesSessionAndStillClosesIdentity() {
-        val order = mutableListOf<String>()
-        val id = FakeIdentity()
+    fun replacingExistingAccountInvalidatesPriorSessionWhenIdentitySaveFails() {
+        var storedSession: String? = "existing-acct"
+        var storedIdentity: String? = "existing-id"
+        val id = FakeIdentity("new-id")
         assertThrows(IOException::class.java) {
             persistSignIn(
-                account = "acct",
+                account = "new-acct",
                 identity = id,
-                saveIdentity = {
-                    order += "identity"
-                    throw IOException("keystore unavailable")
-                },
-                clearIdentity = { order += "clear" },
-                saveSession = { order += "session" },
+                clearSession = { storedSession = null },
+                saveIdentity = { throw IOException("keystore unavailable") },
+                clearIdentity = { storedIdentity = null },
+                saveSession = { storedSession = it },
             )
         }
-        assertEquals(listOf("identity"), order)
+        assertNull("Old session must be cleared before mutating identity", storedSession)
+        assertEquals("existing-id", storedIdentity)
         assertTrue(id.closed)
     }
 
     @Test
-    fun sessionSaveFailureRollsBackSavedIdentity() {
+    fun replacingExistingAccountLeavesNoStaleSessionOrOrphanIdentityWhenSessionSaveFails() {
         val order = mutableListOf<String>()
-        val id = FakeIdentity()
+        var storedSession: String? = "existing-acct"
+        var storedIdentity: String? = "existing-id"
+        val id = FakeIdentity("new-id")
         assertThrows(IOException::class.java) {
             persistSignIn(
-                account = "acct",
+                account = "new-acct",
                 identity = id,
-                saveIdentity = { order += "identity" },
-                clearIdentity = { order += "clear" },
+                clearSession = { order += "clearSession"; storedSession = null },
+                saveIdentity = { order += "saveIdentity"; storedIdentity = it.label },
+                clearIdentity = { order += "clearIdentity"; storedIdentity = null },
                 saveSession = {
-                    order += "session"
+                    order += "saveSession"
                     throw IOException("disk full")
                 },
             )
         }
-        assertEquals(listOf("identity", "session", "clear"), order)
+        assertEquals(listOf("clearSession", "saveIdentity", "saveSession", "clearIdentity"), order)
+        assertNull("Prior session must not remain after replacement failure", storedSession)
+        assertNull("New identity must be rolled back after session save failure", storedIdentity)
         assertTrue(id.closed)
     }
 
     @Test
-    fun signInWithoutIdentityClearsAnyStaleIdentityFirst() {
+    fun signInWithoutIdentityClearsSessionAndStaleIdentityBeforeSavingSession() {
         val order = mutableListOf<String>()
+        var storedSession: String? = "existing-acct"
+        var storedIdentity: String? = "existing-id"
         persistSignIn<String, FakeIdentity>(
-            account = "acct",
+            account = "paired-acct",
             identity = null,
-            saveIdentity = { order += "identity" },
-            clearIdentity = { order += "clear" },
-            saveSession = { order += "session" },
+            clearSession = { order += "clearSession"; storedSession = null },
+            saveIdentity = { order += "saveIdentity"; storedIdentity = it.label },
+            clearIdentity = { order += "clearIdentity"; storedIdentity = null },
+            saveSession = { order += "saveSession"; storedSession = it },
         )
-        assertEquals(listOf("clear", "session"), order)
+        assertEquals(listOf("clearSession", "clearIdentity", "saveSession"), order)
+        assertEquals("paired-acct", storedSession)
+        assertNull(storedIdentity)
     }
 }

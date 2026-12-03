@@ -1,18 +1,23 @@
 package org.kysecurity.notes.core
 
 /**
- * Persists a signed-in account and optional identity consistently so a failure in either store
- * never leaves a saved session without its matching identity (or an orphaned identity without a session).
+ * Persists a signed-in account and optional identity with crash-safe ordering:
+ * 1. Invalidate any prior session first so process death between writes can never leave a stale
+ *    session paired with a replaced or cleared identity.
+ * 2. Write (or clear) the identity before committing the new session.
+ * 3. Roll back the identity if writing the new session fails, and always close [identity].
  */
 fun <A, I : AutoCloseable> persistSignIn(
     account: A,
     identity: I?,
+    clearSession: () -> Unit,
     saveIdentity: (I) -> Unit,
     clearIdentity: () -> Unit,
     saveSession: (A) -> Unit,
 ) {
     var identitySaved = false
     try {
+        clearSession()
         if (identity != null) {
             saveIdentity(identity)
             identitySaved = true
