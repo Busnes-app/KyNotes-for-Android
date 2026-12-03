@@ -51,6 +51,7 @@ fun com.android.build.api.dsl.ApplicationProductFlavor.applyBrand(profile: Strin
     val operatorLine = brandString(brand, "operatorLine")
     val defaultThemePair = brandDefaultThemePair(brand, profile)
     buildConfigField("String", "BRAND_PROFILE", "\"$profile\"")
+    buildConfigField("boolean", "DEFAULT_HOSTED", (profile == "krotri").toString())
     buildConfigField("String", "BRAND_NAME", "\"$productName\"")
     buildConfigField("String", "ACCOUNT_BRAND_NAME", "\"$accountName\"")
     buildConfigField("String", "OPERATOR_LINE", "\"$operatorLine\"")

@@ -63,10 +63,10 @@ fun SignInScreen(
     onOpenBrowserUrl: (String) -> Unit,
     onSignedIn: (StoredAccount) -> Unit,
 ) {
-    val defaultTab = if (BuildConfig.BRAND_PROFILE == "krotri") SignInTab.HOSTED else SignInTab.SELF_HOSTED
+    val defaultTab = if (BuildConfig.DEFAULT_HOSTED) SignInTab.HOSTED else SignInTab.SELF_HOSTED
     var selectedTab by remember { mutableStateOf(defaultTab) }
     var serverUrl by remember {
-        mutableStateOf(if (BuildConfig.BRAND_PROFILE == "krotri") AuthApi.HOSTED_ORIGIN else "")
+        mutableStateOf(if (BuildConfig.DEFAULT_HOSTED) AuthApi.HOSTED_ORIGIN else "")
     }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
