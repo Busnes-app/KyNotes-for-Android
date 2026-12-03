@@ -179,6 +179,7 @@ dependencies {
     implementation(libs.zxing.embedded)
     // PBKDF2/HKDF, X-Wing (ML-KEM-768 + X25519), HybridSig (ML-DSA-65 + Ed25519), and TLS pins.
     implementation(libs.bouncycastle.bcprov)
+    implementation(libs.okhttp)
 
     androidTestImplementation("androidx.test:core:1.7.0")
     androidTestImplementation("androidx.test:runner:1.7.0")
