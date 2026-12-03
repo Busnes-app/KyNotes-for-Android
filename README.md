@@ -14,12 +14,17 @@ Branding is fixed at build time from `ky-ui`'s brand profiles (`app/brand-build.
 
 None of the flavors ship Google Play Services, Firebase, ads, or analytics.
 
-## Features (Scaffold)
+## Features
 
 - **Sign-in & pairing:**
   - Hosted (`Krotri Account` / `KyIdentity`) OIDC sign-in via the system browser and QR device pairing (`kynotes://pair?...`).
   - Self-hosted email-first route detection (`POST /api/v1/auth/sign-in-route`) with PBKDF2-SHA256 password-derived sign-in (`POST /api/v1/auth/login-params`, `POST /api/v1/auth/login`) so raw passwords never leave the device.
-- **Encrypted local storage:** Session credentials and device keys are sealed with AES-256-GCM in the Android Keystore (StrongBox when available).
+- **End-to-end encrypted notebooks & rich-text editing:**
+  - OneNote-style notebooks, section groups, sections, and pages sealed with `X-Wing` (ML-KEM-768 + X25519) + `ML-DSA-65 + Ed25519` envelopes and AES-256-GCM content v2.
+  - Native BlockNote (`kynotes.blocknote.v1`) rich-text editor compatible with the `KyNotes-server` web client, with HTTP 409 conflict-copy preservation and offline pending-edit queuing.
+- **Encrypted local storage & on-device search:**
+  - Session credentials, identity keys, offline note snapshots, trust floors, and pending edits are sealed with AES-256-GCM in the Android Keystore (StrongBox when available).
+  - Full-text search runs locally over decrypted notebooks without sending queries to the server.
 - **Foldable & theme support:** Six `ky-ui` color pairs in light/dark/system mode; wide foldables (`>= 600dp`) place the navigation rail on the right by default (switchable in Settings → Appearance).
 
 ## Building & Testing

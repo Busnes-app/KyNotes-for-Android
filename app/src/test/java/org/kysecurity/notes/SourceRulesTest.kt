@@ -76,8 +76,10 @@ class SourceRulesTest {
     fun onlyDeviceTlsConstructsAuthApiAndOnlyAuthApiOpensConnections() {
         val makers = sources.filter { Regex("""\bAuthApi\(""").containsMatchIn(it.readText()) }.map { it.name }.sorted()
         assertEquals(listOf("AuthApi.kt", "DeviceTls.kt"), makers)
-        val openers = sources.filter { it.readText().contains("openConnection(") }.map { it.name }
-        assertEquals(listOf("AuthApi.kt"), openers)
+        val rawOpeners = sources.filter { it.readText().contains("openConnection(") }.map { it.name }
+        assertEquals(emptyList<String>(), rawOpeners)
+        val okHttpUsers = sources.filter { it.readText().contains("OkHttpClient") }.map { it.name }
+        assertEquals(listOf("AuthApi.kt"), okHttpUsers)
     }
 
     @Test

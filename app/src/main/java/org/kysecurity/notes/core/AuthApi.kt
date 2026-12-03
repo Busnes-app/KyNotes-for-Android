@@ -1,15 +1,20 @@
 package org.kysecurity.notes.core
 
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
-import javax.net.ssl.HttpsURLConnection
+import java.security.cert.CertificateException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 enum class SignInRouteKind { PASSWORD, SSO }
 
@@ -403,11 +408,61 @@ class AuthApi(
         PairUri.parseOrigin(raw, allowLoopbackHttp)
             ?: throw IllegalArgumentException("Server address must be a bare HTTPS origin")
 
-    private data class RawResponse(
+    internal data class RawResponse(
         val status: Int,
         val body: String,
+        val bodyBytes: ByteArray,
+        val headers: Map<String, String>,
         val cookies: Map<String, String>,
     )
+
+    private val clients = ConcurrentHashMap<String, OkHttpClient>()
+
+    internal fun sendRaw(
+        rawOrigin: String,
+        method: String,
+        path: String,
+        bodyBytes: ByteArray? = null,
+        contentType: String = "application/json; charset=utf-8",
+        accept: String = "application/json",
+        headers: Map<String, String> = emptyMap(),
+        pin: String? = null,
+        maxResponseBytes: Int = MAX_RESPONSE_BYTES,
+    ): RawResponse {
+        val origin = requireOrigin(rawOrigin)
+        val fullUrl = origin + path
+        val uri = URI(fullUrl)
+        val client = clientFor(uri, pin)
+        val reqBuilder = Request.Builder()
+            .url(fullUrl)
+            .header("Accept", accept)
+        if (method in setOf("POST", "PUT", "PATCH", "DELETE")) {
+            reqBuilder.header("X-Kynotes-Key-Scheme", KEY_SCHEME)
+        }
+        for ((k, v) in headers) reqBuilder.header(k, v)
+        val requestBody = when {
+            bodyBytes != null -> bodyBytes.toRequestBody(contentType.toMediaType())
+            method in setOf("POST", "PUT", "PATCH") -> ByteArray(0).toRequestBody(null)
+            else -> null
+        }
+        reqBuilder.method(method, requestBody)
+        client.newCall(reqBuilder.build()).execute().use { response ->
+            val bytes = response.body.byteStream().use { readBoundedBytes(it, maxResponseBytes) }
+            val flatHeaders = LinkedHashMap<String, String>()
+            for (name in response.headers.names()) {
+                val first = response.headers.values(name).firstOrNull()
+                if (first != null) flatHeaders[name.lowercase()] = first
+            }
+            val cookies = parseSetCookieValues(response.headers.values("Set-Cookie"))
+            return RawResponse(
+                status = response.code,
+                body = String(bytes, StandardCharsets.UTF_8),
+                bodyBytes = bytes,
+                headers = flatHeaders,
+                cookies = cookies,
+            )
+        }
+    }
 
     private fun send(
         origin: String,
@@ -416,42 +471,38 @@ class AuthApi(
         body: String? = null,
         headers: Map<String, String> = emptyMap(),
         pin: String? = null,
-    ): RawResponse {
-        val conn = open(origin + path, pin)
-        try {
-            conn.requestMethod = method
-            conn.connectTimeout = connectTimeoutMs
-            conn.readTimeout = readTimeoutMs
-            conn.instanceFollowRedirects = false
-            conn.setRequestProperty("Accept", "application/json")
-            if (method in setOf("POST", "PUT", "PATCH", "DELETE")) {
-                conn.setRequestProperty("X-Kynotes-Key-Scheme", KEY_SCHEME)
+    ): RawResponse = sendRaw(
+        rawOrigin = origin,
+        method = method,
+        path = path,
+        bodyBytes = body?.toByteArray(StandardCharsets.UTF_8),
+        headers = headers,
+        pin = pin,
+    )
+
+    private fun clientFor(uri: URI, pin: String?): OkHttpClient {
+        val scheme = uri.scheme.orEmpty().lowercase()
+        val host = uri.host.orEmpty().lowercase()
+        val key = "$scheme|$host|${pin.orEmpty()}"
+        return clients.computeIfAbsent(key) {
+            val builder = OkHttpClient.Builder()
+                .connectTimeout(connectTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+                .readTimeout(readTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+            if (scheme == "https") {
+                val ctx = tls.contextFor(host, pin)
+                if (ctx != null) {
+                    builder.sslSocketFactory(ctx.socketFactory, ctx.trustManager)
+                } else if (!allowLoopbackHttp) {
+                    throw CertificateException("Missing TLS policy for $host")
+                }
             }
-            for ((k, v) in headers) conn.setRequestProperty(k, v)
-            if (body != null) {
-                val bytes = body.toByteArray(StandardCharsets.UTF_8)
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                conn.setFixedLengthStreamingMode(bytes.size)
-                conn.outputStream.use { it.write(bytes) }
-            }
-            val status = conn.responseCode
-            val stream = if (status in 200..399) conn.inputStream else conn.errorStream
-            val text = stream?.use { readBounded(it) } ?: ""
-            val cookies = parseSetCookies(conn.headerFields)
-            return RawResponse(status = status, body = text, cookies = cookies)
-        } finally {
-            conn.disconnect()
+            builder.build()
         }
     }
 
-    private fun open(url: String, pin: String?): HttpURLConnection {
-        val conn = URI(url).toURL().openConnection() as HttpURLConnection
-        if (conn is HttpsURLConnection) tls.secure(conn, pin)
-        return conn
-    }
-
-    private fun readBounded(stream: InputStream): String {
+    private fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(8192)
         var total = 0
@@ -459,12 +510,12 @@ class AuthApi(
             val read = stream.read(buf)
             if (read < 0) break
             total += read
-            if (total > MAX_RESPONSE_BYTES) {
-                throw IOException("Server response exceeded $MAX_RESPONSE_BYTES bytes")
+            if (total > maxBytes) {
+                throw IOException("Server response exceeded $maxBytes bytes")
             }
             out.write(buf, 0, read)
         }
-        return out.toString(StandardCharsets.UTF_8.name())
+        return out.toByteArray()
     }
 
     private fun parseJson(text: String): JSONObject = try {
@@ -485,18 +536,15 @@ class AuthApi(
         return ApiException(status = res.status, code = code, message = message)
     }
 
-    private fun parseSetCookies(headers: Map<String?, List<String>>): Map<String, String> {
+    private fun parseSetCookieValues(values: List<String>): Map<String, String> {
         val out = LinkedHashMap<String, String>()
-        for ((name, values) in headers) {
-            if (!name.equals("Set-Cookie", ignoreCase = true)) continue
-            for (raw in values) {
-                val pair = raw.substringBefore(';').trim()
-                val eq = pair.indexOf('=')
-                if (eq > 0) {
-                    val cookieName = pair.substring(0, eq).trim()
-                    val cookieVal = pair.substring(eq + 1).trim()
-                    out[cookieName] = cookieVal
-                }
+        for (raw in values) {
+            val pair = raw.substringBefore(';').trim()
+            val eq = pair.indexOf('=')
+            if (eq > 0) {
+                val cookieName = pair.substring(0, eq).trim()
+                val cookieVal = pair.substring(eq + 1).trim()
+                out[cookieName] = cookieVal
             }
         }
         return out

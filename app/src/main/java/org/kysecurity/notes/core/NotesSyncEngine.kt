@@ -1,0 +1,572 @@
+package org.kysecurity.notes.core
+
+import org.json.JSONObject
+import java.nio.charset.StandardCharsets
+import java.security.GeneralSecurityException
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.UUID
+
+data class ContainerTrustFloor(
+    val keyGeneration: Long = 0,
+    val sharedGeneration: Long = 0,
+    val migratedV2: Boolean = false,
+)
+
+data class TrustState(
+    val containers: MutableMap<String, ContainerTrustFloor> = LinkedHashMap(),
+    val pinnedStewards: MutableMap<String, String> = LinkedHashMap(),
+)
+
+data class PendingEdit(
+    val containerId: String,
+    val objectId: String,
+    val payload: ObjectPayload,
+    val baseVersion: Long,
+    val idempotencyKey: String,
+)
+
+sealed interface PageSaveOutcome {
+    data class Saved(val page: NotePage) : PageSaveOutcome
+    data class RecoveredConflict(val serverPage: NotePage, val conflictCopies: List<NotePage>) : PageSaveOutcome
+    data class QueuedOffline(val edit: PendingEdit) : PageSaveOutcome
+}
+
+/**
+ * Pure-JVM end-to-end encrypted notebook sync engine matching `kynotes-server`'s web client
+ * and `cmd/kynotes-mcp/notebook.go`.
+ *
+ * Manages keyrings (with steward/self HybridSig verification and rollback floors), notebook
+ * creation, incremental change sync, v2 content sealing, conflict copy recovery, and offline
+ * edit queueing.
+ */
+class NotesSyncEngine(
+    private val client: NotesClient,
+    private val userId: String,
+    private val identityDeviceId: String,
+    private val orgId: String,
+    private val identity: IdentityKeyPair,
+    val trust: TrustState = TrustState(),
+    private val random: SecureRandom = SecureRandom(),
+) {
+    private val keyrings = LinkedHashMap<String, Map<Long, ByteArray>>()
+    private val pendingEdits = mutableListOf<PendingEdit>()
+
+    fun pendingEditsSnapshot(): List<PendingEdit> = pendingEdits.toList()
+
+    fun loadPendingEdits(edits: List<PendingEdit>) {
+        pendingEdits.clear()
+        pendingEdits.addAll(edits)
+    }
+
+    fun syncAll(creds: SessionCredentials): List<NotebookSnapshot> {
+        val containers = client.listContainers(creds)
+        return containers.map { syncContainer(creds, it) }
+    }
+
+    fun createNotebook(creds: SessionCredentials, name: String): NotebookSnapshot {
+        val cleanName = name.trim().ifBlank { "Untitled notebook" }
+        val created = client.createContainer(creds, "workbook")
+        val targetGen = created.keyGeneration + 1L
+        val contentKey = ByteArray(32).also { random.nextBytes(it) }
+        val env = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = contentKey,
+            recipientPublicKey = identity.publicKey,
+            orgId = orgId,
+            containerId = created.id,
+            generation = targetGen,
+            recipientDeviceId = identityDeviceId,
+            senderPrivateKey = identity.privateKey,
+            senderDeviceId = identityDeviceId,
+        )
+        val b64 = Base64.getEncoder()
+        val actualGen = client.rotateKeys(
+            creds = creds,
+            containerId = created.id,
+            expectedGeneration = created.keyGeneration,
+            envelopes = listOf(
+                EnvelopeUpload(
+                    deviceId = identityDeviceId,
+                    keyGeneration = targetGen,
+                    alg = EnvelopeCrypto.PQ_ENVELOPE_ALG,
+                    envelopeB64 = b64.encodeToString(env),
+                ),
+            ),
+        )
+        val metaJson = JSONObject().put("name", cleanName).put("objects", 2).toString()
+        val sealedMeta = NoteCrypto.sealContent(
+            contentKey = contentKey,
+            containerId = created.id,
+            boundId = created.id,
+            kind = ContentKind.CONTAINER_META,
+            plaintext = metaJson.toByteArray(StandardCharsets.UTF_8),
+            random = random,
+        )
+        client.patchContainerMeta(
+            creds = creds,
+            containerId = created.id,
+            metaCiphertextB64 = b64.encodeToString(sealedMeta),
+            baseVersion = created.metaVersion,
+            keyGeneration = actualGen,
+        )
+        keyrings[created.id] = mapOf(actualGen to contentKey)
+        trust.containers[created.id] = ContainerTrustFloor(
+            keyGeneration = actualGen,
+            sharedGeneration = actualGen,
+            migratedV2 = true,
+        )
+        return NotebookSnapshot(
+            notebook = NotebookSummary(
+                id = created.id,
+                kind = created.kind,
+                name = cleanName,
+                keyGeneration = actualGen,
+                sharedGeneration = actualGen,
+                metaVersion = created.metaVersion + 1,
+                changeSeq = created.changeSeq,
+                migratedV2 = true,
+            ),
+            groups = emptyList(),
+            sections = emptyList(),
+            pages = emptyList(),
+        )
+    }
+
+    fun createSection(
+        creds: SessionCredentials,
+        containerId: String,
+        title: String,
+        color: String = NoteColors.DEFAULT,
+        group: String? = null,
+        afterOrder: String? = null,
+    ): Section {
+        val (key, gen) = writeKey(creds, containerId)
+        val oid = client.createObject(creds, containerId, "note")
+        val order = OrderKey.between(afterOrder, null)
+        val payload = ObjectPayload.SectionItem(
+            title = title.trim().ifBlank { "Untitled section" },
+            color = color.takeIf { it in NoteColors.VALID } ?: NoteColors.DEFAULT,
+            order = order,
+            group = group,
+        )
+        val sealed = NoteCrypto.sealContent(
+            contentKey = key,
+            containerId = containerId,
+            boundId = oid,
+            kind = ContentKind.OBJECT,
+            plaintext = PayloadCodec.serialize(payload).toByteArray(StandardCharsets.UTF_8),
+            random = random,
+        )
+        val saved = client.saveObject(creds, oid, sealed, 0L, gen, UUID.randomUUID().toString())
+        val ver = (saved as? SaveObjectResult.Saved)?.version ?: 1L
+        return Section(id = oid, title = payload.title, color = payload.color, order = order, group = group, version = ver)
+    }
+
+    fun createSectionGroup(
+        creds: SessionCredentials,
+        containerId: String,
+        title: String,
+        color: String = NoteColors.DEFAULT,
+        parentGroup: String? = null,
+        afterOrder: String? = null,
+    ): SectionGroup {
+        val (key, gen) = writeKey(creds, containerId)
+        val oid = client.createObject(creds, containerId, "note")
+        val order = OrderKey.between(afterOrder, null)
+        val payload = ObjectPayload.GroupItem(
+            title = title.trim().ifBlank { "Untitled group" },
+            color = color.takeIf { it in NoteColors.VALID } ?: NoteColors.DEFAULT,
+            order = order,
+            group = parentGroup,
+        )
+        val sealed = NoteCrypto.sealContent(
+            contentKey = key,
+            containerId = containerId,
+            boundId = oid,
+            kind = ContentKind.OBJECT,
+            plaintext = PayloadCodec.serialize(payload).toByteArray(StandardCharsets.UTF_8),
+            random = random,
+        )
+        val saved = client.saveObject(creds, oid, sealed, 0L, gen, UUID.randomUUID().toString())
+        val ver = (saved as? SaveObjectResult.Saved)?.version ?: 1L
+        return SectionGroup(id = oid, title = payload.title, color = payload.color, order = order, group = parentGroup, version = ver)
+    }
+
+    fun createPage(
+        creds: SessionCredentials,
+        containerId: String,
+        sectionId: String?,
+        title: String,
+        document: NoteDocument = NoteDocument.empty(),
+        afterOrder: String? = null,
+        explicitOrder: String? = null,
+        level: Int = 0,
+    ): NotePage {
+        val (key, gen) = writeKey(creds, containerId)
+        val oid = client.createObject(creds, containerId, "note")
+        val order = explicitOrder?.takeIf { OrderKey.isValid(it) } ?: OrderKey.between(afterOrder, null)
+        val bodyJson = document.toWireJson()
+        val payload = ObjectPayload.Page(
+            title = title,
+            body = bodyJson,
+            section = sectionId?.takeIf { it != NotebookHierarchy.QUICK_NOTES && Ids.isValid("obj", it) },
+            order = order,
+            level = level.coerceIn(0, 2),
+            legacy = emptyMap(),
+        )
+        val sealed = NoteCrypto.sealContent(
+            contentKey = key,
+            containerId = containerId,
+            boundId = oid,
+            kind = ContentKind.OBJECT,
+            plaintext = PayloadCodec.serialize(payload).toByteArray(StandardCharsets.UTF_8),
+            random = random,
+        )
+        val saved = client.saveObject(creds, oid, sealed, 0L, gen, UUID.randomUUID().toString())
+        val ver = (saved as? SaveObjectResult.Saved)?.version ?: 1L
+        return NotePage(
+            id = oid,
+            title = payload.title,
+            body = payload.body,
+            section = payload.section,
+            order = payload.order,
+            level = payload.level ?: 0,
+            version = ver,
+            savedAt = "",
+            legacy = payload.legacy,
+        )
+    }
+
+    fun savePage(
+        creds: SessionCredentials,
+        containerId: String,
+        page: NotePage,
+        nextOrderAfterPage: String? = null,
+        idempotencyKey: String = UUID.randomUUID().toString(),
+    ): PageSaveOutcome {
+        val payload = ObjectPayload.Page(
+            title = page.title,
+            body = page.body,
+            section = page.section?.takeIf { it != NotebookHierarchy.QUICK_NOTES && Ids.isValid("obj", it) },
+            order = page.order,
+            level = page.level.coerceIn(0, 2),
+            legacy = page.legacy,
+        )
+        val (key, gen) = try {
+            writeKey(creds, containerId)
+        } catch (_: Exception) {
+            val edit = PendingEdit(containerId, page.id, payload, page.version, idempotencyKey)
+            queuePending(edit)
+            return PageSaveOutcome.QueuedOffline(edit)
+        }
+        val sealed = NoteCrypto.sealContent(
+            contentKey = key,
+            containerId = containerId,
+            boundId = page.id,
+            kind = ContentKind.OBJECT,
+            plaintext = PayloadCodec.serialize(payload).toByteArray(StandardCharsets.UTF_8),
+            random = random,
+        )
+        val result = try {
+            client.saveObject(creds, page.id, sealed, page.version, gen, idempotencyKey)
+        } catch (e: ApiException) {
+            if (e.status in 500..599 || e.status == 429) {
+                val edit = PendingEdit(containerId, page.id, payload, page.version, idempotencyKey)
+                queuePending(edit)
+                return PageSaveOutcome.QueuedOffline(edit)
+            }
+            throw e
+        } catch (_: java.io.IOException) {
+            val edit = PendingEdit(containerId, page.id, payload, page.version, idempotencyKey)
+            queuePending(edit)
+            return PageSaveOutcome.QueuedOffline(edit)
+        }
+
+        return when (result) {
+            is SaveObjectResult.Saved -> {
+                pendingEdits.removeAll { it.objectId == page.id && it.idempotencyKey == idempotencyKey }
+                PageSaveOutcome.Saved(page.copy(version = result.version))
+            }
+            is SaveObjectResult.Conflict -> {
+                pendingEdits.removeAll { it.objectId == page.id && it.idempotencyKey == idempotencyKey }
+                recoverConflicts(creds, containerId, page.id, nextOrderAfterPage)
+            }
+        }
+    }
+
+    fun deleteObject(creds: SessionCredentials, objectId: String) {
+        client.deleteObject(creds, objectId)
+    }
+
+    fun flushPendingEdits(creds: SessionCredentials): Int {
+        var flushed = 0
+        val snapshot = pendingEdits.toList()
+        for (edit in snapshot) {
+            val pagePayload = edit.payload as? ObjectPayload.Page ?: continue
+            val tempPage = NotePage(
+                id = edit.objectId,
+                title = pagePayload.title,
+                body = pagePayload.body,
+                section = pagePayload.section,
+                order = pagePayload.order,
+                level = pagePayload.level ?: 0,
+                version = edit.baseVersion,
+                savedAt = "",
+                legacy = pagePayload.legacy,
+            )
+            when (savePage(creds, edit.containerId, tempPage, idempotencyKey = edit.idempotencyKey)) {
+                is PageSaveOutcome.Saved, is PageSaveOutcome.RecoveredConflict -> flushed++
+                is PageSaveOutcome.QueuedOffline -> break
+            }
+        }
+        return flushed
+    }
+
+    private fun recoverConflicts(
+        creds: SessionCredentials,
+        containerId: String,
+        objectId: String,
+        nextOrderAfterPage: String?,
+    ): PageSaveOutcome.RecoveredConflict {
+        val floor = trust.containers[containerId] ?: ContainerTrustFloor()
+        val ring = keyrings[containerId] ?: openContainerRing(creds, containerId)
+        val serverRaw = client.readObject(creds, objectId)
+        val serverKey = ring[serverRaw.keyGeneration]
+            ?: throw GeneralSecurityException("Missing key generation ${serverRaw.keyGeneration} for $containerId")
+        val serverPlain = String(
+            NoteCrypto.openContent(serverKey, containerId, objectId, ContentKind.OBJECT, serverRaw.bytes, !floor.migratedV2).plaintext,
+            StandardCharsets.UTF_8,
+        )
+        val serverPayload = PayloadCodec.parse(serverPlain) as? ObjectPayload.Page
+            ?: throw GeneralSecurityException("Invalid server page payload during conflict recovery")
+        val serverPage = NotePage(
+            id = objectId,
+            title = serverPayload.title,
+            body = serverPayload.body,
+            section = serverPayload.section,
+            order = serverPayload.order,
+            level = serverPayload.level ?: 0,
+            version = serverRaw.version,
+            savedAt = serverRaw.savedAt,
+            legacy = serverPayload.legacy,
+        )
+
+        val unresolved = client.listConflicts(creds, objectId).filter { !it.resolved }
+        val rejected = mutableListOf<NotebookHierarchy.RejectedConflict>()
+        for (conflict in unresolved) {
+            val cKey = ring[conflict.keyGeneration] ?: continue
+            val cBytes = client.readConflict(creds, conflict.id)
+            val opened = runCatching {
+                NoteCrypto.openContent(cKey, containerId, objectId, ContentKind.OBJECT, cBytes, !floor.migratedV2)
+            }.getOrNull() ?: continue
+            val parsed = PayloadCodec.parse(String(opened.plaintext, StandardCharsets.UTF_8)) as? ObjectPayload.Page ?: continue
+            rejected.add(NotebookHierarchy.RejectedConflict(conflict.id, conflict.createdAt, parsed))
+        }
+
+        val grouped = NotebookHierarchy.groupConflicts(serverPage.title, serverPage.body, rejected)
+        for (id in grouped.resolveOnlyIds) {
+            client.resolveConflict(creds, id)
+        }
+        val createdCopies = mutableListOf<NotePage>()
+        var cursorOrder = serverPage.order
+        for (group in grouped.copies) {
+            val copyOrder = try {
+                OrderKey.between(cursorOrder, nextOrderAfterPage)
+            } catch (_: IllegalArgumentException) {
+                OrderKey.between(cursorOrder, null)
+            }
+            val copyTitle = (group.payload.title.ifBlank { "Untitled" }) + " (conflict copy)"
+            val copy = createPage(
+                creds = creds,
+                containerId = containerId,
+                sectionId = serverPage.section,
+                title = copyTitle,
+                document = NoteDocument.parse(group.payload.body),
+                explicitOrder = copyOrder,
+                level = serverPage.level,
+            )
+            cursorOrder = copy.order
+            createdCopies.add(copy)
+            for (cid in group.conflictIds) {
+                client.resolveConflict(creds, cid)
+            }
+        }
+        return PageSaveOutcome.RecoveredConflict(serverPage = serverPage, conflictCopies = createdCopies)
+    }
+
+    private fun syncContainer(creds: SessionCredentials, remote: RemoteContainer): NotebookSnapshot {
+        val prev = trust.containers[remote.id] ?: ContainerTrustFloor()
+        if (remote.keyGeneration < prev.keyGeneration || remote.sharedGeneration < prev.sharedGeneration) {
+            throw GeneralSecurityException("Server rolled back key generation for ${remote.id}")
+        }
+        var floor = prev.copy(
+            keyGeneration = maxOf(prev.keyGeneration, remote.keyGeneration),
+            sharedGeneration = maxOf(prev.sharedGeneration, remote.sharedGeneration),
+        )
+
+        val ring = openContainerRing(creds, remote.id)
+        keyrings[remote.id] = ring
+
+        var notebookName = "Untitled notebook"
+        val metaKey = ring[remote.keyGeneration] ?: ring[remote.sharedGeneration]
+        if (remote.metaCiphertextB64.isNotEmpty() && metaKey != null) {
+            val metaBytes = Base64.getDecoder().decode(remote.metaCiphertextB64)
+            val opened = NoteCrypto.openContent(
+                contentKey = metaKey,
+                containerId = remote.id,
+                boundId = remote.id,
+                kind = ContentKind.CONTAINER_META,
+                sealed = metaBytes,
+                allowV1 = !floor.migratedV2,
+            )
+            val metaJson = JSONObject(String(opened.plaintext, StandardCharsets.UTF_8))
+            notebookName = metaJson.optString("name", "").ifBlank { "Untitled notebook" }
+            val hasMarker = !opened.legacyV1 && metaJson.optInt("objects", 0) == 2
+            if (hasMarker) {
+                floor = floor.copy(migratedV2 = true)
+            } else if (floor.migratedV2) {
+                throw GeneralSecurityException("Server rolled back v2 migration marker for ${remote.id}")
+            }
+        }
+        trust.containers[remote.id] = floor
+
+        val liveIds = LinkedHashSet<String>()
+        var cursor = "0"
+        while (true) {
+            val page = client.listChanges(creds, remote.id, since = cursor)
+            for (ch in page.changes) {
+                if (ch.kind != "object") continue
+                if (ch.deleted) liveIds.remove(ch.id) else liveIds.add(ch.id)
+            }
+            if (!page.hasMore || page.nextCursor == cursor) break
+            cursor = page.nextCursor
+        }
+
+        val groups = mutableListOf<SectionGroup>()
+        val sections = mutableListOf<Section>()
+        val pages = mutableListOf<NotePage>()
+        var unreadable = 0
+        for (oid in liveIds) {
+            val raw = try {
+                client.readObject(creds, oid)
+            } catch (e: ApiException) {
+                if (e.status == 404) {
+                    unreadable++
+                    continue
+                }
+                throw e
+            }
+            val key = ring[raw.keyGeneration]
+            if (key == null) {
+                unreadable++
+                continue
+            }
+            val opened = runCatching {
+                NoteCrypto.openContent(key, remote.id, oid, ContentKind.OBJECT, raw.bytes, !floor.migratedV2)
+            }.getOrNull()
+            if (opened == null) {
+                unreadable++
+                continue
+            }
+            val parsed = PayloadCodec.parse(String(opened.plaintext, StandardCharsets.UTF_8))
+            when (parsed) {
+                is ObjectPayload.GroupItem -> groups.add(
+                    SectionGroup(oid, parsed.title, parsed.color, parsed.order, parsed.group, raw.version),
+                )
+                is ObjectPayload.SectionItem -> sections.add(
+                    Section(oid, parsed.title, parsed.color, parsed.order, parsed.group, raw.version),
+                )
+                is ObjectPayload.Page -> pages.add(
+                    NotePage(
+                        id = oid,
+                        title = parsed.title,
+                        body = parsed.body,
+                        section = parsed.section,
+                        order = parsed.order,
+                        level = parsed.level ?: 0,
+                        version = raw.version,
+                        savedAt = raw.savedAt,
+                        legacy = parsed.legacy,
+                    ),
+                )
+                null -> unreadable++
+            }
+        }
+
+        return NotebookSnapshot(
+            notebook = NotebookSummary(
+                id = remote.id,
+                kind = remote.kind,
+                name = notebookName,
+                keyGeneration = remote.keyGeneration,
+                sharedGeneration = remote.sharedGeneration,
+                metaVersion = remote.metaVersion,
+                changeSeq = remote.changeSeq,
+                migratedV2 = floor.migratedV2,
+            ),
+            groups = NotebookHierarchy.sortedGroups(groups),
+            sections = NotebookHierarchy.sortedSections(sections),
+            pages = pages,
+            unreadableCount = unreadable,
+        )
+    }
+
+    private fun openContainerRing(creds: SessionCredentials, containerId: String): Map<Long, ByteArray> {
+        val trustedSenders = LinkedHashMap<String, ByteArray>()
+        trustedSenders[identityDeviceId] = identity.publicKey
+
+        val members = runCatching { client.listMembers(creds, containerId) }.getOrDefault(emptyList())
+        for (m in members) {
+            if (m.userId == userId || m.role !in setOf("owner", "admin")) continue
+            if (!Ids.isValid("usr", m.userId)) continue
+            val pubRecord = runCatching { client.userPublicIdentity(creds, m.userId) }.getOrNull() ?: continue
+            val pinned = trust.pinnedStewards[m.userId]
+            if (pinned != null && pinned != pubRecord.publicKeyBase64) {
+                continue // refuse unapproved colleague key change
+            }
+            val pubBytes = runCatching { Base64.getDecoder().decode(pubRecord.publicKeyBase64) }.getOrNull() ?: continue
+            if (runCatching { IdentityCrypto.validatePublicIdentity(pubBytes) }.isFailure) continue
+            trust.pinnedStewards.putIfAbsent(m.userId, pubRecord.publicKeyBase64)
+            trustedSenders[pubRecord.deviceId] = pubBytes
+        }
+
+        val envelopes = client.listEnvelopes(creds, containerId)
+        val ring = LinkedHashMap<Long, ByteArray>()
+        for (env in envelopes) {
+            if (env.deviceId != identityDeviceId || env.keyGeneration <= 0L) continue
+            val raw = runCatching { Base64.getDecoder().decode(env.envelopeB64) }.getOrNull() ?: continue
+            val senderDeviceId = runCatching { EnvelopeCrypto.envelopeSender(env.alg, raw) }.getOrNull() ?: continue
+            val senderPub = trustedSenders[senderDeviceId] ?: continue
+            val ck = runCatching {
+                EnvelopeCrypto.openEnvelope(
+                    alg = env.alg,
+                    envelope = raw,
+                    recipientPrivateKey = identity.privateKey,
+                    orgId = orgId,
+                    containerId = containerId,
+                    generation = env.keyGeneration,
+                    recipientDeviceId = identityDeviceId,
+                    senderPublicKey = senderPub,
+                )
+            }.getOrNull() ?: continue
+            if (ck.size == 32) {
+                ring[env.keyGeneration] = ck
+            }
+        }
+        return ring
+    }
+
+    private fun writeKey(creds: SessionCredentials, containerId: String): Pair<ByteArray, Long> {
+        val ring = keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
+        val gen = trust.containers[containerId]?.keyGeneration?.takeIf { it > 0L }
+            ?: ring.keys.maxOrNull()
+            ?: throw GeneralSecurityException("No key available to write to notebook $containerId")
+        val key = ring[gen] ?: throw GeneralSecurityException("Missing key generation $gen for $containerId")
+        return key to gen
+    }
+
+    private fun queuePending(edit: PendingEdit) {
+        pendingEdits.removeAll { it.objectId == edit.objectId }
+        pendingEdits.add(edit)
+    }
+}

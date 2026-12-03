@@ -35,10 +35,11 @@ Root owns the Gradle build, channel brand flavors, security policy, CI workflows
 - **Security contracts:**
   - `allowBackup="false"`, `fullBackupContent="false"`, `dataExtractionRules` excluding all cloud-backup and device-transfer domains, `usesCleartextTraffic="false"`, system CAs only (`network_security_config.xml`).
   - `FLAG_SECURE` and `setHideOverlayWindows(true)` on every activity (screenshots permitted only in debug builds compiled with `-PallowScreenshots=true`).
-  - All production HTTP traffic passes through `DeviceTls.authApi()` (`CertFloor`: RSA >= 2048, EC >= 256, SHA-2+ signatures; optional leaf-cert SHA-256 pin; redirects disabled).
+  - All production HTTP traffic passes through `DeviceTls.authApi()` (`OkHttpClient` inside `core/AuthApi.kt` with `CertFloor`: RSA >= 2048, EC >= 256, SHA-2+ signatures; optional leaf-cert SHA-256 pin; redirects disabled).
   - Passwords never leave the device: self-hosted password sign-in derives `authSecret` via PBKDF2-HMAC-SHA256 (`>= 600_000` iterations) + HKDF-SHA256 (`kynotes/auth/v1`), matching `kynotes-server`.
   - End-to-end cryptography (`core/PqCrypto.kt`, `core/IdentityCrypto.kt`, `core/EnvelopeCrypto.kt`, `core/LinkCrypto.kt`, `core/NoteCrypto.kt`) implements `KyNotes-server`'s exact wire formats (X-Wing KEM 0x647A + HybridSig ML-DSA-65/Ed25519, AES-256-GCM content v2 with bound AAD, Crockford 128-bit recovery codes, v3 PQ device linking, read-only v2/v3 envelope and v1 content support) and is verified against the server's frozen protocol test vectors in `app/src/test/resources/protocol/`.
-  - Session credentials and unwrapped identity keys are sealed on disk via Android Keystore `AES/GCM/NoPadding` (`storage/SessionStore.kt`, `storage/IdentityVault.kt`, StrongBox when available).
+  - Note sync (`core/NotesClient.kt`, `core/NotesSyncEngine.kt`, `core/NoteDocument.kt`, `core/NoteModel.kt`, `core/LocalSearch.kt`) uses OneNote-style notebooks, section groups, sections, and `kynotes.blocknote.v1` rich-text pages (with legacy TipTap v1 read support and read-only canvas preservation), HTTP 409 conflict-copy recovery, offline pending-edit queuing, and on-device search.
+  - Session credentials, unwrapped identity keys, offline note snapshots, trust floors, and pending edits are sealed on disk via Android Keystore `AES/GCM/NoPadding` (`storage/SessionStore.kt`, `storage/IdentityVault.kt`, `storage/EncryptedNoteCache.kt`, StrongBox when available).
   - Exported components are strictly gated by `checkExportedComponents<Variant>`.
   - No Google Play Services, Firebase, analytics, or telemetry in F-Droid/GitHub/Play builds without explicit coordinator/owner approval.
 - **Dependency verification:** Any dependency change must regenerate `gradle/verification-metadata.xml` locally (`./gradlew --write-verification-metadata sha256 help`) in its own commit. Never regenerate in CI.
@@ -52,6 +53,11 @@ Root owns the Gradle build, channel brand flavors, security policy, CI workflows
     lintPlayDebug lintGithubDebug lintFdroidDebug \
     checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug \
     checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
+  ```
+- End-to-end client test against a real `kynotes-server` binary (with production push relays disabled):
+  ```bash
+  KYNOTES_SERVER_BIN=/path/to/kynotes-server PUSH_RELAY_URL= APNS_RELAY_URL= \
+    ./gradlew testPlayDebugUnitTest --tests '*RealServerTest'
   ```
 - Jazzer fuzz test: `JAZZER_FUZZ=1 ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.notes.core.PairUriFuzzTest'`
 - Unsigned release assembly & Play-Services / cert-fixture checks: `./gradlew :app:assembleRelease`

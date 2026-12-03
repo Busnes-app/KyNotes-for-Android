@@ -15,7 +15,7 @@ import java.nio.charset.StandardCharsets
 class AuthApiTest {
     private lateinit var server: HttpServer
     private lateinit var origin: String
-    private val api = AuthApi(tls = { _, _ -> }, allowLoopbackHttp = true)
+    private val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
 
     @Before
     fun start() {

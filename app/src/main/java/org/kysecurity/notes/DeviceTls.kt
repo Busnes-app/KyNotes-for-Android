@@ -7,7 +7,6 @@ import org.kysecurity.notes.core.floorTls
 import java.security.KeyStore
 import java.security.cert.CertificateException
 import java.util.concurrent.ConcurrentHashMap
-import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
@@ -28,10 +27,10 @@ object DeviceTls {
     }
 
     fun authApi(): AuthApi {
-        val tls = Tls { conn: HttpsURLConnection, pin: String? ->
-            val host = conn.url.host.takeIf { it.isNotBlank() }
+        val tls = Tls { host: String, pin: String? ->
+            val clean = host.takeIf { it.isNotBlank() }
                 ?: throw CertificateException("Missing target host for TLS validation")
-            ofHost(host).secure(conn, pin)
+            ofHost(clean).contextFor(clean, pin)
         }
         return AuthApi(tls = tls, allowLoopbackHttp = false)
     }

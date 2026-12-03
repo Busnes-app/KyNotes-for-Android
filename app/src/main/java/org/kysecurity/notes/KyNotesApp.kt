@@ -2,6 +2,8 @@ package org.kysecurity.notes
 
 import android.app.Application
 import org.kysecurity.notes.core.AuthApi
+import org.kysecurity.notes.core.NotesClient
+import org.kysecurity.notes.storage.EncryptedNoteCache
 import org.kysecurity.notes.storage.IdentityVault
 import org.kysecurity.notes.storage.PreferencesStore
 import org.kysecurity.notes.storage.SessionStore
@@ -11,19 +13,25 @@ class KyNotesApp : Application() {
         private set
     lateinit var identityVault: IdentityVault
         private set
+    lateinit var noteCache: EncryptedNoteCache
+        private set
     lateinit var preferencesStore: PreferencesStore
         private set
     lateinit var authApi: AuthApi
         private set
     lateinit var signInController: SignInController
         private set
+    lateinit var notesClient: NotesClient
+        private set
 
     override fun onCreate() {
         super.onCreate()
         sessionStore = SessionStore(this)
         identityVault = IdentityVault(this)
+        noteCache = EncryptedNoteCache(this)
         preferencesStore = PreferencesStore(this)
         authApi = DeviceTls.authApi()
+        notesClient = NotesClient(authApi)
         signInController = SignInController(
             authApi = authApi,
             loadSession = { sessionStore.load() },

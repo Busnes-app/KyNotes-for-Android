@@ -4,14 +4,18 @@ import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.security.interfaces.ECPublicKey
 import java.security.interfaces.RSAPublicKey
-import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 
+data class TlsContext(
+    val socketFactory: SSLSocketFactory,
+    val trustManager: X509TrustManager,
+)
+
 /** Settles how one HTTPS connection is trusted, before anything is sent over it. */
 fun interface Tls {
-    fun secure(conn: HttpsURLConnection, pin: String?)
+    fun contextFor(host: String, pin: String?): TlsContext?
 }
 
 /**
@@ -69,15 +73,15 @@ fun floorTls(
     validate: (Array<X509Certificate>, String) -> List<X509Certificate>,
 ): Tls = object : Tls {
     @Volatile
-    private var last: Pair<String?, SSLSocketFactory>? = null
+    private var last: Pair<String?, TlsContext>? = null
 
-    override fun secure(conn: HttpsURLConnection, pin: String?) {
-        val factory = last?.takeIf { it.first == pin }?.second ?: SSLContext.getInstance("TLS").run {
-            init(null, arrayOf(FloorTrustManager(base, validate, pin)), null)
-            socketFactory.also { last = pin to it }
+    override fun contextFor(host: String, pin: String?): TlsContext =
+        last?.takeIf { it.first == pin }?.second ?: run {
+            val tm = FloorTrustManager(base, validate, pin)
+            val ssl = SSLContext.getInstance("TLS")
+            ssl.init(null, arrayOf(tm), null)
+            TlsContext(ssl.socketFactory, tm).also { last = pin to it }
         }
-        conn.sslSocketFactory = factory
-    }
 }
 
 private class FloorTrustManager(

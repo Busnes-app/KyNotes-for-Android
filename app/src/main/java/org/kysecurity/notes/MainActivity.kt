@@ -89,9 +89,13 @@ class MainActivity : ComponentActivity() {
 
                     else -> AppShell(
                         account = active,
+                        notesClient = app.notesClient,
+                        identityVault = app.identityVault,
+                        noteCache = app.noteCache,
                         railOnRight = railOnRight,
                         onOpenSettings = { showSettings = true },
                         onSignOut = {
+                            app.noteCache.clear()
                             showSettings = false
                             app.signInController.signOut()
                         },

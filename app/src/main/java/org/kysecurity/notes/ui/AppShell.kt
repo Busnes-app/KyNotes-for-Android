@@ -1,6 +1,5 @@
 package org.kysecurity.notes.ui
 
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -15,8 +14,6 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -30,17 +27,32 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import org.kysecurity.notes.BuildConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.kysecurity.notes.R
+import org.kysecurity.notes.core.NotePage
+import org.kysecurity.notes.core.NotebookHierarchy
+import org.kysecurity.notes.core.NotebookSnapshot
+import org.kysecurity.notes.core.NotesClient
+import org.kysecurity.notes.core.NotesSyncEngine
+import org.kysecurity.notes.core.PageSaveOutcome
+import org.kysecurity.notes.core.SessionCredentials
+import org.kysecurity.notes.core.TrustState
+import org.kysecurity.notes.storage.CachedWorkspace
+import org.kysecurity.notes.storage.EncryptedNoteCache
+import org.kysecurity.notes.storage.IdentityVault
 import org.kysecurity.notes.storage.StoredAccount
 
 private enum class TopDestination { NOTEBOOKS, SEARCH }
@@ -55,14 +67,281 @@ private enum class TopDestination { NOTEBOOKS, SEARCH }
 @Composable
 fun AppShell(
     account: StoredAccount,
+    notesClient: NotesClient,
+    identityVault: IdentityVault,
+    noteCache: EncryptedNoteCache,
     railOnRight: Boolean,
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
 ) {
     var destination by remember { mutableStateOf(TopDestination.NOTEBOOKS) }
+    var snapshots by remember(account.userId) { mutableStateOf<List<NotebookSnapshot>>(emptyList()) }
+    var selectedNotebookId by remember(account.userId) { mutableStateOf<String?>(null) }
+    var selectedSectionId by remember(account.userId) { mutableStateOf(NotebookHierarchy.QUICK_NOTES) }
+    var selectedPageId by remember(account.userId) { mutableStateOf<String?>(null) }
+    var syncStatus by remember(account.userId) { mutableStateOf<String?>(null) }
+    var pendingCount by remember(account.userId) { mutableStateOf(0) }
+    val scope = rememberCoroutineScope()
+
+    val creds = remember(account) {
+        SessionCredentials(
+            origin = account.origin,
+            pin = account.pin,
+            sessionCookie = account.sessionCookie,
+            csrfToken = account.csrfToken,
+            deviceId = account.deviceId,
+            deviceSecret = account.deviceSecret,
+        )
+    }
+
+    fun <T> withEngine(trust: TrustState, block: (NotesSyncEngine) -> T): T? {
+        if (account.userId.isBlank()) return null
+        val held = identityVault.load(account.userId) ?: return null
+        return held.use { identity ->
+            val engine = NotesSyncEngine(
+                client = notesClient,
+                userId = identity.userId,
+                identityDeviceId = identity.deviceId,
+                orgId = identity.orgId,
+                identity = identity.keyPair,
+                trust = trust,
+            )
+            block(engine)
+        }
+    }
+
+    fun persistCache(nextSnapshots: List<NotebookSnapshot>, engine: NotesSyncEngine) {
+        if (account.userId.isNotBlank()) {
+            noteCache.save(
+                account.userId,
+                CachedWorkspace(nextSnapshots, engine.trust, engine.pendingEditsSnapshot()),
+            )
+        }
+    }
+
+    fun triggerSync() {
+        scope.launch {
+            syncStatus = "Syncing…"
+            try {
+                val (synced, pending) = withContext(Dispatchers.IO) {
+                    val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(it) }
+                    withEngine(cached?.trust ?: TrustState()) { engine ->
+                        if (cached != null) engine.loadPendingEdits(cached.pendingEdits)
+                        engine.flushPendingEdits(creds)
+                        val fresh = engine.syncAll(creds)
+                        persistCache(fresh, engine)
+                        fresh to engine.pendingEditsSnapshot().size
+                    } ?: ((cached?.snapshots ?: emptyList()) to (cached?.pendingEdits?.size ?: 0))
+                }
+                snapshots = synced
+                pendingCount = pending
+                if (selectedNotebookId == null && synced.isNotEmpty()) {
+                    selectedNotebookId = synced.first().notebook.id
+                    selectedSectionId = synced.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
+                }
+                syncStatus = null
+            } catch (e: Exception) {
+                syncStatus = e.message ?: "Offline (showing encrypted cache)"
+            }
+        }
+    }
+
+    LaunchedEffect(account.userId, account.origin) {
+        val cached = withContext(Dispatchers.IO) {
+            account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(it) }
+        }
+        if (cached != null) {
+            snapshots = cached.snapshots
+            pendingCount = cached.pendingEdits.size
+            if (selectedNotebookId == null && cached.snapshots.isNotEmpty()) {
+                selectedNotebookId = cached.snapshots.first().notebook.id
+                selectedSectionId = cached.snapshots.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
+            }
+        }
+        triggerSync()
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isWide = maxWidth >= 600.dp
+
+        val mainContent: @Composable () -> Unit = {
+            when (destination) {
+                TopDestination.NOTEBOOKS -> NotesWorkspace(
+                    isWide = isWide,
+                    snapshots = snapshots,
+                    selectedNotebookId = selectedNotebookId,
+                    selectedSectionId = selectedSectionId,
+                    selectedPageId = selectedPageId,
+                    syncStatus = syncStatus,
+                    pendingCount = pendingCount,
+                    onSelectNotebook = { id ->
+                        selectedNotebookId = id
+                        val snap = snapshots.firstOrNull { it.notebook.id == id }
+                        selectedSectionId = snap?.sections?.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
+                        selectedPageId = null
+                    },
+                    onSelectSection = { sec ->
+                        selectedSectionId = sec
+                        selectedPageId = null
+                    },
+                    onSelectPage = { pageId -> selectedPageId = pageId },
+                    onRefresh = { triggerSync() },
+                    onCreateNotebook = { name ->
+                        scope.launch {
+                            syncStatus = "Creating notebook…"
+                            try {
+                                val created = withContext(Dispatchers.IO) {
+                                    val cached = noteCache.load(account.userId)
+                                    withEngine(cached?.trust ?: TrustState()) { engine ->
+                                        val nb = engine.createNotebook(creds, name)
+                                        val updated = snapshots + nb
+                                        persistCache(updated, engine)
+                                        nb to updated
+                                    } ?: error("Encryption identity not unlocked")
+                                }
+                                snapshots = created.second
+                                selectedNotebookId = created.first.notebook.id
+                                selectedSectionId = NotebookHierarchy.QUICK_NOTES
+                                selectedPageId = null
+                                syncStatus = null
+                            } catch (e: Exception) {
+                                syncStatus = e.message ?: "Could not create notebook"
+                            }
+                        }
+                    },
+                    onCreateSection = { containerId, title ->
+                        scope.launch {
+                            try {
+                                val (sec, updated) = withContext(Dispatchers.IO) {
+                                    val cached = noteCache.load(account.userId)
+                                    withEngine(cached?.trust ?: TrustState()) { engine ->
+                                        val snap = snapshots.first { it.notebook.id == containerId }
+                                        val lastOrder = snap.sections.lastOrNull()?.order
+                                        val created = engine.createSection(creds, containerId, title, afterOrder = lastOrder)
+                                        val next = snapshots.map {
+                                            if (it.notebook.id == containerId) it.copy(sections = it.sections + created) else it
+                                        }
+                                        persistCache(next, engine)
+                                        created to next
+                                    } ?: error("Encryption identity not unlocked")
+                                }
+                                snapshots = updated
+                                selectedSectionId = sec.id
+                            } catch (e: Exception) {
+                                syncStatus = e.message ?: "Could not create section"
+                            }
+                        }
+                    },
+                    onCreatePage = { containerId, sectionId ->
+                        scope.launch {
+                            try {
+                                val (page, updated) = withContext(Dispatchers.IO) {
+                                    val cached = noteCache.load(account.userId)
+                                    withEngine(cached?.trust ?: TrustState()) { engine ->
+                                        val snap = snapshots.first { it.notebook.id == containerId }
+                                        val existing = NotebookHierarchy.pagesInSection(snap.pages, snap.sections, sectionId)
+                                        val created = engine.createPage(
+                                            creds = creds,
+                                            containerId = containerId,
+                                            sectionId = sectionId,
+                                            title = "",
+                                            afterOrder = existing.lastOrNull()?.order,
+                                        )
+                                        val next = snapshots.map {
+                                            if (it.notebook.id == containerId) it.copy(pages = it.pages + created) else it
+                                        }
+                                        persistCache(next, engine)
+                                        created to next
+                                    } ?: error("Encryption identity not unlocked")
+                                }
+                                snapshots = updated
+                                selectedPageId = page.id
+                            } catch (e: Exception) {
+                                syncStatus = e.message ?: "Could not create page"
+                            }
+                        }
+                    },
+                    onSavePage = { containerId, edited ->
+                        scope.launch {
+                            try {
+                                val (nextSnapshots, nextPending, msg) = withContext(Dispatchers.IO) {
+                                    val cached = noteCache.load(account.userId)
+                                    withEngine(cached?.trust ?: TrustState()) { engine ->
+                                        if (cached != null) engine.loadPendingEdits(cached.pendingEdits)
+                                        when (val outcome = engine.savePage(creds, containerId, edited)) {
+                                            is PageSaveOutcome.Saved -> {
+                                                val updated = snapshots.map { s ->
+                                                    if (s.notebook.id != containerId) s
+                                                    else s.copy(pages = s.pages.map { if (it.id == edited.id) outcome.page else it })
+                                                }
+                                                persistCache(updated, engine)
+                                                Triple(updated, engine.pendingEditsSnapshot().size, null)
+                                            }
+                                            is PageSaveOutcome.RecoveredConflict -> {
+                                                val updated = snapshots.map { s ->
+                                                    if (s.notebook.id != containerId) s
+                                                    else s.copy(
+                                                        pages = s.pages.map { if (it.id == edited.id) outcome.serverPage else it } + outcome.conflictCopies,
+                                                    )
+                                                }
+                                                persistCache(updated, engine)
+                                                Triple(updated, engine.pendingEditsSnapshot().size, "Conflict detected: saved a sibling conflict copy")
+                                            }
+                                            is PageSaveOutcome.QueuedOffline -> {
+                                                val updated = snapshots.map { s ->
+                                                    if (s.notebook.id != containerId) s
+                                                    else s.copy(pages = s.pages.map { if (it.id == edited.id) edited else it })
+                                                }
+                                                persistCache(updated, engine)
+                                                Triple(updated, engine.pendingEditsSnapshot().size, "Saved offline; will sync when online")
+                                            }
+                                        }
+                                    } ?: error("Encryption identity not unlocked")
+                                }
+                                snapshots = nextSnapshots
+                                pendingCount = nextPending
+                                syncStatus = msg
+                            } catch (e: Exception) {
+                                syncStatus = e.message ?: "Could not save page"
+                            }
+                        }
+                    },
+                    onDeletePage = { containerId, pageId ->
+                        scope.launch {
+                            try {
+                                val updated = withContext(Dispatchers.IO) {
+                                    val cached = noteCache.load(account.userId)
+                                    withEngine(cached?.trust ?: TrustState()) { engine ->
+                                        engine.deleteObject(creds, pageId)
+                                        val next = snapshots.map { s ->
+                                            if (s.notebook.id != containerId) s
+                                            else s.copy(pages = s.pages.filterNot { it.id == pageId })
+                                        }
+                                        persistCache(next, engine)
+                                        next
+                                    } ?: error("Encryption identity not unlocked")
+                                }
+                                snapshots = updated
+                                if (selectedPageId == pageId) selectedPageId = null
+                            } catch (e: Exception) {
+                                syncStatus = e.message ?: "Could not delete page"
+                            }
+                        }
+                    },
+                )
+
+                TopDestination.SEARCH -> SearchScreen(
+                    snapshots = snapshots,
+                    onSelectHit = { hit ->
+                        selectedNotebookId = hit.containerId
+                        selectedSectionId = hit.sectionId
+                        selectedPageId = hit.pageId
+                        destination = TopDestination.NOTEBOOKS
+                    },
+                )
+            }
+        }
+
         if (isWide) {
             val rail: @Composable () -> Unit = {
                 NavigationRail(
@@ -84,9 +363,7 @@ fun AppShell(
                     Spacer(Modifier.weight(1f))
                 }
             }
-            Scaffold(
-                containerColor = MaterialTheme.colorScheme.background,
-            ) { innerPadding ->
+            Scaffold(containerColor = MaterialTheme.colorScheme.background) { innerPadding ->
                 Row(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
                     if (!railOnRight) {
                         rail()
@@ -94,7 +371,7 @@ fun AppShell(
                     }
                     Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
                         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                            DestinationContent(destination = destination)
+                            mainContent()
                         }
                         AccountFooter(
                             account = account,
@@ -136,48 +413,8 @@ fun AppShell(
                 },
             ) { innerPadding ->
                 Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                    DestinationContent(destination = destination)
+                    mainContent()
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DestinationContent(destination: TopDestination) {
-    Column(
-        modifier = Modifier.fillMaxSize().padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text(
-            text = when (destination) {
-                TopDestination.NOTEBOOKS -> stringResource(R.string.nav_notebooks)
-                TopDestination.SEARCH -> stringResource(R.string.nav_search)
-            },
-            style = MaterialTheme.typography.headlineSmall,
-            color = MaterialTheme.colorScheme.onBackground,
-        )
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        ) {
-            Column(
-                modifier = Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.home_placeholder_title, BuildConfig.BRAND_NAME),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = when (destination) {
-                        TopDestination.NOTEBOOKS -> stringResource(R.string.home_placeholder_body)
-                        TopDestination.SEARCH -> stringResource(R.string.search_placeholder_body)
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
     }
