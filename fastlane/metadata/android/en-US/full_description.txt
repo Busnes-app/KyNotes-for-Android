@@ -1,0 +1,17 @@
+KyNotes is the Android client for a self-hosted KyNotes server.
+
+END-TO-END ENCRYPTED
+• Notebooks, sections, pages and titles are encrypted on your device before they leave your phone.
+• Keys are protected in the Android Keystore (StrongBox when available).
+• Your server never sees plaintext notes or your password.
+
+ORGANIZED LIKE A NOTEBOOK
+• Notebook → section → page hierarchy designed for phones and foldables.
+• Choose from six suite color palettes in light and dark mode.
+
+BUILT FOR PRIVACY
+• Screenshots and Android cloud/device backups are blocked.
+• Connects only over HTTPS with strict TLS certificate strength checks.
+• No ads, no analytics, no telemetry and no Google Play Services.
+
+KyNotes is open source under the MIT license. Built on Ky Technologies.

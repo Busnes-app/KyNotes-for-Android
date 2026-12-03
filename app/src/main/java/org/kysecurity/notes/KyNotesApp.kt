@@ -1,0 +1,22 @@
+package org.kysecurity.notes
+
+import android.app.Application
+import org.kysecurity.notes.core.AuthApi
+import org.kysecurity.notes.storage.PreferencesStore
+import org.kysecurity.notes.storage.SessionStore
+
+class KyNotesApp : Application() {
+    lateinit var sessionStore: SessionStore
+        private set
+    lateinit var preferencesStore: PreferencesStore
+        private set
+    lateinit var authApi: AuthApi
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        sessionStore = SessionStore(this)
+        preferencesStore = PreferencesStore(this)
+        authApi = DeviceTls.authApi()
+    }
+}

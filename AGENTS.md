@@ -1,0 +1,60 @@
+# Engineering principles
+
+- Require automated tests for major new functionality. Address compiler and linter warnings by fixing valid warnings or documenting false positives in the source or `app/lint.xml`; never silently ignore them.
+
+**Boundary discipline.** Validate, narrow types, and handle errors at system boundaries — URIs, server responses, persisted blobs, and external intents. Inside the boundary, trust the types. Business logic and wire/crypto primitives live in pure Kotlin under `app/src/main/java/org/kysecurity/notes/core/` with zero Android imports (`SourceRulesTest`).
+
+**Separate before serializing shared state.** Give independent state its own owned file or key rather than sharing mutable state across actors.
+
+# DOX framework
+
+- AGENTS.md files are binding work contracts for their subtrees.
+- Read root `AGENTS.md` and every child `AGENTS.md` on the route to files you edit before making changes.
+- Update the nearest owning `AGENTS.md` whenever scope, contracts, workflows, or verification checks change.
+
+## Purpose
+
+`Busnes-app/KyNotes-for-Android` is the native Android client (`org.kysecurity.notes`, Material 3 + Jetpack Compose) for end-to-end encrypted `KyNotes-server` notebooks.
+
+## Ownership
+
+Root owns the Gradle build, channel brand flavors, security policy, CI workflows, and fastlane metadata. Wire formats and crypto specifications belong to `Busnes-app/KyNotes-server`; this repository implements the Android client and verifies against the server's protocol vectors and real server binary.
+
+## Local Contracts
+
+- **Package ID:** `org.kysecurity.notes` (never change).
+- **Channel flavors (`dimension = "channel"`):**
+  - `play`: Krotri brand from `app/brand-build-krotri.json` (`Krotri Notes`, launcher label `Notes`, `Krotri Account`, Heather Light/Dark in `app/src/play/res/`, operator line `"Krotri is operated by busnes.app LLC. Built on Ky Technologies."`).
+  - `github` and `fdroid`: Ky brand from `app/brand-build.json` (`KyNotes`, launcher label `KyNotes`, `KyIdentity`, Busnes Light/Dark in `app/src/main/res/`, operator line `"Built on Ky Technologies."`).
+  - `fastlane/metadata/android/en-US/` uses Ky branding.
+  - Refresh brand JSONs from `ky-ui`: `node <ky-ui>/scripts/brand.mjs <ky-ui>/src/brand.json > app/brand-build.json` and `node <ky-ui>/scripts/brand.mjs <ky-ui>/src/brand-krotri.json > app/brand-build-krotri.json`.
+- **UI contracts:**
+  - Account footer shows username and role on the left, Settings and Sign out as icon buttons on the right (never the visible text `"Sign out"`).
+  - Account, Phones & apps, and Appearance live inside Settings, never as top-level navigation items.
+  - Wide foldables (`>= 600.dp`) place the `NavigationRail` on the right by default, with a Left/Right switch in Settings → Appearance.
+- **Security contracts:**
+  - `allowBackup="false"`, `fullBackupContent="false"`, `dataExtractionRules` excluding all cloud-backup and device-transfer domains, `usesCleartextTraffic="false"`, system CAs only (`network_security_config.xml`).
+  - `FLAG_SECURE` and `setHideOverlayWindows(true)` on every activity (screenshots permitted only in debug builds compiled with `-PallowScreenshots=true`).
+  - All production HTTP traffic passes through `DeviceTls.authApi()` (`CertFloor`: RSA >= 2048, EC >= 256, SHA-2+ signatures; optional leaf-cert SHA-256 pin; redirects disabled).
+  - Passwords never leave the device: self-hosted password sign-in derives `authSecret` via PBKDF2-HMAC-SHA256 (`>= 600_000` iterations) + HKDF-SHA256 (`kynotes/auth/v1`), matching `kynotes-server`.
+  - Session credentials and keys are sealed on disk via Android Keystore `AES/GCM/NoPadding` (StrongBox when available).
+  - Exported components are strictly gated by `checkExportedComponents<Variant>`.
+  - No Google Play Services, Firebase, analytics, or telemetry in F-Droid/GitHub/Play builds without explicit coordinator/owner approval.
+- **Dependency verification:** Any dependency change must regenerate `gradle/verification-metadata.xml` locally (`./gradlew --write-verification-metadata sha256 help`) in its own commit. Never regenerate in CI.
+
+## Verification
+
+- Unit tests, lint, and exported-component gate across all three flavors:
+  ```bash
+  ./gradlew \
+    testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest \
+    lintPlayDebug lintGithubDebug lintFdroidDebug \
+    checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug \
+    checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
+  ```
+- Jazzer fuzz test: `JAZZER_FUZZ=1 ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.notes.core.PairUriFuzzTest'`
+- Unsigned release assembly & Play-Services / cert-fixture checks: `./gradlew :app:assembleRelease`
+
+## Child DOX Index
+
+None yet.

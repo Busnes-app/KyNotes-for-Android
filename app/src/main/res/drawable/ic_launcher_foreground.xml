@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Placeholder Ky arch + note glyph until owner supplies final Krotri/Ky icon art. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Note sheet -->
+    <path
+        android:fillColor="#f2efe8"
+        android:pathData="M34,26 h28 l12,12 v44 a4,4 0 0,1 -4,4 h-36 a4,4 0 0,1 -4,-4 v-52 a4,4 0 0,1 4,-4 z" />
+    <!-- Folded corner -->
+    <path
+        android:fillColor="#cccfcf"
+        android:pathData="M62,26 v12 h12 z" />
+    <!-- Ky arch accent -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#bf3f18"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:pathData="M42,72 v-14 a12,12 0 0,1 24,0 v14" />
+</vector>
