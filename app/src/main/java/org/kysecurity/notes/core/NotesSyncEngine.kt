@@ -565,6 +565,128 @@ class NotesSyncEngine(
         return key to gen
     }
 
+    fun uploadAttachment(
+        creds: SessionCredentials,
+        containerId: String,
+        pageId: String,
+        pageVersion: Long,
+        name: String,
+        mimeType: String,
+        plaintextBytes: ByteArray,
+    ): DecryptedAttachment {
+        val (contentKey, gen) = writeKey(creds, containerId)
+        val sealedBody = NoteCrypto.sealContent(
+            contentKey = contentKey,
+            containerId = containerId,
+            boundId = pageId,
+            kind = ContentKind.ATTACHMENT,
+            plaintext = plaintextBytes,
+            random = random,
+        )
+        val expectedDigest = SharingAndAttachments.sha256Hex(sealedBody)
+        val session = client.createUpload(
+            creds = creds,
+            containerId = containerId,
+            declaredBytes = sealedBody.size.toLong(),
+            expectedDigestHex = expectedDigest,
+        )
+        val chunkSize = session.chunkBytes.coerceAtLeast(1024)
+        var offset = 0
+        var chunkIndex = 0L
+        while (offset < sealedBody.size) {
+            val end = minOf(offset + chunkSize, sealedBody.size)
+            val slice = sealedBody.copyOfRange(offset, end)
+            client.uploadChunk(creds, session.uploadId, chunkIndex, slice)
+            offset = end
+            chunkIndex++
+        }
+        val metaJson = SharingAndAttachments.buildAttachmentMetaJson(name, mimeType, plaintextBytes.size.toLong())
+        val sealedMeta = NoteCrypto.sealContent(
+            contentKey = contentKey,
+            containerId = containerId,
+            boundId = pageId,
+            kind = ContentKind.ATTACHMENT_META,
+            plaintext = metaJson,
+            random = random,
+        )
+        val finalized = client.finalizeUpload(
+            creds = creds,
+            uploadId = session.uploadId,
+            metadataCiphertextB64 = Base64.getEncoder().encodeToString(sealedMeta),
+            keyGeneration = gen,
+        )
+        client.attachToObject(creds, pageId, finalized.attachmentId, pageVersion)
+        val (safeName, safeMime, safeSize) = SharingAndAttachments.parseAttachmentMetaJson(metaJson)
+        return DecryptedAttachment(
+            id = finalized.attachmentId,
+            name = safeName,
+            mimeType = safeMime,
+            plaintextSize = safeSize,
+            ciphertextBytes = finalized.bytes,
+            keyGeneration = gen,
+        )
+    }
+
+    fun listAttachments(
+        creds: SessionCredentials,
+        containerId: String,
+        pageId: String,
+    ): List<DecryptedAttachment> {
+        val ring = keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
+        val remote = client.listObjectAttachments(creds, pageId)
+        val out = mutableListOf<DecryptedAttachment>()
+        for (att in remote) {
+            val key = ring[att.keyGeneration] ?: continue
+            val metaBytes = runCatching {
+                val raw = Base64.getDecoder().decode(att.metadataCiphertextB64)
+                NoteCrypto.openContent(key, containerId, pageId, ContentKind.ATTACHMENT_META, raw, allowV1 = false).plaintext
+            }.getOrNull() ?: continue
+            val (name, mime, size) = runCatching {
+                SharingAndAttachments.parseAttachmentMetaJson(metaBytes)
+            }.getOrNull() ?: continue
+            out.add(
+                DecryptedAttachment(
+                    id = att.id,
+                    name = name,
+                    mimeType = mime,
+                    plaintextSize = size,
+                    ciphertextBytes = att.bytes,
+                    keyGeneration = att.keyGeneration,
+                ),
+            )
+        }
+        return out
+    }
+
+    fun downloadAttachment(
+        creds: SessionCredentials,
+        containerId: String,
+        pageId: String,
+        attachmentId: String,
+        keyGeneration: Long,
+    ): ByteArray {
+        val ring = keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
+        val key = ring[keyGeneration]
+            ?: throw GeneralSecurityException("Missing key generation $keyGeneration for attachment $attachmentId")
+        val ciphertext = client.downloadAttachment(creds, attachmentId)
+        return NoteCrypto.openContent(key, containerId, pageId, ContentKind.ATTACHMENT, ciphertext, allowV1 = false).plaintext
+    }
+
+    fun deleteAttachment(creds: SessionCredentials, pageId: String, attachmentId: String) {
+        client.deleteObjectAttachment(creds, pageId, attachmentId)
+    }
+
+    fun createShareLink(
+        creds: SessionCredentials,
+        title: String,
+        body: String,
+        ttlDays: Long = 7L,
+    ): CreatedShareLink = SharingAndAttachments.createShareLink(client, creds, title, body, ttlDays, random)
+
+    fun listShareLinks(creds: SessionCredentials): List<RemoteShareLink> = client.listShareLinks(creds)
+
+    fun revokeShareLink(creds: SessionCredentials, linkId: String) = client.revokeShareLink(creds, linkId)
+
     private fun queuePending(edit: PendingEdit) {
         pendingEdits.removeAll { it.objectId == edit.objectId }
         pendingEdits.add(edit)

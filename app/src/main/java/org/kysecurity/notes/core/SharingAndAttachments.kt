@@ -1,0 +1,130 @@
+package org.kysecurity.notes.core
+
+import org.json.JSONObject
+import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.security.GeneralSecurityException
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+import java.util.Base64
+
+data class DecryptedAttachment(
+    val id: String,
+    val name: String,
+    val mimeType: String,
+    val plaintextSize: Long,
+    val ciphertextBytes: Long,
+    val keyGeneration: Long,
+)
+
+data class CreatedShareLink(
+    val id: String,
+    val token: String,
+    val expiresAt: String,
+    val url: String,
+)
+
+data class OpenedShareNote(
+    val title: String,
+    val body: String,
+)
+
+/**
+ * Pure-Kotlin helpers for encrypted attachments (`ContentKind.ATTACHMENT` + `ATTACHMENT_META`)
+ * and sealed share links (`${origin}/share/${token}#${key}`) matching KyNotes-server web format.
+ */
+object SharingAndAttachments {
+    const val MAX_SHARE_DAYS = 30L
+    private const val SHARE_TOKEN_LEN = 43
+
+    fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val out = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            out.append(Character.forDigit((b.toInt() ushr 4) and 0xF, 16))
+            out.append(Character.forDigit(b.toInt() and 0xF, 16))
+        }
+        return out.toString()
+    }
+
+    fun buildAttachmentMetaJson(name: String, mimeType: String, size: Long): ByteArray {
+        val safeName = name.trim().ifBlank { "attachment" }.take(255)
+        val safeMime = mimeType.trim().ifBlank { "application/octet-stream" }.take(128)
+        return JSONObject()
+            .put("name", safeName)
+            .put("type", safeMime)
+            .put("size", size.coerceAtLeast(0L))
+            .toString()
+            .toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun parseAttachmentMetaJson(bytes: ByteArray): Triple<String, String, Long> {
+        val json = JSONObject(String(bytes, StandardCharsets.UTF_8))
+        val name = json.optString("name", "attachment").ifBlank { "attachment" }
+        val mime = json.optString("type", "application/octet-stream").ifBlank { "application/octet-stream" }
+        val size = json.optLong("size", 0L).coerceAtLeast(0L)
+        return Triple(name, mime, size)
+    }
+
+    fun createShareLink(
+        client: NotesClient,
+        creds: SessionCredentials,
+        title: String,
+        body: String,
+        ttlDays: Long = 7L,
+        random: SecureRandom = SecureRandom(),
+    ): CreatedShareLink {
+        val clampedDays = ttlDays.coerceIn(1L, MAX_SHARE_DAYS)
+        val payloadJson = JSONObject()
+            .put("title", title)
+            .put("body", body)
+            .toString()
+            .toByteArray(StandardCharsets.UTF_8)
+        val (ciphertext, keyB64Url) = NoteCrypto.sealSharePayload(payloadJson, random)
+        val ctB64Url = Base64.getUrlEncoder().withoutPadding().encodeToString(ciphertext)
+        // Stay comfortably below server's 30-day hard ceiling even with clock skew.
+        val expiresAt = Instant.now()
+            .plus(clampedDays, ChronoUnit.DAYS)
+            .minus(5, ChronoUnit.MINUTES)
+            .truncatedTo(ChronoUnit.SECONDS)
+            .toString()
+        val created = client.createSealedShareLink(creds, ctB64Url, expiresAt)
+        val url = "${creds.origin.trimEnd('/')}/share/${created.token}#$keyB64Url"
+        return CreatedShareLink(
+            id = created.id,
+            token = created.token,
+            expiresAt = created.expiresAt,
+            url = url,
+        )
+    }
+
+    fun openShareUrl(
+        client: NotesClient,
+        shareUrl: String,
+        allowLoopbackHttp: Boolean = false,
+        pin: String? = null,
+    ): OpenedShareNote {
+        val uri = URI(shareUrl.trim())
+        val origin = PairUri.parseOrigin("${uri.scheme}://${uri.authority}", allowLoopbackHttp)
+            ?: throw IllegalArgumentException("Share URL must use HTTPS")
+        val path = uri.rawPath.orEmpty()
+        if (!path.startsWith("/share/")) {
+            throw IllegalArgumentException("Not a KyNotes share URL")
+        }
+        val token = path.removePrefix("/share/")
+        if (token.length != SHARE_TOKEN_LEN || token.contains('/')) {
+            throw IllegalArgumentException("Invalid share link token")
+        }
+        val keyFragment = uri.rawFragment?.takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("Share link is missing its decryption key fragment")
+        val ciphertext = client.fetchSealedShareLink(origin, token, pin)
+        val plaintext = NoteCrypto.openSharePayload(ciphertext, keyFragment)
+        val json = JSONObject(String(plaintext, StandardCharsets.UTF_8))
+        return OpenedShareNote(
+            title = json.optString("title", ""),
+            body = json.optString("body", ""),
+        )
+    }
+}

@@ -175,6 +175,60 @@ class RealServerTest {
                     val searchHits = LocalSearch.search(syncedA, "bamboo")
                     assertEquals(1, searchHits.size)
                     assertEquals("Day 2", searchHits[0].pageTitle)
+
+                    // Attachments: Client A encrypts & uploads an attachment bound to Day 1;
+                    // Client B lists, decrypts metadata, downloads & verifies exact plaintext, then deletes.
+                    val sampleBytes = "KyNotes encrypted attachment payload 12345".toByteArray(StandardCharsets.UTF_8)
+                    val uploaded = engineA.uploadAttachment(
+                        creds = credsA,
+                        containerId = nb.notebook.id,
+                        pageId = recovered.serverPage.id,
+                        pageVersion = recovered.serverPage.version,
+                        name = "itinerary.txt",
+                        mimeType = "text/plain",
+                        plaintextBytes = sampleBytes,
+                    )
+                    assertTrue(Ids.isValid("att", uploaded.id))
+                    val listedByB = engineB.listAttachments(credsB, nb.notebook.id, recovered.serverPage.id)
+                    assertEquals(1, listedByB.size)
+                    assertEquals("itinerary.txt", listedByB[0].name)
+                    assertEquals("text/plain", listedByB[0].mimeType)
+                    assertEquals(sampleBytes.size.toLong(), listedByB[0].plaintextSize)
+                    val downloadedByB = engineB.downloadAttachment(
+                        creds = credsB,
+                        containerId = nb.notebook.id,
+                        pageId = recovered.serverPage.id,
+                        attachmentId = listedByB[0].id,
+                        keyGeneration = listedByB[0].keyGeneration,
+                    )
+                    assertEquals(String(sampleBytes, StandardCharsets.UTF_8), String(downloadedByB, StandardCharsets.UTF_8))
+                    engineA.deleteAttachment(credsA, recovered.serverPage.id, uploaded.id)
+                    assertTrue(engineB.listAttachments(credsB, nb.notebook.id, recovered.serverPage.id).isEmpty())
+
+                    // Sealed share links: Client A seals a share link, unauthenticated reader opens via
+                    // GET /api/v1/share-links/{token} + #fragment key, then Client A lists and revokes it.
+                    val shareLink = engineA.createShareLink(
+                        creds = credsA,
+                        title = recovered.serverPage.title,
+                        body = recovered.serverPage.body,
+                        ttlDays = 7L,
+                    )
+                    assertTrue(shareLink.url.startsWith("$origin/share/"))
+                    assertTrue(shareLink.url.contains('#'))
+                    val opened = SharingAndAttachments.openShareUrl(
+                        client = notesClient,
+                        shareUrl = shareLink.url,
+                        allowLoopbackHttp = true,
+                    )
+                    assertEquals(recovered.serverPage.title, opened.title)
+                    assertEquals(recovered.serverPage.body, opened.body)
+                    val liveLinks = engineA.listShareLinks(credsA)
+                    assertTrue(liveLinks.any { it.id == shareLink.id })
+                    engineA.revokeShareLink(credsA, shareLink.id)
+                    val afterRevoke = runCatching {
+                        SharingAndAttachments.openShareUrl(notesClient, shareLink.url, allowLoopbackHttp = true)
+                    }
+                    assertTrue("Revoked share link must fail to open", afterRevoke.isFailure)
                 } finally {
                     idB.close()
                 }

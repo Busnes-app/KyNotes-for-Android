@@ -19,10 +19,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -48,6 +50,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.kysecurity.notes.R
+import org.kysecurity.notes.core.DecryptedAttachment
 import org.kysecurity.notes.core.NoteDocument
 import org.kysecurity.notes.core.NotePage
 import org.kysecurity.notes.core.NotebookHierarchy
@@ -75,6 +78,8 @@ fun NotesWorkspace(
     onCreatePage: (String, String) -> Unit,
     onSavePage: (String, NotePage) -> Unit,
     onDeletePage: (String, String) -> Unit,
+    onCreateShareLink: (NotePage) -> Unit = {},
+    onOpenAttachments: (String, NotePage) -> Unit = { _, _ -> },
 ) {
     val activeSnapshot = snapshots.firstOrNull { it.notebook.id == selectedNotebookId } ?: snapshots.firstOrNull()
     var showNewNotebookDialog by remember { mutableStateOf(false) }
@@ -124,6 +129,8 @@ fun NotesWorkspace(
             onBack = { onSelectPage(null) },
             onSave = { updated -> onSavePage(activeSnapshot.notebook.id, updated) },
             onDelete = { onDeletePage(activeSnapshot.notebook.id, activePage.id) },
+            onShare = { current -> onCreateShareLink(current) },
+            onAttachments = { current -> onOpenAttachments(activeSnapshot.notebook.id, current) },
             modifier = Modifier.fillMaxSize(),
         )
         return
@@ -316,6 +323,8 @@ fun NotesWorkspace(
                     onBack = {},
                     onSave = { updated -> onSavePage(activeSnapshot.notebook.id, updated) },
                     onDelete = { onDeletePage(activeSnapshot.notebook.id, activePage.id) },
+                    onShare = { current -> onCreateShareLink(current) },
+                    onAttachments = { current -> onOpenAttachments(activeSnapshot.notebook.id, current) },
                     modifier = Modifier.weight(1f).fillMaxHeight(),
                 )
             } else {
@@ -339,6 +348,8 @@ private fun PageEditorPane(
     onBack: () -> Unit,
     onSave: (NotePage) -> Unit,
     onDelete: () -> Unit,
+    onShare: (NotePage) -> Unit,
+    onAttachments: (NotePage) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var title by remember(page.id, page.version) { mutableStateOf(page.title) }
@@ -361,6 +372,12 @@ private fun PageEditorPane(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
             )
+            IconButton(onClick = { onAttachments(page.copy(title = title, body = doc.toWireJson())) }) {
+                Icon(Icons.Rounded.AttachFile, contentDescription = stringResource(R.string.notes_attachments))
+            }
+            IconButton(onClick = { onShare(page.copy(title = title, body = doc.toWireJson())) }) {
+                Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.notes_share_link))
+            }
             IconButton(
                 onClick = {
                     onSave(page.copy(title = title, body = doc.toWireJson()))
