@@ -128,6 +128,7 @@ fun SignInScreen(
                     tabs.forEachIndexed { index, (tab, label) ->
                         SegmentedButton(
                             selected = selectedTab == tab,
+                            enabled = !busy,
                             onClick = {
                                 selectedTab = tab
                                 clearErrors()
@@ -256,19 +257,30 @@ fun SignInScreen(
                                                     localError = "Enter your email or username."
                                                     return@Button
                                                 }
+                                                val reqEmail = email
                                                 localBusy = true
                                                 scope.launch {
                                                     try {
                                                         val route = withContext(Dispatchers.IO) {
-                                                            if ('@' in email) {
-                                                                authApi.signInRoute(origin, email)
+                                                            if ('@' in reqEmail) {
+                                                                authApi.signInRoute(origin, reqEmail)
                                                             } else {
                                                                 SignInRouteKind.PASSWORD
                                                             }
                                                         }
-                                                        detectedRoute = route
+                                                        if (selectedTab == SignInTab.SELF_HOSTED &&
+                                                            PairUri.parseOrigin(serverUrl) == origin &&
+                                                            email == reqEmail
+                                                        ) {
+                                                            detectedRoute = route
+                                                        }
                                                     } catch (e: Exception) {
-                                                        localError = e.message ?: "Could not reach server."
+                                                        if (selectedTab == SignInTab.SELF_HOSTED &&
+                                                            PairUri.parseOrigin(serverUrl) == origin &&
+                                                            email == reqEmail
+                                                        ) {
+                                                            localError = e.message ?: "Could not reach server."
+                                                        }
                                                     } finally {
                                                         localBusy = false
                                                     }
