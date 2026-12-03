@@ -24,8 +24,8 @@ Root owns the Gradle build, channel brand flavors, security policy, CI workflows
 
 - **Package ID:** `org.kysecurity.notes` (never change).
 - **Channel flavors (`dimension = "channel"`):**
-  - `play`: Krotri brand from `app/brand-build-krotri.json` (`Krotri Notes`, launcher label `Notes`, `Krotri Account`, Heather Light/Dark in `app/src/play/res/`, operator line `"Krotri is operated by busnes.app LLC. Built on Ky Technologies."`).
-  - `github` and `fdroid`: Ky brand from `app/brand-build.json` (`KyNotes`, launcher label `KyNotes`, `KyIdentity`, Busnes Light/Dark in `app/src/main/res/`, operator line `"Built on Ky Technologies."`).
+  - `play`: Krotri brand from `app/brand-build-krotri.json` (`Krotri Notes`, launcher label `Notes`, `Krotri Account`, Heather Light/Dark and Krotri adaptive/monochrome/mipmap launcher icons in `app/src/play/res/`, round icon override in `app/src/play/AndroidManifest.xml`, Play Store 512×512 icon and 1024×500 feature graphic in `store/play/en-US/images/`, operator line `"Krotri is operated by busnes.app LLC. Built on Ky Technologies."`).
+  - `github` and `fdroid`: Ky brand from `app/brand-build.json` (`KyNotes`, launcher label `KyNotes`, `KyIdentity`, Busnes Light/Dark and Ky launcher icons in `app/src/main/res/`, operator line `"Built on Ky Technologies."`).
   - `fastlane/metadata/android/en-US/` uses Ky branding.
   - Refresh brand JSONs from `ky-ui`: `node <ky-ui>/scripts/brand.mjs <ky-ui>/src/brand.json > app/brand-build.json` and `node <ky-ui>/scripts/brand.mjs <ky-ui>/src/brand-krotri.json > app/brand-build-krotri.json`.
 - **UI contracts:**
@@ -33,6 +33,7 @@ Root owns the Gradle build, channel brand flavors, security policy, CI workflows
   - Account, Phones & apps, and Appearance live inside Settings, never as top-level navigation items.
   - Wide foldables (`>= 600.dp`) place the `NavigationRail` on the right by default, with a Left/Right switch in Settings → Appearance.
 - **Security contracts:**
+  - Private vulnerability reporting stays enabled in GitHub; `SECURITY.md` owns the linked reporting form.
   - `allowBackup="false"`, `fullBackupContent="false"`, `dataExtractionRules` excluding all cloud-backup and device-transfer domains, `usesCleartextTraffic="false"`, system CAs only (`network_security_config.xml`).
   - `FLAG_SECURE` and `setHideOverlayWindows(true)` on every activity (screenshots permitted only in debug builds compiled with `-PallowScreenshots=true`).
   - All production HTTP traffic passes through `DeviceTls.authApi()` (`OkHttpClient` inside `core/AuthApi.kt` with `CertFloor`: RSA >= 2048, EC >= 256, SHA-2+ signatures; optional leaf-cert SHA-256 pin; redirects disabled).

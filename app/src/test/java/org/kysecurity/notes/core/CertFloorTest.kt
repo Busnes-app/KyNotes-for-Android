@@ -55,6 +55,18 @@ class CertFloorTest {
         val sha1Leaf = cert("CN=Sha1Leaf", "CN=Root", rsa2048, rsa2048, "SHA1withRSA")
         val root = cert("CN=Root", "CN=Root", rsa2048, rsa2048, "SHA256withRSA")
         assertThrows(CertificateException::class.java) { CertFloor.check(listOf(sha1Leaf, root)) }
+
+        val pssSha1Leaf = cert("CN=PssSha1Leaf", "CN=Root", rsa2048, rsa2048, "SHA1withRSAandMGF1")
+        assertThrows(CertificateException::class.java) { CertFloor.check(listOf(pssSha1Leaf, root)) }
+    }
+
+    @Test
+    fun acceptsRsaPssWithSha256() {
+        val rootKey = rsa(2048)
+        val leafKey = rsa(2048)
+        val root = cert("CN=Root", "CN=Root", rootKey, rootKey, "SHA256withRSA")
+        val pssLeaf = cert("CN=PssLeaf", "CN=Root", leafKey, rootKey, "SHA256withRSAandMGF1")
+        CertFloor.check(listOf(pssLeaf, root))
     }
 
     private fun rsa(bits: Int): KeyPair =

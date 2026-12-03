@@ -48,9 +48,18 @@ class NotesSyncEngine(
     private val identity: IdentityKeyPair,
     val trust: TrustState = TrustState(),
     private val random: SecureRandom = SecureRandom(),
-) {
+) : AutoCloseable {
     private val keyrings = LinkedHashMap<String, Map<Long, ByteArray>>()
     private val pendingEdits = mutableListOf<PendingEdit>()
+
+    override fun close() {
+        for (ring in keyrings.values) {
+            for (key in ring.values) {
+                key.fill(0)
+            }
+        }
+        keyrings.clear()
+    }
 
     fun pendingEditsSnapshot(): List<PendingEdit> = pendingEdits.toList()
 

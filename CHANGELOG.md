@@ -2,9 +2,12 @@
 
 ## Unreleased
 
+- Link the private vulnerability reporting form from the security policy.
+
 - Initial Android scaffold (`org.kysecurity.notes`) with `play` (Krotri Notes / Heather), `github`, and `fdroid` (KyNotes / Busnes) channel flavors.
 - Hosted (OIDC browser + QR pairing) and self-hosted (email-first PBKDF2 password-derived login) sign-in flows with Keystore-sealed session storage and TLS certificate floor enforcement.
 - Foldable-ready Material 3 + Jetpack Compose shell with Settings (Account, Phones & apps, Appearance, About).
 - Post-quantum end-to-end crypto core (`PqCrypto`, `IdentityCrypto`, `EnvelopeCrypto`, `LinkCrypto`, `NoteCrypto`) verified against all `KyNotes-server` protocol test vectors, plus `IdentityVault` Keystore sealing and password identity unlock/creation.
 - Encrypted notebooks, section groups, sections, and rich-text `kynotes.blocknote.v1` page editor with sync, HTTP 409 conflict-copy recovery, Keystore-sealed offline cache (`EncryptedNoteCache`), on-device search (`LocalSearch`), and real `KyNotes-server` integration tests in CI.
+- Krotri Notes adaptive/monochrome/mipmap launcher icons in the `play` flavor and Play Store icon/feature graphic under `store/play/en-US/images/` (Ky flavors keep the Ky launcher icon).
 - Encrypted page attachments (chunked upload, decrypt, list, delete) and sealed end-to-end encrypted share links (`#fragment` key, create/open/list/revoke) verified against a real `KyNotes-server` binary.
