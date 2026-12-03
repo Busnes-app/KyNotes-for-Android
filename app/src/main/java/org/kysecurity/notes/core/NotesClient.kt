@@ -663,7 +663,7 @@ class NotesClient(private val authApi: AuthApi) {
         val json = parseObject(res.body)
         val id = json.optString("id", "")
         val token = json.optString("token", "")
-        if (!Ids.isValid("shl", id) || token.isEmpty()) {
+        if (!Ids.isValid("shl", id) || !SharingAndAttachments.isValidShareToken(token)) {
             throw ApiException(res.status, "invalid_response", "Server returned incomplete share link")
         }
         return RemoteShareLinkCreated(

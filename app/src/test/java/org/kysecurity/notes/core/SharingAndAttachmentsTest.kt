@@ -42,5 +42,12 @@ class SharingAndAttachmentsTest {
         assertThrows(IllegalArgumentException::class.java) {
             SharingAndAttachments.openShareUrl(dummyClient, "https://notes.example.com/other/$validToken#$validKey")
         }
+        assertThrows(IllegalArgumentException::class.java) {
+            SharingAndAttachments.openShareUrl(dummyClient, "https://notes.example.com/share/${"A".repeat(42)}!#$validKey")
+        }
+        assertEquals(true, SharingAndAttachments.isValidShareToken(validToken))
+        assertEquals(false, SharingAndAttachments.isValidShareToken("bad#fragment_token_1234567890"))
+        assertEquals(false, SharingAndAttachments.isValidShareToken("bad/path_token_1234567890123"))
+        assertEquals(false, SharingAndAttachments.isValidShareToken("short"))
     }
 }

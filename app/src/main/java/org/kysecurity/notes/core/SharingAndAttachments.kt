@@ -38,6 +38,9 @@ data class OpenedShareNote(
 object SharingAndAttachments {
     const val MAX_SHARE_DAYS = 30L
     private const val SHARE_TOKEN_LEN = 43
+    private val SHARE_TOKEN_RE = Regex("^[A-Za-z0-9_-]{16,128}$")
+
+    fun isValidShareToken(token: String): Boolean = SHARE_TOKEN_RE.matches(token)
 
     fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -114,7 +117,7 @@ object SharingAndAttachments {
             throw IllegalArgumentException("Not a KyNotes share URL")
         }
         val token = path.removePrefix("/share/")
-        if (token.length != SHARE_TOKEN_LEN || token.contains('/')) {
+        if (token.length != SHARE_TOKEN_LEN || !isValidShareToken(token)) {
             throw IllegalArgumentException("Invalid share link token")
         }
         val keyFragment = uri.rawFragment?.takeIf { it.isNotBlank() }
