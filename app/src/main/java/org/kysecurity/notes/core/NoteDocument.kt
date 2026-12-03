@@ -35,7 +35,46 @@ data class PageDraft(
     val title: String,
     val document: NoteDocument,
     val baseVersion: Long,
+    val revision: Long = 0L,
 )
+
+/**
+ * Pure-Kotlin state transitions for unsaved page drafts so base versions are preserved across
+ * background refreshes and in-flight saves never clobber edits typed after pressing Save.
+ */
+object PageDrafts {
+    fun edit(existing: PageDraft?, pageVersion: Long, title: String, document: NoteDocument): PageDraft =
+        PageDraft(
+            title = title,
+            document = document,
+            baseVersion = existing?.baseVersion ?: pageVersion,
+            revision = (existing?.revision ?: 0L) + 1L,
+        )
+
+    fun pageForSave(page: NotePage, draft: PageDraft?): NotePage =
+        if (draft == null) page
+        else page.copy(
+            title = draft.title,
+            body = draft.document.toWireJson(),
+            version = draft.baseVersion,
+        )
+
+    fun afterSave(
+        drafts: Map<String, PageDraft>,
+        pageId: String,
+        submitted: PageDraft?,
+        savedVersion: Long?,
+    ): Map<String, PageDraft> {
+        val current = drafts[pageId] ?: return drafts
+        if (submitted == null || current == submitted) {
+            return drafts - pageId
+        }
+        if (savedVersion != null && current.baseVersion == submitted.baseVersion) {
+            return drafts + (pageId to current.copy(baseVersion = savedVersion))
+        }
+        return drafts
+    }
+}
 
 data class NoteBlock(
     val type: BlockType = BlockType.PARAGRAPH,

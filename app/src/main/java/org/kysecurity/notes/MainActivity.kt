@@ -16,6 +16,7 @@ import androidx.compose.runtime.setValue
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import org.kysecurity.notes.core.PageDraft
+import org.kysecurity.notes.core.PageDrafts
 import org.kysecurity.notes.ui.AppShell
 import org.kysecurity.notes.ui.KyNotesTheme
 import org.kysecurity.notes.ui.SettingsScreen
@@ -99,10 +100,13 @@ class MainActivity : ComponentActivity() {
                         notesClient = app.notesClient,
                         identityVault = app.identityVault,
                         noteCache = app.noteCache,
+                        workspaceMutex = app.workspaceMutex,
                         railOnRight = railOnRight,
                         drafts = pageDrafts,
                         onDraftChange = { pageId, draft -> pageDrafts = pageDrafts + (pageId to draft) },
-                        onClearDraft = { pageId -> pageDrafts = pageDrafts - pageId },
+                        onDraftSaved = { pageId, submitted, savedVersion ->
+                            pageDrafts = PageDrafts.afterSave(pageDrafts, pageId, submitted, savedVersion)
+                        },
                         onOpenSettings = { showSettings = true },
                         onSignOut = {
                             pageDrafts = emptyMap()

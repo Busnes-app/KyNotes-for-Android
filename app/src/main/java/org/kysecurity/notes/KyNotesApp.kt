@@ -1,6 +1,7 @@
 package org.kysecurity.notes
 
 import android.app.Application
+import kotlinx.coroutines.sync.Mutex
 import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.NotesClient
 import org.kysecurity.notes.storage.EncryptedNoteCache
@@ -23,6 +24,7 @@ class KyNotesApp : Application() {
         private set
     lateinit var notesClient: NotesClient
         private set
+    val workspaceMutex = Mutex()
 
     override fun onCreate() {
         super.onCreate()

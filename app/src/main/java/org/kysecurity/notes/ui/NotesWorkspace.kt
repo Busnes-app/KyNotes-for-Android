@@ -53,6 +53,7 @@ import org.kysecurity.notes.core.NotePage
 import org.kysecurity.notes.core.NotebookHierarchy
 import org.kysecurity.notes.core.NotebookSnapshot
 import org.kysecurity.notes.core.PageDraft
+import org.kysecurity.notes.core.PageDrafts
 
 /**
  * OneNote-style Notebook -> Section (+ Quick Notes) -> Page workspace.
@@ -76,7 +77,7 @@ fun NotesWorkspace(
     onCreateNotebook: (String) -> Unit,
     onCreateSection: (String, String) -> Unit,
     onCreatePage: (String, String) -> Unit,
-    onSavePage: (String, NotePage) -> Unit,
+    onSavePage: (String, NotePage, PageDraft?) -> Unit,
     onDeletePage: (String, String) -> Unit,
 ) {
     val activeSnapshot = snapshots.firstOrNull { it.notebook.id == selectedNotebookId } ?: snapshots.firstOrNull()
@@ -127,7 +128,7 @@ fun NotesWorkspace(
             onDraftChange = { onDraftChange(activePage.id, it) },
             showBack = true,
             onBack = { onSelectPage(null) },
-            onSave = { updated -> onSavePage(activeSnapshot.notebook.id, updated) },
+            onSave = { updated, submitted -> onSavePage(activeSnapshot.notebook.id, updated, submitted) },
             onDelete = { onDeletePage(activeSnapshot.notebook.id, activePage.id) },
             modifier = Modifier.fillMaxSize(),
         )
@@ -329,7 +330,7 @@ fun NotesWorkspace(
                     onDraftChange = { onDraftChange(activePage.id, it) },
                     showBack = false,
                     onBack = {},
-                    onSave = { updated -> onSavePage(activeSnapshot.notebook.id, updated) },
+                    onSave = { updated, submitted -> onSavePage(activeSnapshot.notebook.id, updated, submitted) },
                     onDelete = { onDeletePage(activeSnapshot.notebook.id, activePage.id) },
                     modifier = Modifier.weight(1f).fillMaxHeight(),
                 )
@@ -354,7 +355,7 @@ private fun PageEditorPane(
     onDraftChange: (PageDraft) -> Unit,
     showBack: Boolean,
     onBack: () -> Unit,
-    onSave: (NotePage) -> Unit,
+    onSave: (NotePage, PageDraft?) -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -368,7 +369,7 @@ private fun PageEditorPane(
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             if (showBack) {
                 IconButton(onClick = {
-                    if (dirty) onSave(page.copy(title = title, body = doc.toWireJson()))
+                    if (dirty) onSave(PageDrafts.pageForSave(page, draft), draft)
                     onBack()
                 }) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_back))
@@ -382,7 +383,7 @@ private fun PageEditorPane(
             )
             IconButton(
                 onClick = {
-                    onSave(page.copy(title = title, body = doc.toWireJson()))
+                    onSave(PageDrafts.pageForSave(page, draft), draft)
                 },
             ) {
                 Icon(Icons.Rounded.Save, contentDescription = stringResource(R.string.notes_save))
@@ -394,7 +395,7 @@ private fun PageEditorPane(
 
         OutlinedTextField(
             value = title,
-            onValueChange = { nextTitle -> onDraftChange(PageDraft(nextTitle, doc, page.version)) },
+            onValueChange = { nextTitle -> onDraftChange(PageDrafts.edit(draft, page.version, nextTitle, doc)) },
             label = { Text(stringResource(R.string.notes_page_title)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
@@ -403,7 +404,7 @@ private fun PageEditorPane(
         Column(modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
             BlockNoteEditor(
                 document = doc,
-                onDocumentChange = { nextDoc -> onDraftChange(PageDraft(title, nextDoc, page.version)) },
+                onDocumentChange = { nextDoc -> onDraftChange(PageDrafts.edit(draft, page.version, title, nextDoc)) },
                 modifier = Modifier.fillMaxWidth(),
             )
         }
