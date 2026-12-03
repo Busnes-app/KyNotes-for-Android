@@ -26,6 +26,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -33,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,36 +48,46 @@ import kotlinx.coroutines.withContext
 import org.kysecurity.notes.BuildConfig
 import org.kysecurity.notes.R
 import org.kysecurity.notes.core.AuthApi
-import org.kysecurity.notes.core.DeviceKeyGen
 import org.kysecurity.notes.core.PairUri
 import org.kysecurity.notes.core.SignInRouteKind
-import org.kysecurity.notes.storage.AuthMode
-import org.kysecurity.notes.storage.StoredAccount
 
 private enum class SignInTab { HOSTED, SELF_HOSTED, PAIR }
 
 @Composable
 fun SignInScreen(
     authApi: AuthApi,
+    signInBusy: Boolean,
+    signInError: String?,
+    awaitingSsoPair: Boolean,
     pendingScannedPairUri: String?,
     onClearScannedPairUri: () -> Unit,
+    onClearSignInError: () -> Unit,
     onRequestScanQr: () -> Unit,
     onOpenBrowserUrl: (String) -> Boolean,
-    onSignedIn: (StoredAccount) -> Unit,
+    onBrowserSsoOpened: () -> Unit,
+    onPasswordSignIn: (origin: String, username: String, password: CharArray) -> Unit,
+    onPairDevice: (PairUri) -> Unit,
 ) {
     val defaultTab = if (BuildConfig.DEFAULT_HOSTED) SignInTab.HOSTED else SignInTab.SELF_HOSTED
-    var selectedTab by remember { mutableStateOf(defaultTab) }
-    var serverUrl by remember {
+    var selectedTab by rememberSaveable { mutableStateOf(defaultTab) }
+    var serverUrl by rememberSaveable {
         mutableStateOf(if (BuildConfig.DEFAULT_HOSTED) AuthApi.HOSTED_ORIGIN else "")
     }
-    var email by remember { mutableStateOf("") }
+    var email by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var detectedRoute by remember { mutableStateOf<SignInRouteKind?>(null) }
-    var pairUriText by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var pairUriText by rememberSaveable { mutableStateOf("") }
+    var localBusy by remember { mutableStateOf(false) }
+    var localError by remember { mutableStateOf<String?>(null) }
+    val busy = localBusy || signInBusy
+    val errorMessage = localError ?: signInError
     val noBrowserError = stringResource(R.string.signin_no_browser)
     val scope = rememberCoroutineScope()
+
+    fun clearErrors() {
+        localError = null
+        onClearSignInError()
+    }
 
     if (pendingScannedPairUri != null) {
         pairUriText = pendingScannedPairUri
@@ -118,7 +130,7 @@ fun SignInScreen(
                             selected = selectedTab == tab,
                             onClick = {
                                 selectedTab = tab
-                                errorMessage = null
+                                clearErrors()
                                 detectedRoute = null
                                 if (tab == SignInTab.HOSTED && serverUrl.isBlank()) {
                                     serverUrl = AuthApi.HOSTED_ORIGIN
@@ -152,7 +164,7 @@ fun SignInScreen(
                                 )
                                 OutlinedTextField(
                                     value = serverUrl,
-                                    onValueChange = { serverUrl = it; errorMessage = null },
+                                    onValueChange = { serverUrl = it; clearErrors() },
                                     label = { Text(stringResource(R.string.signin_server_label)) },
                                     singleLine = true,
                                     enabled = !busy,
@@ -160,7 +172,7 @@ fun SignInScreen(
                                 )
                                 OutlinedTextField(
                                     value = email,
-                                    onValueChange = { email = it; errorMessage = null },
+                                    onValueChange = { email = it; clearErrors() },
                                     label = { Text(stringResource(R.string.signin_email_label)) },
                                     singleLine = true,
                                     enabled = !busy,
@@ -169,14 +181,17 @@ fun SignInScreen(
                                 )
                                 Button(
                                     onClick = {
-                                        errorMessage = null
+                                        clearErrors()
                                         val origin = PairUri.parseOrigin(serverUrl)
                                         if (origin == null) {
-                                            errorMessage = "Enter a valid HTTPS server URL."
+                                            localError = "Enter a valid HTTPS server URL."
                                             return@Button
                                         }
-                                        if (!onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
-                                            errorMessage = noBrowserError
+                                        if (onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
+                                            onBrowserSsoOpened()
+                                            selectedTab = SignInTab.PAIR
+                                        } else {
+                                            localError = noBrowserError
                                         }
                                     },
                                     enabled = !busy,
@@ -204,7 +219,7 @@ fun SignInScreen(
                                     onValueChange = {
                                         serverUrl = it
                                         detectedRoute = null
-                                        errorMessage = null
+                                        clearErrors()
                                     },
                                     label = { Text(stringResource(R.string.signin_server_label)) },
                                     placeholder = { Text(stringResource(R.string.signin_server_placeholder)) },
@@ -218,7 +233,7 @@ fun SignInScreen(
                                     onValueChange = {
                                         email = it
                                         detectedRoute = null
-                                        errorMessage = null
+                                        clearErrors()
                                     },
                                     label = { Text(stringResource(R.string.signin_email_label)) },
                                     singleLine = true,
@@ -231,17 +246,17 @@ fun SignInScreen(
                                     null -> {
                                         Button(
                                             onClick = {
-                                                errorMessage = null
+                                                clearErrors()
                                                 val origin = PairUri.parseOrigin(serverUrl)
                                                 if (origin == null) {
-                                                    errorMessage = "Enter a valid HTTPS server URL."
+                                                    localError = "Enter a valid HTTPS server URL."
                                                     return@Button
                                                 }
                                                 if (email.isBlank()) {
-                                                    errorMessage = "Enter your email or username."
+                                                    localError = "Enter your email or username."
                                                     return@Button
                                                 }
-                                                busy = true
+                                                localBusy = true
                                                 scope.launch {
                                                     try {
                                                         val route = withContext(Dispatchers.IO) {
@@ -253,9 +268,9 @@ fun SignInScreen(
                                                         }
                                                         detectedRoute = route
                                                     } catch (e: Exception) {
-                                                        errorMessage = e.message ?: "Could not reach server."
+                                                        localError = e.message ?: "Could not reach server."
                                                     } finally {
-                                                        busy = false
+                                                        localBusy = false
                                                     }
                                                 }
                                             },
@@ -269,7 +284,7 @@ fun SignInScreen(
                                     SignInRouteKind.PASSWORD -> {
                                         OutlinedTextField(
                                             value = password,
-                                            onValueChange = { password = it; errorMessage = null },
+                                            onValueChange = { password = it; clearErrors() },
                                             label = { Text(stringResource(R.string.signin_password_label)) },
                                             singleLine = true,
                                             enabled = !busy,
@@ -279,43 +294,15 @@ fun SignInScreen(
                                         )
                                         Button(
                                             onClick = {
-                                                errorMessage = null
+                                                clearErrors()
                                                 val origin = PairUri.parseOrigin(serverUrl)
                                                 if (origin == null) {
-                                                    errorMessage = "Enter a valid HTTPS server URL."
+                                                    localError = "Enter a valid HTTPS server URL."
                                                     return@Button
                                                 }
                                                 val pwChars = password.toCharArray()
                                                 password = ""
-                                                busy = true
-                                                scope.launch {
-                                                    try {
-                                                        val signedIn = withContext(Dispatchers.IO) {
-                                                            authApi.loginWithPassword(origin, email, pwChars).use { res ->
-                                                                StoredAccount(
-                                                                    origin = res.origin,
-                                                                    pin = null,
-                                                                    authMode = AuthMode.SESSION,
-                                                                    userId = res.user.id,
-                                                                    username = res.user.username,
-                                                                    role = res.user.role,
-                                                                    sessionCookie = res.sessionCookie,
-                                                                    csrfToken = res.csrfToken,
-                                                                    deviceId = res.identityDeviceId ?: "",
-                                                                    deviceSecret = "",
-                                                                    deviceFingerprint = "",
-                                                                    devicePrivateKeyB64 = "",
-                                                                )
-                                                            }
-                                                        }
-                                                        onSignedIn(signedIn)
-                                                    } catch (e: Exception) {
-                                                        errorMessage = e.message ?: "Sign-in failed."
-                                                    } finally {
-                                                        pwChars.fill('\u0000')
-                                                        busy = false
-                                                    }
-                                                }
+                                                onPasswordSignIn(origin, email, pwChars)
                                             },
                                             enabled = !busy,
                                             modifier = Modifier.fillMaxWidth(),
@@ -333,10 +320,14 @@ fun SignInScreen(
                                     SignInRouteKind.SSO -> {
                                         Button(
                                             onClick = {
+                                                clearErrors()
                                                 val origin = PairUri.parseOrigin(serverUrl) ?: return@Button
-                                                if (!onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
-                                            errorMessage = noBrowserError
-                                        }
+                                                if (onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
+                                                    onBrowserSsoOpened()
+                                                    selectedTab = SignInTab.PAIR
+                                                } else {
+                                                    localError = noBrowserError
+                                                }
                                             },
                                             enabled = !busy,
                                             modifier = Modifier.fillMaxWidth(),
@@ -358,6 +349,20 @@ fun SignInScreen(
                             }
 
                             SignInTab.PAIR -> {
+                                if (awaitingSsoPair) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        shape = MaterialTheme.shapes.small,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.signin_sso_pair_step),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.padding(12.dp),
+                                        )
+                                    }
+                                }
                                 OutlinedButton(
                                     onClick = onRequestScanQr,
                                     enabled = !busy,
@@ -369,7 +374,7 @@ fun SignInScreen(
                                 }
                                 OutlinedTextField(
                                     value = pairUriText,
-                                    onValueChange = { pairUriText = it; errorMessage = null },
+                                    onValueChange = { pairUriText = it; clearErrors() },
                                     label = { Text(stringResource(R.string.signin_pair_uri_label)) },
                                     placeholder = { Text(stringResource(R.string.signin_pair_uri_placeholder)) },
                                     singleLine = false,
@@ -379,43 +384,13 @@ fun SignInScreen(
                                 )
                                 Button(
                                     onClick = {
-                                        errorMessage = null
+                                        clearErrors()
                                         val parsed = PairUri.parse(pairUriText)
                                         if (parsed == null) {
-                                            errorMessage = "Enter or scan a valid HTTPS kynotes://pair link."
+                                            localError = "Enter or scan a valid HTTPS kynotes://pair link."
                                             return@Button
                                         }
-                                        busy = true
-                                        scope.launch {
-                                            try {
-                                                val account = withContext(Dispatchers.IO) {
-                                                    val keyPair = DeviceKeyGen.generateX25519()
-                                                    val registered = authApi.registerPairedDevice(
-                                                        pairUri = parsed,
-                                                        publicKeyBase64 = keyPair.publicKeyBase64,
-                                                    )
-                                                    StoredAccount(
-                                                        origin = registered.origin,
-                                                        pin = registered.pin,
-                                                        authMode = AuthMode.PAIRED_DEVICE,
-                                                        userId = "",
-                                                        username = parsed.host,
-                                                        role = "paired device",
-                                                        sessionCookie = "",
-                                                        csrfToken = "",
-                                                        deviceId = registered.deviceId,
-                                                        deviceSecret = registered.deviceSecret,
-                                                        deviceFingerprint = registered.fingerprint,
-                                                        devicePrivateKeyB64 = keyPair.privateKeyBase64,
-                                                    )
-                                                }
-                                                onSignedIn(account)
-                                            } catch (e: Exception) {
-                                                errorMessage = e.message ?: "Device pairing failed."
-                                            } finally {
-                                                busy = false
-                                            }
-                                        }
+                                        onPairDevice(parsed)
                                     },
                                     enabled = !busy,
                                     modifier = Modifier.fillMaxWidth(),
@@ -436,7 +411,7 @@ fun SignInScreen(
 
                         if (errorMessage != null) {
                             Text(
-                                text = errorMessage!!,
+                                text = errorMessage,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error,
                             )

@@ -12,11 +12,19 @@ class KyNotesApp : Application() {
         private set
     lateinit var authApi: AuthApi
         private set
+    lateinit var signInController: SignInController
+        private set
 
     override fun onCreate() {
         super.onCreate()
         sessionStore = SessionStore(this)
         preferencesStore = PreferencesStore(this)
         authApi = DeviceTls.authApi()
+        signInController = SignInController(
+            authApi = authApi,
+            loadSession = { sessionStore.load() },
+            saveSession = { sessionStore.save(it) },
+            clearSession = { sessionStore.clear() },
+        )
     }
 }

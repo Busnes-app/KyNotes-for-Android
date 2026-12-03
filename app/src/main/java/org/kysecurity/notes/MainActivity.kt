@@ -9,17 +9,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.lifecycleScope
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.kysecurity.notes.storage.AuthMode
-import org.kysecurity.notes.storage.StoredAccount
 import org.kysecurity.notes.ui.AppShell
 import org.kysecurity.notes.ui.KyNotesTheme
 import org.kysecurity.notes.ui.SettingsScreen
@@ -44,28 +39,36 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val app = application as KyNotesApp
-        var account by mutableStateOf(app.sessionStore.load())
         var themeSelection by mutableStateOf(app.preferencesStore.themeSelection())
         var railOnRight by mutableStateOf(app.preferencesStore.railOnRight())
         var showSettings by mutableStateOf(false)
 
         setContent {
             KyNotesTheme(selection = themeSelection) {
-                val active = account
+                val active = app.signInController.account.collectAsState().value
+                val signInBusy by app.signInController.busy.collectAsState()
+                val signInError by app.signInController.error.collectAsState()
+                val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
                 BackHandler(enabled = active != null && showSettings) {
                     showSettings = false
                 }
                 when {
                     active == null -> SignInScreen(
                         authApi = app.authApi,
+                        signInBusy = signInBusy,
+                        signInError = signInError,
+                        awaitingSsoPair = awaitingSsoPair,
                         pendingScannedPairUri = scannedPairUri,
                         onClearScannedPairUri = { scannedPairUri = null },
+                        onClearSignInError = { app.signInController.clearError() },
                         onRequestScanQr = { launchQrScanner() },
                         onOpenBrowserUrl = { url -> openExternalHttps(url) },
-                        onSignedIn = { saved ->
-                            app.sessionStore.save(saved)
-                            account = saved
-                            showSettings = false
+                        onBrowserSsoOpened = { app.signInController.markBrowserSsoOpened() },
+                        onPasswordSignIn = { origin, username, pw ->
+                            app.signInController.signInWithPassword(origin, username, pw)
+                        },
+                        onPairDevice = { pairUri ->
+                            app.signInController.pairDevice(pairUri)
                         },
                     )
 
@@ -89,24 +92,8 @@ class MainActivity : ComponentActivity() {
                         railOnRight = railOnRight,
                         onOpenSettings = { showSettings = true },
                         onSignOut = {
-                            val previous = active
-                            app.sessionStore.clear()
-                            account = null
                             showSettings = false
-                            if (previous.authMode == AuthMode.SESSION && previous.sessionCookie.isNotEmpty()) {
-                                lifecycleScope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        runCatching {
-                                            app.authApi.logout(
-                                                previous.origin,
-                                                previous.sessionCookie,
-                                                previous.csrfToken,
-                                                previous.pin,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                            app.signInController.signOut()
                         },
                     )
                 }

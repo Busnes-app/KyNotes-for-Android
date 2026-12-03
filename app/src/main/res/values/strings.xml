@@ -5,14 +5,15 @@
     <string name="signin_hosted_tab">%1$s</string>
     <string name="signin_selfhosted_tab">Self-hosted</string>
     <string name="signin_pair_tab">Pair device</string>
-    <string name="signin_hosted_hint">Sign in to %1$s with your %2$s in your browser, or pair this phone from an already signed-in browser.</string>
+    <string name="signin_hosted_hint">Sign in to %1$s with your %2$s in your browser, then pair this device from Settings → Phones &amp; apps on the web.</string>
     <string name="signin_server_label">Server URL</string>
     <string name="signin_server_placeholder">https://notes.example.com</string>
     <string name="signin_email_label">Email or username</string>
     <string name="signin_password_label">Password</string>
     <string name="signin_continue">Continue</string>
     <string name="signin_action">Sign in</string>
-    <string name="signin_open_sso">Open SSO sign-in in browser</string>
+    <string name="signin_open_sso">1. Sign in via browser (SSO)</string>
+    <string name="signin_sso_pair_step">Browser sign-in opened. After signing in on the web, open Settings → Phones &amp; apps → Pair a device and scan the QR code or paste the pairing link below to complete Android sign-in.</string>
     <string name="signin_no_browser">No browser is installed to open SSO sign-in. Use device pairing instead.</string>
     <string name="signin_scan_qr">Scan pairing QR code</string>
     <string name="signin_pair_uri_label">Pairing link</string>
