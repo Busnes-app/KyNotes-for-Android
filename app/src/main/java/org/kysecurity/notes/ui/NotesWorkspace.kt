@@ -55,6 +55,7 @@ import org.kysecurity.notes.core.NoteDocument
 import org.kysecurity.notes.core.NotePage
 import org.kysecurity.notes.core.NotebookHierarchy
 import org.kysecurity.notes.core.NotebookSnapshot
+import org.kysecurity.notes.core.PageDraft
 
 /**
  * OneNote-style Notebook -> Section (+ Quick Notes) -> Page workspace.
@@ -69,6 +70,8 @@ fun NotesWorkspace(
     selectedPageId: String?,
     syncStatus: String?,
     pendingCount: Int,
+    drafts: Map<String, PageDraft> = emptyMap(),
+    onDraftChange: (String, PageDraft) -> Unit = { _, _ -> },
     onSelectNotebook: (String) -> Unit,
     onSelectSection: (String) -> Unit,
     onSelectPage: (String?) -> Unit,
@@ -125,6 +128,8 @@ fun NotesWorkspace(
         PageEditorPane(
             containerId = activeSnapshot.notebook.id,
             page = activePage,
+            draft = drafts[activePage.id],
+            onDraftChange = { onDraftChange(activePage.id, it) },
             showBack = true,
             onBack = { onSelectPage(null) },
             onSave = { updated -> onSavePage(activeSnapshot.notebook.id, updated) },
@@ -288,19 +293,27 @@ fun NotesWorkspace(
                                     }
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
+                                    val draft = drafts[page.id]
+                                    val displayTitle = (draft?.title ?: page.title).ifBlank { stringResource(R.string.notes_untitled_page) }
                                     Text(
-                                        text = page.title.ifBlank { stringResource(R.string.notes_untitled_page) },
+                                        text = displayTitle,
                                         style = MaterialTheme.typography.titleSmall,
                                         color = MaterialTheme.colorScheme.onSurface,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    val preview = page.document().toPlainText().replace('\n', ' ').take(80)
+                                    val previewText = (draft?.document ?: page.document()).toPlainText().replace('\n', ' ').take(80)
+                                    val preview = if (draft != null) {
+                                        val tag = stringResource(R.string.notes_unsaved)
+                                        if (previewText.isNotBlank()) "$tag · $previewText" else tag
+                                    } else {
+                                        previewText
+                                    }
                                     if (preview.isNotBlank()) {
                                         Text(
                                             text = preview,
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = if (draft != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -319,6 +332,8 @@ fun NotesWorkspace(
                 PageEditorPane(
                     containerId = activeSnapshot.notebook.id,
                     page = activePage,
+                    draft = drafts[activePage.id],
+                    onDraftChange = { onDraftChange(activePage.id, it) },
                     showBack = false,
                     onBack = {},
                     onSave = { updated -> onSavePage(activeSnapshot.notebook.id, updated) },
@@ -344,6 +359,8 @@ fun NotesWorkspace(
 private fun PageEditorPane(
     containerId: String,
     page: NotePage,
+    draft: PageDraft?,
+    onDraftChange: (PageDraft) -> Unit,
     showBack: Boolean,
     onBack: () -> Unit,
     onSave: (NotePage) -> Unit,
@@ -352,9 +369,11 @@ private fun PageEditorPane(
     onAttachments: (NotePage) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var title by remember(page.id, page.version) { mutableStateOf(page.title) }
-    var doc by remember(page.id, page.version) { mutableStateOf(NoteDocument.parse(page.body)) }
-    var dirty by remember(page.id, page.version) { mutableStateOf(false) }
+    val title = draft?.title ?: page.title
+    val doc = remember(page.id, page.version, page.body, draft) {
+        draft?.document ?: NoteDocument.parse(page.body)
+    }
+    val dirty = draft != null
 
     Column(modifier = modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -381,7 +400,6 @@ private fun PageEditorPane(
             IconButton(
                 onClick = {
                     onSave(page.copy(title = title, body = doc.toWireJson()))
-                    dirty = false
                 },
             ) {
                 Icon(Icons.Rounded.Save, contentDescription = stringResource(R.string.notes_save))
@@ -393,7 +411,7 @@ private fun PageEditorPane(
 
         OutlinedTextField(
             value = title,
-            onValueChange = { title = it; dirty = true },
+            onValueChange = { nextTitle -> onDraftChange(PageDraft(nextTitle, doc, page.version)) },
             label = { Text(stringResource(R.string.notes_page_title)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
@@ -402,7 +420,7 @@ private fun PageEditorPane(
         Column(modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
             BlockNoteEditor(
                 document = doc,
-                onDocumentChange = { doc = it; dirty = true },
+                onDocumentChange = { nextDoc -> onDraftChange(PageDraft(title, nextDoc, page.version)) },
                 modifier = Modifier.fillMaxWidth(),
             )
         }

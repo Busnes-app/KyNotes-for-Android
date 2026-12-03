@@ -66,6 +66,7 @@ import org.kysecurity.notes.core.NotebookHierarchy
 import org.kysecurity.notes.core.NotebookSnapshot
 import org.kysecurity.notes.core.NotesClient
 import org.kysecurity.notes.core.NotesSyncEngine
+import org.kysecurity.notes.core.PageDraft
 import org.kysecurity.notes.core.PageSaveOutcome
 import org.kysecurity.notes.core.SessionCredentials
 import org.kysecurity.notes.core.TrustState
@@ -90,6 +91,9 @@ fun AppShell(
     identityVault: IdentityVault,
     noteCache: EncryptedNoteCache,
     railOnRight: Boolean,
+    drafts: Map<String, PageDraft> = emptyMap(),
+    onDraftChange: (String, PageDraft) -> Unit = { _, _ -> },
+    onClearDraft: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
 ) {
@@ -117,7 +121,7 @@ fun AppShell(
         )
     }
 
-    fun <T> withEngine(trust: TrustState, block: (NotesSyncEngine) -> T): T? {
+    fun <T> withEngine(cached: CachedWorkspace?, block: (NotesSyncEngine) -> T): T? {
         if (account.userId.isBlank()) return null
         val held = identityVault.load(account.userId) ?: return null
         return held.use { identity ->
@@ -127,8 +131,9 @@ fun AppShell(
                 identityDeviceId = identity.deviceId,
                 orgId = identity.orgId,
                 identity = identity.keyPair,
-                trust = trust,
+                trust = cached?.trust ?: TrustState(),
             ).use { engine ->
+                if (cached != null) engine.loadPendingEdits(cached.pendingEdits)
                 block(engine)
             }
         }
@@ -149,8 +154,7 @@ fun AppShell(
             try {
                 val (synced, pending) = withContext(Dispatchers.IO) {
                     val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(it) }
-                    withEngine(cached?.trust ?: TrustState()) { engine ->
-                        if (cached != null) engine.loadPendingEdits(cached.pendingEdits)
+                    withEngine(cached) { engine ->
                         engine.flushPendingEdits(creds)
                         val fresh = engine.syncAll(creds)
                         persistCache(fresh, engine)
@@ -215,7 +219,7 @@ fun AppShell(
                         out.toByteArray()
                     } ?: error("Could not read selected file")
                     val cached = noteCache.load(account.userId)
-                    withEngine(cached?.trust ?: TrustState()) { engine ->
+                    withEngine(cached) { engine ->
                         val added = engine.uploadAttachment(
                             creds = creds,
                             containerId = target.first,
@@ -312,7 +316,7 @@ fun AppShell(
                                             try {
                                                 val remaining = withContext(Dispatchers.IO) {
                                                     val cached = noteCache.load(account.userId)
-                                                    withEngine(cached?.trust ?: TrustState()) { engine ->
+                                                    withEngine(cached) { engine ->
                                                         engine.deleteAttachment(creds, page.id, att.id)
                                                         engine.listAttachments(creds, containerId, page.id)
                                                     } ?: emptyList()
@@ -357,6 +361,8 @@ fun AppShell(
                     selectedPageId = selectedPageId,
                     syncStatus = syncStatus,
                     pendingCount = pendingCount,
+                    drafts = drafts,
+                    onDraftChange = onDraftChange,
                     onSelectNotebook = { id ->
                         selectedNotebookId = id
                         val snap = snapshots.firstOrNull { it.notebook.id == id }
@@ -373,17 +379,18 @@ fun AppShell(
                         scope.launch {
                             syncStatus = "Creating notebook…"
                             try {
-                                val created = withContext(Dispatchers.IO) {
+                                val (nb, updated, nextPending) = withContext(Dispatchers.IO) {
                                     val cached = noteCache.load(account.userId)
-                                    withEngine(cached?.trust ?: TrustState()) { engine ->
-                                        val nb = engine.createNotebook(creds, name)
-                                        val updated = snapshots + nb
-                                        persistCache(updated, engine)
-                                        nb to updated
+                                    withEngine(cached) { engine ->
+                                        val createdNb = engine.createNotebook(creds, name)
+                                        val next = snapshots + createdNb
+                                        persistCache(next, engine)
+                                        Triple(createdNb, next, engine.pendingEditsSnapshot().size)
                                     } ?: error("Encryption identity not unlocked")
                                 }
-                                snapshots = created.second
-                                selectedNotebookId = created.first.notebook.id
+                                snapshots = updated
+                                pendingCount = nextPending
+                                selectedNotebookId = nb.notebook.id
                                 selectedSectionId = NotebookHierarchy.QUICK_NOTES
                                 selectedPageId = null
                                 syncStatus = null
@@ -395,9 +402,9 @@ fun AppShell(
                     onCreateSection = { containerId, title ->
                         scope.launch {
                             try {
-                                val (sec, updated) = withContext(Dispatchers.IO) {
+                                val (sec, updated, nextPending) = withContext(Dispatchers.IO) {
                                     val cached = noteCache.load(account.userId)
-                                    withEngine(cached?.trust ?: TrustState()) { engine ->
+                                    withEngine(cached) { engine ->
                                         val snap = snapshots.first { it.notebook.id == containerId }
                                         val lastOrder = snap.sections.lastOrNull()?.order
                                         val created = engine.createSection(creds, containerId, title, afterOrder = lastOrder)
@@ -405,10 +412,11 @@ fun AppShell(
                                             if (it.notebook.id == containerId) it.copy(sections = it.sections + created) else it
                                         }
                                         persistCache(next, engine)
-                                        created to next
+                                        Triple(created, next, engine.pendingEditsSnapshot().size)
                                     } ?: error("Encryption identity not unlocked")
                                 }
                                 snapshots = updated
+                                pendingCount = nextPending
                                 selectedSectionId = sec.id
                             } catch (e: Exception) {
                                 syncStatus = e.message ?: "Could not create section"
@@ -418,9 +426,9 @@ fun AppShell(
                     onCreatePage = { containerId, sectionId ->
                         scope.launch {
                             try {
-                                val (page, updated) = withContext(Dispatchers.IO) {
+                                val (page, updated, nextPending) = withContext(Dispatchers.IO) {
                                     val cached = noteCache.load(account.userId)
-                                    withEngine(cached?.trust ?: TrustState()) { engine ->
+                                    withEngine(cached) { engine ->
                                         val snap = snapshots.first { it.notebook.id == containerId }
                                         val existing = NotebookHierarchy.pagesInSection(snap.pages, snap.sections, sectionId)
                                         val created = engine.createPage(
@@ -434,10 +442,11 @@ fun AppShell(
                                             if (it.notebook.id == containerId) it.copy(pages = it.pages + created) else it
                                         }
                                         persistCache(next, engine)
-                                        created to next
+                                        Triple(created, next, engine.pendingEditsSnapshot().size)
                                     } ?: error("Encryption identity not unlocked")
                                 }
                                 snapshots = updated
+                                pendingCount = nextPending
                                 selectedPageId = page.id
                             } catch (e: Exception) {
                                 syncStatus = e.message ?: "Could not create page"
@@ -449,8 +458,7 @@ fun AppShell(
                             try {
                                 val (nextSnapshots, nextPending, msg) = withContext(Dispatchers.IO) {
                                     val cached = noteCache.load(account.userId)
-                                    withEngine(cached?.trust ?: TrustState()) { engine ->
-                                        if (cached != null) engine.loadPendingEdits(cached.pendingEdits)
+                                    withEngine(cached) { engine ->
                                         when (val outcome = engine.savePage(creds, containerId, edited)) {
                                             is PageSaveOutcome.Saved -> {
                                                 val updated = snapshots.map { s ->
@@ -481,6 +489,7 @@ fun AppShell(
                                         }
                                     } ?: error("Encryption identity not unlocked")
                                 }
+                                onClearDraft(edited.id)
                                 snapshots = nextSnapshots
                                 pendingCount = nextPending
                                 syncStatus = msg
@@ -492,19 +501,22 @@ fun AppShell(
                     onDeletePage = { containerId, pageId ->
                         scope.launch {
                             try {
-                                val updated = withContext(Dispatchers.IO) {
+                                val (updated, nextPending) = withContext(Dispatchers.IO) {
                                     val cached = noteCache.load(account.userId)
-                                    withEngine(cached?.trust ?: TrustState()) { engine ->
+                                    withEngine(cached) { engine ->
                                         engine.deleteObject(creds, pageId)
+                                        engine.discardPendingEdits(pageId)
                                         val next = snapshots.map { s ->
                                             if (s.notebook.id != containerId) s
                                             else s.copy(pages = s.pages.filterNot { it.id == pageId })
                                         }
                                         persistCache(next, engine)
-                                        next
+                                        next to engine.pendingEditsSnapshot().size
                                     } ?: error("Encryption identity not unlocked")
                                 }
+                                onClearDraft(pageId)
                                 snapshots = updated
+                                pendingCount = nextPending
                                 if (selectedPageId == pageId) selectedPageId = null
                             } catch (e: Exception) {
                                 syncStatus = e.message ?: "Could not delete page"
@@ -517,7 +529,7 @@ fun AppShell(
                             try {
                                 val created = withContext(Dispatchers.IO) {
                                     val cached = noteCache.load(account.userId)
-                                    withEngine(cached?.trust ?: TrustState()) { engine ->
+                                    withEngine(cached) { engine ->
                                         engine.createShareLink(creds, page.title, page.body)
                                     } ?: error("Encryption identity not unlocked")
                                 }
@@ -535,7 +547,7 @@ fun AppShell(
                             try {
                                 val loaded = withContext(Dispatchers.IO) {
                                     val cached = noteCache.load(account.userId)
-                                    withEngine(cached?.trust ?: TrustState()) { engine ->
+                                    withEngine(cached) { engine ->
                                         engine.listAttachments(creds, containerId, page.id)
                                     } ?: emptyList()
                                 }

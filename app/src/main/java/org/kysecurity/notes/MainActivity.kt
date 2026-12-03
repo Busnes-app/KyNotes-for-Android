@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import org.kysecurity.notes.core.PageDraft
 import org.kysecurity.notes.ui.AppShell
 import org.kysecurity.notes.ui.KyNotesTheme
 import org.kysecurity.notes.ui.SettingsScreen
@@ -42,10 +43,16 @@ class MainActivity : ComponentActivity() {
         var themeSelection by mutableStateOf(app.preferencesStore.themeSelection())
         var railOnRight by mutableStateOf(app.preferencesStore.railOnRight())
         var showSettings by mutableStateOf(false)
+        var pageDrafts by mutableStateOf<Map<String, PageDraft>>(emptyMap())
+        var draftUserId by mutableStateOf<String?>(null)
 
         setContent {
             KyNotesTheme(selection = themeSelection) {
                 val active = app.signInController.account.collectAsState().value
+                if (active?.userId != draftUserId) {
+                    pageDrafts = emptyMap()
+                    draftUserId = active?.userId
+                }
                 val signInBusy by app.signInController.busy.collectAsState()
                 val signInError by app.signInController.error.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
@@ -93,8 +100,12 @@ class MainActivity : ComponentActivity() {
                         identityVault = app.identityVault,
                         noteCache = app.noteCache,
                         railOnRight = railOnRight,
+                        drafts = pageDrafts,
+                        onDraftChange = { pageId, draft -> pageDrafts = pageDrafts + (pageId to draft) },
+                        onClearDraft = { pageId -> pageDrafts = pageDrafts - pageId },
                         onOpenSettings = { showSettings = true },
                         onSignOut = {
+                            pageDrafts = emptyMap()
                             app.noteCache.clear()
                             showSettings = false
                             app.signInController.signOut()

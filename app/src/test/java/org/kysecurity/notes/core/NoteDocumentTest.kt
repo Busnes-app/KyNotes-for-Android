@@ -61,4 +61,40 @@ class NoteDocumentTest {
         assertEquals("Canvas note", parsedCanvas.toPlainText())
         assertEquals(canvas, parsedCanvas.toWireJson())
     }
+
+    @Test
+    fun plainTextEditPreservesUnaffectedInlineStylesAndLinks() {
+        val original = NoteBlock(
+            type = BlockType.PARAGRAPH,
+            spans = listOf(
+                InlineSpan("Meet at ", InlineStyles()),
+                InlineSpan("Kyoto Station", InlineStyles(bold = true)),
+                InlineSpan(" — ", InlineStyles()),
+                InlineSpan("map", InlineStyles(underline = true), linkHref = "https://krotri.com/map"),
+            ),
+        )
+
+        // Fixing a typo in the first span preserves bold and hyperlink spans intact.
+        val typoFixed = original.applyPlainTextEdit("Meet near Kyoto Station — map")
+        assertEquals("Meet near Kyoto Station — map", typoFixed.plainText)
+        assertEquals(4, typoFixed.spans.size)
+        assertEquals(InlineSpan("Meet near ", InlineStyles()), typoFixed.spans[0])
+        assertEquals(InlineSpan("Kyoto Station", InlineStyles(bold = true)), typoFixed.spans[1])
+        assertEquals(InlineSpan(" — ", InlineStyles()), typoFixed.spans[2])
+        assertEquals(InlineSpan("map", InlineStyles(underline = true), linkHref = "https://krotri.com/map"), typoFixed.spans[3])
+
+        // Editing inside a styled span keeps its style and surrounding spans.
+        val editedBold = typoFixed.applyPlainTextEdit("Meet near Kyoto Sta. — map")
+        assertEquals(InlineSpan("Kyoto Sta.", InlineStyles(bold = true)), editedBold.spans[1])
+        assertEquals("https://krotri.com/map", editedBold.spans[3].linkHref)
+
+        // Appending text right after a hyperlink does not stretch the link target onto new text.
+        val appended = editedBold.applyPlainTextEdit("Meet near Kyoto Sta. — map!")
+        assertEquals("https://krotri.com/map", appended.spans[3].linkHref)
+        assertEquals("map", appended.spans[3].text)
+        assertEquals(InlineSpan("!", InlineStyles(), linkHref = null), appended.spans[4])
+
+        // Clearing the block produces empty spans.
+        assertEquals(emptyList<InlineSpan>(), appended.applyPlainTextEdit("").spans)
+    }
 }

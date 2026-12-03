@@ -11,6 +11,8 @@ data class ContainerTrustFloor(
     val keyGeneration: Long = 0,
     val sharedGeneration: Long = 0,
     val migratedV2: Boolean = false,
+    val stewardsEstablished: Boolean = false,
+    val authorizedStewards: Set<String> = emptySet(),
 )
 
 data class TrustState(
@@ -68,6 +70,10 @@ class NotesSyncEngine(
         pendingEdits.addAll(edits)
     }
 
+    fun discardPendingEdits(objectId: String) {
+        pendingEdits.removeAll { it.objectId == objectId }
+    }
+
     fun syncAll(creds: SessionCredentials): List<NotebookSnapshot> {
         val containers = client.listContainers(creds)
         return containers.map { syncContainer(creds, it) }
@@ -123,6 +129,8 @@ class NotesSyncEngine(
             keyGeneration = actualGen,
             sharedGeneration = actualGen,
             migratedV2 = true,
+            stewardsEstablished = true,
+            authorizedStewards = setOf(userId),
         )
         return NotebookSnapshot(
             notebook = NotebookSummary(
@@ -246,6 +254,24 @@ class NotesSyncEngine(
         )
     }
 
+    fun approveSteward(containerId: String, stewardUserId: String, publicKeyBase64: String) {
+        require(Ids.isValid("cnt", containerId)) { "Invalid container ID" }
+        require(Ids.isValid("usr", stewardUserId)) { "Invalid steward user ID" }
+        val pubBytes = Base64.getDecoder().decode(publicKeyBase64)
+        IdentityCrypto.validatePublicIdentity(pubBytes)
+        val existingPin = trust.pinnedStewards[stewardUserId]
+        if (existingPin != null && existingPin != publicKeyBase64) {
+            throw GeneralSecurityException("Steward key mismatch for $stewardUserId")
+        }
+        trust.pinnedStewards[stewardUserId] = publicKeyBase64
+        val prev = trust.containers[containerId] ?: ContainerTrustFloor()
+        trust.containers[containerId] = prev.copy(
+            stewardsEstablished = true,
+            authorizedStewards = prev.authorizedStewards + userId + stewardUserId,
+        )
+        keyrings.remove(containerId)
+    }
+
     fun savePage(
         creds: SessionCredentials,
         containerId: String,
@@ -263,7 +289,14 @@ class NotesSyncEngine(
         )
         val (key, gen) = try {
             writeKey(creds, containerId)
-        } catch (_: Exception) {
+        } catch (e: ApiException) {
+            if (e.status in 500..599 || e.status == 429) {
+                val edit = PendingEdit(containerId, page.id, payload, page.version, idempotencyKey)
+                queuePending(edit)
+                return PageSaveOutcome.QueuedOffline(edit)
+            }
+            throw e
+        } catch (_: java.io.IOException) {
             val edit = PendingEdit(containerId, page.id, payload, page.version, idempotencyKey)
             queuePending(edit)
             return PageSaveOutcome.QueuedOffline(edit)
@@ -415,6 +448,13 @@ class NotesSyncEngine(
 
         val ring = openContainerRing(creds, remote.id)
         keyrings[remote.id] = ring
+        val updatedFloor = trust.containers[remote.id]
+        if (updatedFloor != null && updatedFloor.stewardsEstablished) {
+            floor = floor.copy(
+                stewardsEstablished = true,
+                authorizedStewards = updatedFloor.authorizedStewards,
+            )
+        }
 
         var notebookName = "Untitled notebook"
         val metaKey = ring[remote.keyGeneration] ?: ring[remote.sharedGeneration]
@@ -524,19 +564,46 @@ class NotesSyncEngine(
         val trustedSenders = LinkedHashMap<String, ByteArray>()
         trustedSenders[identityDeviceId] = identity.publicKey
 
+        val floor = trust.containers[containerId]
+        val stewardsEstablished = floor?.stewardsEstablished == true
+        val initialAuthorized = LinkedHashSet<String>().apply { add(userId) }
+
         val members = runCatching { client.listMembers(creds, containerId) }.getOrDefault(emptyList())
         for (m in members) {
-            if (m.userId == userId || m.role !in setOf("owner", "admin")) continue
+            if (m.userId == userId || !m.approved || m.role !in setOf("owner", "admin")) continue
             if (!Ids.isValid("usr", m.userId)) continue
+            if (stewardsEstablished && m.userId !in floor.authorizedStewards) {
+                continue // refuse server-introduced stewards on an established container until approved
+            }
             val pubRecord = runCatching { client.userPublicIdentity(creds, m.userId) }.getOrNull() ?: continue
+            // Reject device-ID collisions with our local identity or another trusted sender.
+            if (pubRecord.deviceId.isBlank() ||
+                pubRecord.deviceId == identityDeviceId ||
+                trustedSenders.containsKey(pubRecord.deviceId)
+            ) {
+                continue
+            }
+            if (pubRecord.orgId.isNotEmpty() && pubRecord.orgId != orgId) continue
             val pinned = trust.pinnedStewards[m.userId]
-            if (pinned != null && pinned != pubRecord.publicKeyBase64) {
+            if (stewardsEstablished) {
+                if (pinned == null || pinned != pubRecord.publicKeyBase64) continue
+            } else if (pinned != null && pinned != pubRecord.publicKeyBase64) {
                 continue // refuse unapproved colleague key change
             }
             val pubBytes = runCatching { Base64.getDecoder().decode(pubRecord.publicKeyBase64) }.getOrNull() ?: continue
             if (runCatching { IdentityCrypto.validatePublicIdentity(pubBytes) }.isFailure) continue
-            trust.pinnedStewards.putIfAbsent(m.userId, pubRecord.publicKeyBase64)
+            if (!stewardsEstablished) {
+                trust.pinnedStewards.putIfAbsent(m.userId, pubRecord.publicKeyBase64)
+                initialAuthorized.add(m.userId)
+            }
             trustedSenders[pubRecord.deviceId] = pubBytes
+        }
+
+        if (!stewardsEstablished) {
+            trust.containers[containerId] = (floor ?: ContainerTrustFloor()).copy(
+                stewardsEstablished = true,
+                authorizedStewards = initialAuthorized.toSet(),
+            )
         }
 
         val envelopes = client.listEnvelopes(creds, containerId)

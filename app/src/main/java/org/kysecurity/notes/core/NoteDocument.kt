@@ -31,6 +31,12 @@ enum class BlockType(val wire: String) {
     DIVIDER("divider"),
 }
 
+data class PageDraft(
+    val title: String,
+    val document: NoteDocument,
+    val baseVersion: Long,
+)
+
 data class NoteBlock(
     val type: BlockType = BlockType.PARAGRAPH,
     val spans: List<InlineSpan> = emptyList(),
@@ -40,6 +46,85 @@ data class NoteBlock(
     val children: List<NoteBlock> = emptyList(),
 ) {
     val plainText: String get() = spans.joinToString("") { it.text }
+
+    /**
+     * Applies a plain-text edit to this block while preserving unaffected inline styles and
+     * hyperlinks across mixed-format paragraphs (e.g., web-authored bold/link spans).
+     */
+    fun applyPlainTextEdit(newText: String): NoteBlock {
+        val oldText = plainText
+        if (newText == oldText) return this
+        if (newText.isEmpty()) return copy(spans = emptyList())
+        if (spans.isEmpty()) return copy(spans = listOf(InlineSpan(newText)))
+
+        var prefix = 0
+        val minLen = minOf(oldText.length, newText.length)
+        while (prefix < minLen && oldText[prefix] == newText[prefix]) {
+            prefix++
+        }
+        var suffix = 0
+        val maxSuffix = minLen - prefix
+        while (suffix < maxSuffix && oldText[oldText.length - 1 - suffix] == newText[newText.length - 1 - suffix]) {
+            suffix++
+        }
+        val delStart = prefix
+        val delEnd = oldText.length - suffix
+        val inserted = newText.substring(prefix, newText.length - suffix)
+
+        val out = mutableListOf<InlineSpan>()
+        var cursor = 0
+        var insertedEmitted = false
+
+        fun appendSpan(text: String, styles: InlineStyles, linkHref: String?) {
+            if (text.isEmpty()) return
+            val last = out.lastOrNull()
+            if (last != null && last.styles == styles && last.linkHref == linkHref) {
+                out[out.lastIndex] = last.copy(text = last.text + text)
+            } else {
+                out.add(InlineSpan(text, styles, linkHref))
+            }
+        }
+
+        for (span in spans) {
+            val spanStart = cursor
+            val spanEnd = cursor + span.text.length
+            cursor = spanEnd
+
+            if (spanEnd < delStart || (spanEnd == delStart && delStart < delEnd)) {
+                appendSpan(span.text, span.styles, span.linkHref)
+                continue
+            }
+            if (spanStart > delEnd || (spanStart == delEnd && insertedEmitted)) {
+                appendSpan(span.text, span.styles, span.linkHref)
+                continue
+            }
+
+            val beforeLen = (delStart - spanStart).coerceIn(0, span.text.length)
+            val afterStart = (delEnd - spanStart).coerceIn(0, span.text.length)
+            val before = span.text.substring(0, beforeLen)
+            val after = span.text.substring(afterStart)
+
+            appendSpan(before, span.styles, span.linkHref)
+            if (!insertedEmitted && delStart in spanStart..spanEnd) {
+                insertedEmitted = true
+                if (inserted.isNotEmpty()) {
+                    // Do not stretch a hyperlink into text appended directly after its end.
+                    val atLinkEnd = span.linkHref != null && delStart == spanEnd && after.isEmpty()
+                    val insStyles = if (atLinkEnd) InlineStyles() else span.styles
+                    val insLink = if (atLinkEnd) null else span.linkHref
+                    appendSpan(inserted, insStyles, insLink)
+                }
+            }
+            appendSpan(after, span.styles, span.linkHref)
+        }
+
+        if (!insertedEmitted && inserted.isNotEmpty()) {
+            val fallback = spans.last()
+            val styles = if (fallback.linkHref != null) InlineStyles() else fallback.styles
+            appendSpan(inserted, styles, null)
+        }
+        return copy(spans = out)
+    }
 }
 
 /**
