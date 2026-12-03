@@ -50,6 +50,7 @@ data class PasswordSignInResult(
     val hardExpiresAt: String,
     val passwordChangeRequired: Boolean,
     val identity: ServerIdentityRecord?,
+    val authSecret: String,
     val userKek: ByteArray,
 ) : AutoCloseable {
     val hasIdentity: Boolean get() = identity != null
@@ -183,6 +184,7 @@ class AuthApi(
                 hardExpiresAt = json.optString("hardExpiresAt", ""),
                 passwordChangeRequired = json.optBoolean("passwordChangeRequired", false),
                 identity = identityRecord,
+                authSecret = keys.authSecret,
                 userKek = keys.userKek,
             )
         } catch (t: Throwable) {
@@ -274,6 +276,28 @@ class AuthApi(
         return parseIdentityRecord(parseJson(res.body))
     }
 
+    fun stepUpPassword(
+        rawOrigin: String,
+        sessionCookie: String,
+        csrfToken: String,
+        authSecret: String,
+        pin: String? = null,
+    ) {
+        val origin = requireOrigin(rawOrigin)
+        val payload = JSONObject().put("authSecret", authSecret).toString()
+        val cookieHeader = if (csrfToken.isNotEmpty()) {
+            "kynotes_session=$sessionCookie; csrf_token=$csrfToken"
+        } else {
+            "kynotes_session=$sessionCookie"
+        }
+        val headers = buildMap {
+            put("Cookie", cookieHeader)
+            if (csrfToken.isNotEmpty()) put("X-CSRF-Token", csrfToken)
+        }
+        val res = send(origin, "POST", "/api/v1/auth/step-up", body = payload, headers = headers, pin = pin)
+        if (res.status !in 200..299) throw toApiException(res)
+    }
+
     fun uploadPasswordIdentity(
         rawOrigin: String,
         sessionCookie: String,
@@ -333,6 +357,13 @@ class AuthApi(
         val wrapped = IdentityCrypto.wrapIdentity(signIn.userKek, fresh.privateKey, signIn.user.id)
         val b64 = java.util.Base64.getEncoder()
         return try {
+            stepUpPassword(
+                rawOrigin = signIn.origin,
+                sessionCookie = signIn.sessionCookie,
+                csrfToken = signIn.csrfToken,
+                authSecret = signIn.authSecret,
+                pin = pin,
+            )
             val (deviceId, orgId) = uploadPasswordIdentity(
                 rawOrigin = signIn.origin,
                 sessionCookie = signIn.sessionCookie,

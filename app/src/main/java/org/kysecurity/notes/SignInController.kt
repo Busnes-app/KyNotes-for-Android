@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.IdentityCrypto
 import org.kysecurity.notes.core.PairUri
+import org.kysecurity.notes.core.persistSignIn
 import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.HeldIdentity
 import org.kysecurity.notes.storage.StoredAccount
@@ -86,24 +87,13 @@ class SignInController(
                     }
                     stored to heldIdentity
                 }
-                if (held != null) {
-                    var identitySaved = false
-                    try {
-                        saveIdentity(held)
-                        identitySaved = true
-                        try {
-                            saveSession(signedIn)
-                        } catch (t: Throwable) {
-                            if (identitySaved) runCatching { clearIdentity() }
-                            throw t
-                        }
-                    } finally {
-                        held.close()
-                    }
-                } else {
-                    clearIdentity()
-                    saveSession(signedIn)
-                }
+                persistSignIn(
+                    account = signedIn,
+                    identity = held,
+                    saveIdentity = saveIdentity,
+                    clearIdentity = clearIdentity,
+                    saveSession = saveSession,
+                )
                 _awaitingSsoPair.value = false
                 _account.value = signedIn
             } catch (e: Exception) {
