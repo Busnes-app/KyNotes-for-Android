@@ -112,11 +112,15 @@ class AuthApiTest {
 
         val tok = "eyJzdWIiOiJ1c3JfMDEyMyIsImV4cCI6MTkwMDAwMDAwMH0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         val pairUri = PairUri(origin = origin, token = tok, pin = null)
-        val kp = DeviceKeyGen.generateX25519()
-        val registered = api.registerPairedDevice(pairUri, kp.publicKeyBase64)
-        assertEquals("android", seenPlatform)
-        assertEquals("dev_0123456789abcdefghjkmnpqrs", registered.deviceId)
-        assertEquals("sec_deadbeef", registered.deviceSecret)
+        IdentityCrypto.generatePqIdentity().use { kp ->
+            val registered = api.registerPairedDevice(
+                pairUri,
+                java.util.Base64.getEncoder().encodeToString(kp.publicKey),
+            )
+            assertEquals("android", seenPlatform)
+            assertEquals("dev_0123456789abcdefghjkmnpqrs", registered.deviceId)
+            assertEquals("sec_deadbeef", registered.deviceSecret)
+        }
 
         val oidc = api.oidcLoginUrl("https://notes.krotri.app", "alice@krotrimail.com")
         assertTrue(oidc.startsWith("https://notes.krotri.app/api/v1/auth/oidc/login?return_to=%2F"))

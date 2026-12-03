@@ -37,7 +37,8 @@ Root owns the Gradle build, channel brand flavors, security policy, CI workflows
   - `FLAG_SECURE` and `setHideOverlayWindows(true)` on every activity (screenshots permitted only in debug builds compiled with `-PallowScreenshots=true`).
   - All production HTTP traffic passes through `DeviceTls.authApi()` (`CertFloor`: RSA >= 2048, EC >= 256, SHA-2+ signatures; optional leaf-cert SHA-256 pin; redirects disabled).
   - Passwords never leave the device: self-hosted password sign-in derives `authSecret` via PBKDF2-HMAC-SHA256 (`>= 600_000` iterations) + HKDF-SHA256 (`kynotes/auth/v1`), matching `kynotes-server`.
-  - Session credentials and keys are sealed on disk via Android Keystore `AES/GCM/NoPadding` (StrongBox when available).
+  - End-to-end cryptography (`core/PqCrypto.kt`, `core/IdentityCrypto.kt`, `core/EnvelopeCrypto.kt`, `core/LinkCrypto.kt`, `core/NoteCrypto.kt`) implements `KyNotes-server`'s exact wire formats (X-Wing KEM 0x647A + HybridSig ML-DSA-65/Ed25519, AES-256-GCM content v2 with bound AAD, Crockford 128-bit recovery codes, v3 PQ device linking, read-only v2/v3 envelope and v1 content support) and is verified against the server's frozen protocol test vectors in `app/src/test/resources/protocol/`.
+  - Session credentials and unwrapped identity keys are sealed on disk via Android Keystore `AES/GCM/NoPadding` (`storage/SessionStore.kt`, `storage/IdentityVault.kt`, StrongBox when available).
   - Exported components are strictly gated by `checkExportedComponents<Variant>`.
   - No Google Play Services, Firebase, analytics, or telemetry in F-Droid/GitHub/Play builds without explicit coordinator/owner approval.
 - **Dependency verification:** Any dependency change must regenerate `gradle/verification-metadata.xml` locally (`./gradlew --write-verification-metadata sha256 help`) in its own commit. Never regenerate in CI.
