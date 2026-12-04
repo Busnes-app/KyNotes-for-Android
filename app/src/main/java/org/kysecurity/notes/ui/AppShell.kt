@@ -106,6 +106,7 @@ fun AppShell(
     onDraftChange: (Long, DraftKey, PageDraft) -> Unit = { _, _, _ -> },
     onDraftSaved: (Long, DraftKey, PageDraft?, Long?) -> Unit = { _, _, _, _ -> },
     onDraftDeleted: (Long, DraftKey) -> Unit = { _, _ -> },
+    onDraftsFlushed: (Long, Map<DraftKey, Long>) -> Unit = { _, _ -> },
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
 ) {
@@ -211,14 +212,17 @@ fun AppShell(
                     withContext(Dispatchers.IO) {
                         val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
                         withEngine(cached) { engine ->
-                            engine.flushPendingEdits(creds)
+                            val flushedVersions = engine.flushPendingEditsWithVersions(creds)
                             val fresh = engine.syncAll(creds)
                             persistCache(fresh, engine, isStillCurrent)
-                            fresh to engine.pendingEditsSnapshot().size
-                        } ?: ((cached?.snapshots ?: emptyList()) to (cached?.pendingEdits?.size ?: 0))
+                            Triple(fresh, engine.pendingEditsSnapshot().size, flushedVersions)
+                        } ?: Triple(cached?.snapshots ?: emptyList(), cached?.pendingEdits?.size ?: 0, emptyMap())
                     }
                 } ?: return@launch
-                val (synced, pending) = outcome
+                val (synced, pending, flushedVersions) = outcome
+                if (flushedVersions.isNotEmpty()) {
+                    onDraftsFlushed(sessionEpoch, flushedVersions)
+                }
                 snapshots = synced
                 pendingCount = pending
                 if (selectedNotebookId == null && synced.isNotEmpty()) {

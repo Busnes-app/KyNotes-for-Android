@@ -80,6 +80,7 @@
     <string name="notes_create">Create</string>
     <string name="notes_cancel">Cancel</string>
     <string name="editor_canvas_notice">Canvas page: opened read-only here to preserve layout and ink strokes.</string>
+    <string name="editor_legacy_notice">Legacy page with embedded content: opened read-only here to preserve it verbatim.</string>
     <string name="editor_heading">Heading</string>
     <string name="editor_bold">Bold</string>
     <string name="editor_italic">Italic</string>

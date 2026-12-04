@@ -444,8 +444,14 @@ class NotesSyncEngine(
         client.deleteObject(creds, objectId)
     }
 
-    fun flushPendingEdits(creds: SessionCredentials): Int {
-        var flushed = 0
+    fun flushPendingEdits(creds: SessionCredentials): Int = flushPendingEditsWithVersions(creds).size
+
+    /**
+     * Flushes queued offline edits and returns the latest server version for each flushed
+     * `(containerId, pageId)` so any newer in-memory drafts advance their `baseVersion`.
+     */
+    fun flushPendingEditsWithVersions(creds: SessionCredentials): Map<DraftKey, Long> {
+        val flushed = LinkedHashMap<DraftKey, Long>()
         val snapshot = pendingEdits.toList()
         for (edit in snapshot) {
             val pagePayload = edit.payload as? ObjectPayload.Page ?: continue
@@ -460,8 +466,13 @@ class NotesSyncEngine(
                 savedAt = "",
                 legacy = pagePayload.legacy,
             )
-            when (savePage(creds, edit.containerId, tempPage, idempotencyKey = edit.idempotencyKey)) {
-                is PageSaveOutcome.Saved, is PageSaveOutcome.RecoveredConflict -> flushed++
+            when (val outcome = savePage(creds, edit.containerId, tempPage, idempotencyKey = edit.idempotencyKey)) {
+                is PageSaveOutcome.Saved -> {
+                    flushed[DraftKey(edit.containerId, edit.objectId)] = outcome.page.version
+                }
+                is PageSaveOutcome.RecoveredConflict -> {
+                    flushed[DraftKey(edit.containerId, edit.objectId)] = outcome.serverPage.version
+                }
                 is PageSaveOutcome.QueuedOffline -> break
             }
         }

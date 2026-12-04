@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
@@ -33,6 +34,20 @@ import java.util.concurrent.atomic.AtomicInteger
 internal object LegalFooterMetrics {
     val lastOperatorOverflowed = AtomicBoolean(false)
     val lastOperatorLineCount = AtomicInteger(0)
+    val lastOperatorSplitProtectedPhrase = AtomicBoolean(false)
+
+    fun record(layout: TextLayoutResult) {
+        lastOperatorLineCount.set(layout.lineCount)
+        lastOperatorOverflowed.set(
+            layout.didOverflowWidth || layout.didOverflowHeight || layout.hasVisualOverflow,
+        )
+        val text = BuildConfig.OPERATOR_LINE
+        val split = listOf("busnes.app\u00A0LLC", "Ky\u00A0Technologies").any { phrase ->
+            val start = text.indexOf(phrase)
+            start >= 0 && layout.getLineForOffset(start) != layout.getLineForOffset(start + phrase.length - 1)
+        }
+        lastOperatorSplitProtectedPhrase.set(split)
+    }
 }
 
 /**
@@ -79,12 +94,7 @@ fun LegalFooter(onOpenUrl: (String) -> Unit) {
                     maxLines = 1,
                     softWrap = false,
                     autoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = 12.sp, stepSize = 0.5.sp),
-                    onTextLayout = { layout ->
-                        LegalFooterMetrics.lastOperatorLineCount.set(layout.lineCount)
-                        LegalFooterMetrics.lastOperatorOverflowed.set(
-                            layout.didOverflowWidth || layout.didOverflowHeight || layout.hasVisualOverflow,
-                        )
-                    },
+                    onTextLayout = { LegalFooterMetrics.record(it) },
                 )
             } else {
                 BasicText(
@@ -92,12 +102,7 @@ fun LegalFooter(onOpenUrl: (String) -> Unit) {
                     style = baseStyle.copy(fontSize = 8.sp, lineHeight = 11.sp),
                     maxLines = Int.MAX_VALUE,
                     softWrap = true,
-                    onTextLayout = { layout ->
-                        LegalFooterMetrics.lastOperatorLineCount.set(layout.lineCount)
-                        LegalFooterMetrics.lastOperatorOverflowed.set(
-                            layout.didOverflowWidth || layout.didOverflowHeight || layout.hasVisualOverflow,
-                        )
-                    },
+                    onTextLayout = { LegalFooterMetrics.record(it) },
                 )
             }
         }

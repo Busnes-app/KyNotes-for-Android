@@ -111,6 +111,9 @@ class MainActivity : ComponentActivity() {
                         onDraftDeleted = { epoch, key ->
                             app.afterDraftDeleted(active.origin, active.userId, epoch, key)
                         },
+                        onDraftsFlushed = { epoch, flushedVersions ->
+                            app.afterDraftsFlushed(active.origin, active.userId, epoch, flushedVersions)
+                        },
                         onOpenSettings = { showSettings = true },
                         onSignOut = {
                             app.clearDraftsOnSignOut()

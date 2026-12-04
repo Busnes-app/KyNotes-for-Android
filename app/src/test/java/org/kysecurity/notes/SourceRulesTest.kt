@@ -28,14 +28,14 @@ class SourceRulesTest {
         val kyNotes = kyJson.getJSONObject("products").getJSONObject("kynotes").getJSONObject("native")
         assertEquals("KyNotes", kyNotes.getString("name"))
         assertEquals("KyNotes", kyNotes.getString("launcherLabel"))
-        assertEquals("Built on Ky Technologies.", kyJson.getJSONObject("strings").getString("operatorLine"))
+        assertEquals("Built on Ky\u00A0Technologies.", kyJson.getJSONObject("strings").getString("operatorLine"))
 
         val krotriJson = JSONObject(File("brand-build-krotri.json").readText())
         val krotriNotes = krotriJson.getJSONObject("products").getJSONObject("kynotes").getJSONObject("native")
         assertEquals("Krotri Notes", krotriNotes.getString("name"))
         assertEquals("Notes", krotriNotes.getString("launcherLabel"))
         assertEquals(
-            "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
+            "Krotri is operated by busnes.app\u00A0LLC. Built on Ky\u00A0Technologies.",
             krotriJson.getJSONObject("strings").getString("operatorLine"),
         )
         assertEquals("heather-pair", krotriJson.getString("defaultTheme"))
@@ -49,7 +49,7 @@ class SourceRulesTest {
             assertEquals("Krotri Account", BuildConfig.ACCOUNT_BRAND_NAME)
             assertEquals("heather-pair", BuildConfig.DEFAULT_THEME_PAIR)
             assertEquals(
-                "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
+                "Krotri is operated by busnes.app\u00A0LLC. Built on Ky\u00A0Technologies.",
                 BuildConfig.OPERATOR_LINE,
             )
         } else {
@@ -57,7 +57,7 @@ class SourceRulesTest {
             assertEquals("KyNotes", BuildConfig.BRAND_NAME)
             assertEquals("KyIdentity", BuildConfig.ACCOUNT_BRAND_NAME)
             assertEquals("busnes-pair", BuildConfig.DEFAULT_THEME_PAIR)
-            assertEquals("Built on Ky Technologies.", BuildConfig.OPERATOR_LINE)
+            assertEquals("Built on Ky\u00A0Technologies.", BuildConfig.OPERATOR_LINE)
         }
     }
 

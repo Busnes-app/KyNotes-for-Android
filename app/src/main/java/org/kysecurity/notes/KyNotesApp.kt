@@ -116,6 +116,21 @@ class KyNotesApp : Application() {
         persistDraftsAsync(origin, userId, epoch)
     }
 
+    fun afterDraftsFlushed(
+        origin: String,
+        userId: String,
+        epoch: Long,
+        flushedVersions: Map<DraftKey, Long>,
+    ) {
+        if (flushedVersions.isEmpty()) return
+        val scope = origin to userId
+        _scopedDrafts.update { current ->
+            if (current.scope != scope) current
+            else ScopedDrafts(scope, PageDrafts.afterFlushed(current.drafts, flushedVersions))
+        }
+        persistDraftsAsync(origin, userId, epoch)
+    }
+
     fun clearDraftsOnSignOut() {
         _scopedDrafts.value = ScopedDrafts()
     }
