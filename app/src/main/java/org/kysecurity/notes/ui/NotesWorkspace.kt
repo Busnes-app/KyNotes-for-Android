@@ -123,17 +123,20 @@ fun NotesWorkspace(
 
     if (!isWide && activePage != null && activeSnapshot != null) {
         val draftKey = DraftKey(activeSnapshot.notebook.id, activePage.id)
-        PageEditorPane(
-            containerId = activeSnapshot.notebook.id,
-            page = activePage,
-            draft = drafts[draftKey],
-            onDraftChange = { onDraftChange(draftKey, it) },
-            showBack = true,
-            onBack = { onSelectPage(null) },
-            onSave = { updated, submitted -> onSavePage(activeSnapshot.notebook.id, updated, submitted) },
-            onDelete = { onDeletePage(activeSnapshot.notebook.id, activePage.id) },
-            modifier = Modifier.fillMaxSize(),
-        )
+        Column(modifier = Modifier.fillMaxSize()) {
+            SyncStatusBanner(syncStatus = syncStatus, pendingCount = pendingCount)
+            PageEditorPane(
+                containerId = activeSnapshot.notebook.id,
+                page = activePage,
+                draft = drafts[draftKey],
+                onDraftChange = { onDraftChange(draftKey, it) },
+                showBack = true,
+                onBack = { onSelectPage(null) },
+                onSave = { updated, submitted -> onSavePage(activeSnapshot.notebook.id, updated, submitted) },
+                onDelete = { onDeletePage(activeSnapshot.notebook.id, activePage.id) },
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
+        }
         return
     }
 
@@ -160,18 +163,7 @@ fun NotesWorkspace(
                 }
             }
 
-            if (syncStatus != null || pendingCount > 0) {
-                val banner = listOfNotNull(
-                    syncStatus,
-                    if (pendingCount > 0) "$pendingCount edit(s) queued offline" else null,
-                ).joinToString(" · ")
-                Text(
-                    text = banner,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
-                )
-            }
+            SyncStatusBanner(syncStatus = syncStatus, pendingCount = pendingCount)
 
             // Notebook selector strip
             if (snapshots.isNotEmpty()) {
@@ -444,5 +436,20 @@ private fun NamePromptDialog(
                 Text(stringResource(R.string.notes_cancel))
             }
         },
+    )
+}
+
+@Composable
+private fun SyncStatusBanner(syncStatus: String?, pendingCount: Int) {
+    if (syncStatus == null && pendingCount <= 0) return
+    val banner = listOfNotNull(
+        syncStatus,
+        if (pendingCount > 0) "$pendingCount edit(s) queued offline" else null,
+    ).joinToString(" · ")
+    Text(
+        text = banner,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
     )
 }

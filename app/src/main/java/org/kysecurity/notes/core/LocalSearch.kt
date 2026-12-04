@@ -60,12 +60,22 @@ object LocalSearch {
     private fun buildSnippet(bodyText: String, firstTerm: String): String {
         val compact = bodyText.replace(Regex("""\s+"""), " ").trim()
         if (compact.isEmpty()) return ""
-        val idx = compact.lowercase().indexOf(firstTerm)
+        val match = Regex(Regex.escape(firstTerm), RegexOption.IGNORE_CASE)
+            .find(compact)
+        if (match != null) {
+            val start = (match.range.first - 30).coerceAtLeast(0)
+            val end = (match.range.first + 90).coerceAtMost(compact.length)
+            val prefix = if (start > 0) "…" else ""
+            val suffix = if (end < compact.length) "…" else ""
+            return prefix + compact.substring(start, end) + suffix
+        }
+        val lower = compact.lowercase()
+        val idx = lower.indexOf(firstTerm)
         if (idx < 0) return compact.take(120)
         val start = (idx - 30).coerceAtLeast(0)
-        val end = (idx + 90).coerceAtMost(compact.length)
+        val end = (idx + 90).coerceAtMost(lower.length)
         val prefix = if (start > 0) "…" else ""
-        val suffix = if (end < compact.length) "…" else ""
-        return prefix + compact.substring(start, end) + suffix
+        val suffix = if (end < lower.length) "…" else ""
+        return prefix + lower.substring(start, end) + suffix
     }
 }
