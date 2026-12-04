@@ -56,8 +56,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.kysecurity.notes.R
 import org.kysecurity.notes.core.CreatedShareLink
@@ -72,6 +70,7 @@ import org.kysecurity.notes.core.NotesSyncEngine
 import org.kysecurity.notes.core.PageDraft
 import org.kysecurity.notes.core.PageSaveOutcome
 import org.kysecurity.notes.core.SessionCredentials
+import org.kysecurity.notes.core.WorkspaceCoordinator
 import org.kysecurity.notes.storage.CachedWorkspace
 import org.kysecurity.notes.storage.EncryptedNoteCache
 import org.kysecurity.notes.storage.IdentityVault
@@ -94,25 +93,32 @@ fun AppShell(
     identityVault: IdentityVault,
     noteCache: EncryptedNoteCache,
     trustStore: TrustStore,
-    workspaceMutex: Mutex = remember { Mutex() },
+    workspaceCoordinator: WorkspaceCoordinator = remember(noteCache) {
+        WorkspaceCoordinator(clearCache = { noteCache.clear() })
+    },
     railOnRight: Boolean,
     drafts: Map<DraftKey, PageDraft> = emptyMap(),
-    onDraftChange: (DraftKey, PageDraft) -> Unit = { _, _ -> },
-    onDraftSaved: (DraftKey, PageDraft?, Long?) -> Unit = { _, _, _ -> },
-    onDraftDeleted: (DraftKey) -> Unit = {},
+    onRestoreDrafts: (Map<DraftKey, PageDraft>) -> Unit = {},
+    onDraftChange: (Long, DraftKey, PageDraft) -> Unit = { _, _, _ -> },
+    onDraftSaved: (Long, DraftKey, PageDraft?, Long?) -> Unit = { _, _, _, _ -> },
+    onDraftDeleted: (Long, DraftKey) -> Unit = { _, _ -> },
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
 ) {
-    var destination by remember { mutableStateOf(TopDestination.NOTEBOOKS) }
-    var snapshots by remember(account.userId) { mutableStateOf<List<NotebookSnapshot>>(emptyList()) }
-    var selectedNotebookId by remember(account.userId) { mutableStateOf<String?>(null) }
-    var selectedSectionId by remember(account.userId) { mutableStateOf(NotebookHierarchy.QUICK_NOTES) }
-    var selectedPageId by remember(account.userId) { mutableStateOf<String?>(null) }
-    var syncStatus by remember(account.userId) { mutableStateOf<String?>(null) }
-    var pendingCount by remember(account.userId) { mutableStateOf(0) }
-    var createdShareLink by remember(account.userId) { mutableStateOf<CreatedShareLink?>(null) }
-    var attachmentTarget by remember(account.userId) { mutableStateOf<Pair<String, NotePage>?>(null) }
-    var pageAttachments by remember(account.userId) { mutableStateOf<List<DecryptedAttachment>>(emptyList()) }
+    val accountKey = remember(account.origin, account.userId, account.sessionCookie, account.deviceId) {
+        Triple(account.origin, account.userId, account.sessionCookie.ifBlank { account.deviceId })
+    }
+    val sessionEpoch = remember(accountKey, workspaceCoordinator) { workspaceCoordinator.currentEpoch() }
+    var destination by remember(accountKey) { mutableStateOf(TopDestination.NOTEBOOKS) }
+    var snapshots by remember(accountKey) { mutableStateOf<List<NotebookSnapshot>>(emptyList()) }
+    var selectedNotebookId by remember(accountKey) { mutableStateOf<String?>(null) }
+    var selectedSectionId by remember(accountKey) { mutableStateOf(NotebookHierarchy.QUICK_NOTES) }
+    var selectedPageId by remember(accountKey) { mutableStateOf<String?>(null) }
+    var syncStatus by remember(accountKey) { mutableStateOf<String?>(null) }
+    var pendingCount by remember(accountKey) { mutableStateOf(0) }
+    var createdShareLink by remember(accountKey) { mutableStateOf<CreatedShareLink?>(null) }
+    var attachmentTarget by remember(accountKey) { mutableStateOf<Pair<String, NotePage>?>(null) }
+    var pageAttachments by remember(accountKey) { mutableStateOf<List<DecryptedAttachment>>(emptyList()) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -150,13 +156,20 @@ fun AppShell(
         }
     }
 
-    fun persistCache(nextSnapshots: List<NotebookSnapshot>, engine: NotesSyncEngine) {
+    fun persistCache(
+        nextSnapshots: List<NotebookSnapshot>,
+        engine: NotesSyncEngine,
+        isStillCurrent: () -> Boolean,
+    ) {
         if (account.userId.isNotBlank()) {
             trustStore.save(account.origin, account.userId, engine.trust)
-            noteCache.save(
-                account.userId,
-                CachedWorkspace(nextSnapshots, engine.trust, engine.pendingEditsSnapshot()),
-            )
+            if (isStillCurrent()) {
+                noteCache.save(
+                    account.origin,
+                    account.userId,
+                    CachedWorkspace(nextSnapshots, engine.trust, engine.pendingEditsSnapshot()),
+                )
+            }
         }
     }
 
@@ -164,17 +177,18 @@ fun AppShell(
         scope.launch {
             syncStatus = "Syncing…"
             try {
-                val (synced, pending) = workspaceMutex.withLock {
+                val outcome = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                     withContext(Dispatchers.IO) {
-                        val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(it) }
+                        val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
                         withEngine(cached) { engine ->
                             engine.flushPendingEdits(creds)
                             val fresh = engine.syncAll(creds)
-                            persistCache(fresh, engine)
+                            persistCache(fresh, engine, isStillCurrent)
                             fresh to engine.pendingEditsSnapshot().size
                         } ?: ((cached?.snapshots ?: emptyList()) to (cached?.pendingEdits?.size ?: 0))
                     }
-                }
+                } ?: return@launch
+                val (synced, pending) = outcome
                 snapshots = synced
                 pendingCount = pending
                 if (selectedNotebookId == null && synced.isNotEmpty()) {
@@ -183,24 +197,40 @@ fun AppShell(
                 }
                 syncStatus = null
             } catch (e: Exception) {
-                syncStatus = e.message ?: "Offline (showing encrypted cache)"
+                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                    syncStatus = e.message ?: "Offline (showing encrypted cache)"
+                }
             }
         }
     }
 
-    LaunchedEffect(account.userId, account.origin) {
-        val cached = withContext(Dispatchers.IO) {
-            account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(it) }
-        }
-        if (cached != null) {
-            snapshots = cached.snapshots
-            pendingCount = cached.pendingEdits.size
-            if (selectedNotebookId == null && cached.snapshots.isNotEmpty()) {
-                selectedNotebookId = cached.snapshots.first().notebook.id
-                selectedSectionId = cached.snapshots.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
+    LaunchedEffect(accountKey, sessionEpoch) {
+        val loaded = workspaceCoordinator.run(sessionEpoch) {
+            withContext(Dispatchers.IO) {
+                val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
+                val persistedDrafts = account.userId.takeIf { it.isNotBlank() }
+                    ?.let { noteCache.loadDrafts(account.origin, it) }
+                    .orEmpty()
+                cached to persistedDrafts
             }
         }
-        triggerSync()
+        if (loaded != null) {
+            val (cached, persistedDrafts) = loaded
+            if (persistedDrafts.isNotEmpty()) {
+                onRestoreDrafts(persistedDrafts)
+            }
+            if (cached != null) {
+                snapshots = cached.snapshots
+                pendingCount = cached.pendingEdits.size
+                if (selectedNotebookId == null && cached.snapshots.isNotEmpty()) {
+                    selectedNotebookId = cached.snapshots.first().notebook.id
+                    selectedSectionId = cached.snapshots.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
+                }
+            }
+        }
+        if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+            triggerSync()
+        }
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -209,7 +239,7 @@ fun AppShell(
         scope.launch {
             syncStatus = "Encrypting and uploading attachment…"
             try {
-                val (uploaded, refreshed) = withContext(Dispatchers.IO) {
+                val result = withContext(Dispatchers.IO) {
                     val resolver = context.contentResolver
                     val mime = resolver.getType(uri) ?: "application/octet-stream"
                     var displayName = "attachment"
@@ -232,8 +262,8 @@ fun AppShell(
                         }
                         out.toByteArray()
                     } ?: error("Could not read selected file")
-                    workspaceMutex.withLock {
-                        val cached = noteCache.load(account.userId)
+                    workspaceCoordinator.run(sessionEpoch) {
+                        val cached = noteCache.load(account.origin, account.userId)
                         withEngine(cached) { engine ->
                             val added = engine.uploadAttachment(
                                 creds = creds,
@@ -248,13 +278,16 @@ fun AppShell(
                             added to list
                         } ?: error("Encryption identity not unlocked")
                     }
-                }
+                } ?: return@launch
+                val (uploaded, refreshed) = result
                 if (attachmentTarget?.first == target.first && attachmentTarget?.second?.id == target.second.id) {
                     pageAttachments = refreshed
                 }
                 syncStatus = "Attached ${uploaded.name}"
             } catch (e: Exception) {
-                syncStatus = e.message ?: "Could not upload attachment"
+                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                    syncStatus = e.message ?: "Could not upload attachment"
+                }
             }
         }
     }
@@ -332,20 +365,22 @@ fun AppShell(
                                     onClick = {
                                         scope.launch {
                                             try {
-                                                val remaining = workspaceMutex.withLock {
+                                                val remaining = workspaceCoordinator.run(sessionEpoch) {
                                                     withContext(Dispatchers.IO) {
-                                                        val cached = noteCache.load(account.userId)
+                                                        val cached = noteCache.load(account.origin, account.userId)
                                                         withEngine(cached) { engine ->
                                                             engine.deleteAttachment(creds, page.id, att.id)
                                                             engine.listAttachments(creds, containerId, page.id)
                                                         } ?: emptyList()
                                                     }
-                                                }
+                                                } ?: return@launch
                                                 if (attachmentTarget?.first == containerId && attachmentTarget?.second?.id == page.id) {
                                                     pageAttachments = remaining
                                                 }
                                             } catch (e: Exception) {
-                                                syncStatus = e.message ?: "Could not delete attachment"
+                                                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                                                    syncStatus = e.message ?: "Could not delete attachment"
+                                                }
                                             }
                                         }
                                     },
@@ -384,7 +419,7 @@ fun AppShell(
                     syncStatus = syncStatus,
                     pendingCount = pendingCount,
                     drafts = drafts,
-                    onDraftChange = onDraftChange,
+                    onDraftChange = { key, draft -> onDraftChange(sessionEpoch, key, draft) },
                     onSelectNotebook = { id ->
                         selectedNotebookId = id
                         val snap = snapshots.firstOrNull { it.notebook.id == id }
@@ -401,18 +436,18 @@ fun AppShell(
                         scope.launch {
                             syncStatus = "Creating notebook…"
                             try {
-                                val (nb, updated, nextPending) = workspaceMutex.withLock {
+                                val (nb, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
-                                        val cached = noteCache.load(account.userId)
+                                        val cached = noteCache.load(account.origin, account.userId)
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
                                             val createdNb = engine.createNotebook(creds, name)
                                             val next = base + createdNb
-                                            persistCache(next, engine)
+                                            persistCache(next, engine, isStillCurrent)
                                             Triple(createdNb, next, engine.pendingEditsSnapshot().size)
                                         } ?: error("Encryption identity not unlocked")
                                     }
-                                }
+                                } ?: return@launch
                                 snapshots = updated
                                 pendingCount = nextPending
                                 selectedNotebookId = nb.notebook.id
@@ -420,16 +455,18 @@ fun AppShell(
                                 selectedPageId = null
                                 syncStatus = null
                             } catch (e: Exception) {
-                                syncStatus = e.message ?: "Could not create notebook"
+                                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                                    syncStatus = e.message ?: "Could not create notebook"
+                                }
                             }
                         }
                     },
                     onCreateSection = { containerId, title ->
                         scope.launch {
                             try {
-                                val (sec, updated, nextPending) = workspaceMutex.withLock {
+                                val (sec, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
-                                        val cached = noteCache.load(account.userId)
+                                        val cached = noteCache.load(account.origin, account.userId)
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
                                             val snap = base.first { it.notebook.id == containerId }
@@ -438,25 +475,27 @@ fun AppShell(
                                             val next = base.map {
                                                 if (it.notebook.id == containerId) it.copy(sections = it.sections + created) else it
                                             }
-                                            persistCache(next, engine)
+                                            persistCache(next, engine, isStillCurrent)
                                             Triple(created, next, engine.pendingEditsSnapshot().size)
                                         } ?: error("Encryption identity not unlocked")
                                     }
-                                }
+                                } ?: return@launch
                                 snapshots = updated
                                 pendingCount = nextPending
                                 selectedSectionId = sec.id
                             } catch (e: Exception) {
-                                syncStatus = e.message ?: "Could not create section"
+                                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                                    syncStatus = e.message ?: "Could not create section"
+                                }
                             }
                         }
                     },
                     onCreatePage = { containerId, sectionId ->
                         scope.launch {
                             try {
-                                val (page, updated, nextPending) = workspaceMutex.withLock {
+                                val (page, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
-                                        val cached = noteCache.load(account.userId)
+                                        val cached = noteCache.load(account.origin, account.userId)
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
                                             val snap = base.first { it.notebook.id == containerId }
@@ -471,25 +510,27 @@ fun AppShell(
                                             val next = base.map {
                                                 if (it.notebook.id == containerId) it.copy(pages = it.pages + created) else it
                                             }
-                                            persistCache(next, engine)
+                                            persistCache(next, engine, isStillCurrent)
                                             Triple(created, next, engine.pendingEditsSnapshot().size)
                                         } ?: error("Encryption identity not unlocked")
                                     }
-                                }
+                                } ?: return@launch
                                 snapshots = updated
                                 pendingCount = nextPending
                                 selectedPageId = page.id
                             } catch (e: Exception) {
-                                syncStatus = e.message ?: "Could not create page"
+                                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                                    syncStatus = e.message ?: "Could not create page"
+                                }
                             }
                         }
                     },
                     onSavePage = { containerId, edited, submittedDraft ->
                         scope.launch {
                             try {
-                                val (nextSnapshots, nextPending, resultPair) = workspaceMutex.withLock {
+                                val (nextSnapshots, nextPending, resultPair) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
-                                        val cached = noteCache.load(account.userId)
+                                        val cached = noteCache.load(account.origin, account.userId)
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
                                             when (val outcome = engine.savePage(creds, containerId, edited)) {
@@ -498,7 +539,7 @@ fun AppShell(
                                                         if (s.notebook.id != containerId) s
                                                         else s.copy(pages = s.pages.map { if (it.id == edited.id) outcome.page else it })
                                                     }
-                                                    persistCache(updated, engine)
+                                                    persistCache(updated, engine, isStillCurrent)
                                                     Triple(updated, engine.pendingEditsSnapshot().size, null to outcome.page.version)
                                                 }
                                                 is PageSaveOutcome.RecoveredConflict -> {
@@ -508,7 +549,7 @@ fun AppShell(
                                                             pages = s.pages.map { if (it.id == edited.id) outcome.serverPage else it } + outcome.conflictCopies,
                                                         )
                                                     }
-                                                    persistCache(updated, engine)
+                                                    persistCache(updated, engine, isStillCurrent)
                                                     Triple(
                                                         updated,
                                                         engine.pendingEditsSnapshot().size,
@@ -520,7 +561,7 @@ fun AppShell(
                                                         if (s.notebook.id != containerId) s
                                                         else s.copy(pages = s.pages.map { if (it.id == edited.id) edited else it })
                                                     }
-                                                    persistCache(updated, engine)
+                                                    persistCache(updated, engine, isStillCurrent)
                                                     Triple(
                                                         updated,
                                                         engine.pendingEditsSnapshot().size,
@@ -530,22 +571,24 @@ fun AppShell(
                                             }
                                         } ?: error("Encryption identity not unlocked")
                                     }
-                                }
-                                onDraftSaved(DraftKey(containerId, edited.id), submittedDraft, resultPair.second)
+                                } ?: return@launch
+                                onDraftSaved(sessionEpoch, DraftKey(containerId, edited.id), submittedDraft, resultPair.second)
                                 snapshots = nextSnapshots
                                 pendingCount = nextPending
                                 syncStatus = resultPair.first
                             } catch (e: Exception) {
-                                syncStatus = e.message ?: "Could not save page"
+                                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                                    syncStatus = e.message ?: "Could not save page"
+                                }
                             }
                         }
                     },
                     onDeletePage = { containerId, pageId ->
                         scope.launch {
                             try {
-                                val (updated, nextPending) = workspaceMutex.withLock {
+                                val (updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
-                                        val cached = noteCache.load(account.userId)
+                                        val cached = noteCache.load(account.origin, account.userId)
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
                                             engine.deleteObject(creds, pageId)
@@ -554,17 +597,19 @@ fun AppShell(
                                                 if (s.notebook.id != containerId) s
                                                 else s.copy(pages = s.pages.filterNot { it.id == pageId })
                                             }
-                                            persistCache(next, engine)
+                                            persistCache(next, engine, isStillCurrent)
                                             next to engine.pendingEditsSnapshot().size
                                         } ?: error("Encryption identity not unlocked")
                                     }
-                                }
-                                onDraftDeleted(DraftKey(containerId, pageId))
+                                } ?: return@launch
+                                onDraftDeleted(sessionEpoch, DraftKey(containerId, pageId))
                                 snapshots = updated
                                 pendingCount = nextPending
                                 if (selectedPageId == pageId) selectedPageId = null
                             } catch (e: Exception) {
-                                syncStatus = e.message ?: "Could not delete page"
+                                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                                    syncStatus = e.message ?: "Could not delete page"
+                                }
                             }
                         }
                     },
@@ -572,18 +617,20 @@ fun AppShell(
                         scope.launch {
                             syncStatus = "Sealing encrypted share link…"
                             try {
-                                val created = workspaceMutex.withLock {
+                                val created = workspaceCoordinator.run(sessionEpoch) {
                                     withContext(Dispatchers.IO) {
-                                        val cached = noteCache.load(account.userId)
+                                        val cached = noteCache.load(account.origin, account.userId)
                                         withEngine(cached) { engine ->
                                             engine.createShareLink(creds, page.title, page.body)
                                         } ?: error("Encryption identity not unlocked")
                                     }
-                                }
+                                } ?: return@launch
                                 createdShareLink = created
                                 syncStatus = null
                             } catch (e: Exception) {
-                                syncStatus = e.message ?: "Could not create share link"
+                                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                                    syncStatus = e.message ?: "Could not create share link"
+                                }
                             }
                         }
                     },
@@ -592,19 +639,21 @@ fun AppShell(
                         pageAttachments = emptyList()
                         scope.launch {
                             try {
-                                val loaded = workspaceMutex.withLock {
+                                val loaded = workspaceCoordinator.run(sessionEpoch) {
                                     withContext(Dispatchers.IO) {
-                                        val cached = noteCache.load(account.userId)
+                                        val cached = noteCache.load(account.origin, account.userId)
                                         withEngine(cached) { engine ->
                                             engine.listAttachments(creds, containerId, page.id)
                                         } ?: emptyList()
                                     }
-                                }
+                                } ?: return@launch
                                 if (attachmentTarget?.first == containerId && attachmentTarget?.second?.id == page.id) {
                                     pageAttachments = loaded
                                 }
                             } catch (e: Exception) {
-                                syncStatus = e.message ?: "Could not load attachments"
+                                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                                    syncStatus = e.message ?: "Could not load attachments"
+                                }
                             }
                         }
                     },

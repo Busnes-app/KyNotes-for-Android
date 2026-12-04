@@ -29,6 +29,7 @@ enum class BlockType(val wire: String) {
     QUOTE("quote"),
     CODE_BLOCK("codeBlock"),
     DIVIDER("divider"),
+    UNSUPPORTED("unsupported"),
 }
 
 data class DraftKey(
@@ -100,6 +101,8 @@ data class NoteBlock(
     val checked: Boolean = false,
     val language: String = "",
     val children: List<NoteBlock> = emptyList(),
+    val rawBlockJson: String? = null,
+    val rawBlockType: String? = null,
 ) {
     val plainText: String get() = spans.joinToString("") { it.text }
 
@@ -362,6 +365,9 @@ data class NoteDocument(
         }
 
         private fun serializeBlock(block: NoteBlock): JSONObject {
+            if (block.type == BlockType.UNSUPPORTED && block.rawBlockJson != null) {
+                return JSONObject(block.rawBlockJson)
+            }
             val obj = JSONObject().put("type", block.type.wire)
             when (block.type) {
                 BlockType.HEADING -> obj.put("props", JSONObject().put("level", block.headingLevel.coerceIn(1, 3)))
@@ -416,7 +422,18 @@ data class NoteDocument(
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val rawType = item.optString("type", "paragraph")
-                val type = BlockType.entries.firstOrNull { it.wire == rawType } ?: BlockType.PARAGRAPH
+                val type = BlockType.entries.firstOrNull { it != BlockType.UNSUPPORTED && it.wire == rawType }
+                if (type == null) {
+                    out.add(
+                        NoteBlock(
+                            type = BlockType.UNSUPPORTED,
+                            spans = parseBlockNoteContent(item.opt("content")),
+                            rawBlockJson = item.toString(),
+                            rawBlockType = rawType,
+                        ),
+                    )
+                    continue
+                }
                 val props = item.optJSONObject("props")
                 val spans = parseBlockNoteContent(item.opt("content"))
                 val children = item.optJSONArray("children")?.let { parseBlockNoteArray(it) } ?: emptyList()

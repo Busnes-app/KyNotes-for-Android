@@ -195,4 +195,62 @@ class NoteDocumentTest {
         assertEquals(2, removed.totalBlockCount())
         assertEquals("Second child", removed.blockAt(listOf(0, 0))?.plainText)
     }
+
+    @Test
+    fun unsupportedBlockNoteBlocksArePreservedVerbatimAcrossSiblingEdits() {
+        val raw = """
+            {
+              "format": "kynotes.blocknote.v1",
+              "document": [
+                {"type": "paragraph", "content": "Intro"},
+                {
+                  "id": "img-1",
+                  "type": "image",
+                  "props": {"url": "https://cdn.example/photo.png", "caption": "Diagram", "previewWidth": 512},
+                  "children": []
+                },
+                {
+                  "id": "tbl-1",
+                  "type": "table",
+                  "content": {
+                    "type": "tableContent",
+                    "rows": [{"cells": [["A1"], ["B1"]]}]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = NoteDocument.parse(raw)
+        assertEquals(3, parsed.blocks.size)
+        assertEquals(BlockType.PARAGRAPH, parsed.blocks[0].type)
+        assertEquals(BlockType.UNSUPPORTED, parsed.blocks[1].type)
+        assertEquals("image", parsed.blocks[1].rawBlockType)
+        assertEquals(BlockType.UNSUPPORTED, parsed.blocks[2].type)
+        assertEquals("table", parsed.blocks[2].rawBlockType)
+
+        // Editing the sibling paragraph (or page title) must leave image/table blocks verbatim.
+        val edited = parsed.updateAt(listOf(0)) { it.applyPlainTextEdit("Intro updated") }
+        val wire = org.json.JSONObject(edited.toWireJson())
+        val docArr = wire.getJSONArray("document")
+        assertEquals(3, docArr.length())
+        assertEquals("Intro updated", docArr.getJSONObject(0).getString("content"))
+
+        val imageOut = docArr.getJSONObject(1)
+        assertEquals("image", imageOut.getString("type"))
+        assertEquals("img-1", imageOut.getString("id"))
+        assertEquals("https://cdn.example/photo.png", imageOut.getJSONObject("props").getString("url"))
+        assertEquals("Diagram", imageOut.getJSONObject("props").getString("caption"))
+        assertEquals(512, imageOut.getJSONObject("props").getInt("previewWidth"))
+
+        val tableOut = docArr.getJSONObject(2)
+        assertEquals("table", tableOut.getString("type"))
+        assertEquals("tbl-1", tableOut.getString("id"))
+        assertEquals("tableContent", tableOut.getJSONObject("content").getString("type"))
+        assertEquals(
+            "B1",
+            tableOut.getJSONObject("content").getJSONArray("rows").getJSONObject(0)
+                .getJSONArray("cells").getJSONArray(1).getString(0),
+        )
+    }
 }

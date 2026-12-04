@@ -86,4 +86,5 @@
     <string name="editor_divider">Divider</string>
     <string name="editor_add_block">Add block</string>
     <string name="editor_remove_block">Remove block</string>
+    <string name="editor_unsupported_block">Preserved %1$s block (read-only here; edit on web)</string>
 </resources>

@@ -3,10 +3,13 @@ package org.kysecurity.notes.storage
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import org.kysecurity.notes.core.DraftKey
+import org.kysecurity.notes.core.NoteDocument
 import org.kysecurity.notes.core.NotePage
 import org.kysecurity.notes.core.NotebookSnapshot
 import org.kysecurity.notes.core.NotebookSummary
 import org.kysecurity.notes.core.ObjectPayload
+import org.kysecurity.notes.core.PageDraft
 import org.kysecurity.notes.core.PayloadCodec
 import org.kysecurity.notes.core.PendingEdit
 import org.kysecurity.notes.core.Section
@@ -15,6 +18,7 @@ import org.kysecurity.notes.core.TrustState
 import org.kysecurity.notes.core.TrustStateCodec
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 
 data class CachedWorkspace(
     val snapshots: List<NotebookSnapshot>,
@@ -24,23 +28,42 @@ data class CachedWorkspace(
 
 /**
  * Offline notebook cache sealed at rest under a dedicated Android Keystore AES-256-GCM key
- * (StrongBox when available), AAD-bound to [userId]. Plaintext notes never touch disk.
+ * (StrongBox when available), AAD- and path-bound to `(origin, userId)`. Plaintext notes never
+ * touch disk.
  */
-class EncryptedNoteCache(context: Context) {
-    private val file = File(context.filesDir, "kynotes_cache.sealed")
-    private val cipher = KeystoreCipher(KEY_ALIAS)
+class EncryptedNoteCache internal constructor(
+    private val dir: File,
+    private val legacyFile: File?,
+    private val sealBytes: (ByteArray, ByteArray) -> ByteArray,
+    private val openBytes: (ByteArray, ByteArray) -> ByteArray,
+) {
+    private constructor(dir: File, legacyFile: File?, cipher: KeystoreCipher) : this(
+        dir = dir,
+        legacyFile = legacyFile,
+        sealBytes = cipher::seal,
+        openBytes = cipher::open,
+    )
+
+    constructor(context: Context) : this(
+        dir = File(context.filesDir, "kynotes_cache").apply { mkdirs() },
+        legacyFile = File(context.filesDir, "kynotes_cache.sealed"),
+        cipher = KeystoreCipher(KEY_ALIAS),
+    )
 
     @Synchronized
-    fun load(userId: String): CachedWorkspace? {
+    fun load(origin: String, userId: String): CachedWorkspace? {
+        val normOrigin = normalizeOrigin(origin)
+        if (normOrigin.isEmpty() || userId.isBlank()) return null
+        val file = fileFor(normOrigin, userId)
         if (!file.exists()) return null
         return try {
-            val raw = cipher.open(file.readBytes(), aadFor(userId))
+            val raw = openBytes(file.readBytes(), aadFor(normOrigin, userId))
             val json = try {
                 JSONObject(String(raw, StandardCharsets.UTF_8))
             } finally {
                 raw.fill(0)
             }
-            if (json.optString("userId") != userId) return null
+            if (json.optString("origin") != normOrigin || json.optString("userId") != userId) return null
             val snapshots = parseSnapshots(json.optJSONArray("snapshots") ?: JSONArray())
             val trust = parseTrust(json.optJSONObject("trust") ?: JSONObject(), userId)
             val pending = parsePending(json.optJSONArray("pendingEdits") ?: JSONArray())
@@ -51,8 +74,12 @@ class EncryptedNoteCache(context: Context) {
     }
 
     @Synchronized
-    fun save(userId: String, workspace: CachedWorkspace) {
+    fun save(origin: String, userId: String, workspace: CachedWorkspace) {
+        val normOrigin = normalizeOrigin(origin)
+        if (normOrigin.isEmpty() || userId.isBlank()) return
+        if (!dir.exists()) dir.mkdirs()
         val json = JSONObject()
+            .put("origin", normOrigin)
             .put("userId", userId)
             .put("snapshots", serializeSnapshots(workspace.snapshots))
             .put("trust", serializeTrust(workspace.trust))
@@ -60,11 +87,90 @@ class EncryptedNoteCache(context: Context) {
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
-            val sealed = cipher.seal(plaintext, aadFor(userId))
-            val tmp = File(file.parentFile, "${file.name}.tmp")
+            val sealed = sealBytes(plaintext, aadFor(normOrigin, userId))
+            val target = fileFor(normOrigin, userId)
+            val tmp = File(dir, "${target.name}.tmp")
             tmp.writeBytes(sealed)
-            if (!tmp.renameTo(file)) {
-                file.writeBytes(sealed)
+            if (!tmp.renameTo(target)) {
+                target.writeBytes(sealed)
+                tmp.delete()
+            }
+        } finally {
+            plaintext.fill(0)
+        }
+    }
+
+    @Synchronized
+    fun loadDrafts(origin: String, userId: String): Map<DraftKey, PageDraft> {
+        val normOrigin = normalizeOrigin(origin)
+        if (normOrigin.isEmpty() || userId.isBlank()) return emptyMap()
+        val file = draftsFileFor(normOrigin, userId)
+        if (!file.exists()) return emptyMap()
+        return try {
+            val raw = openBytes(file.readBytes(), draftsAadFor(normOrigin, userId))
+            val json = try {
+                JSONObject(String(raw, StandardCharsets.UTF_8))
+            } finally {
+                raw.fill(0)
+            }
+            if (json.optString("origin") != normOrigin || json.optString("userId") != userId) {
+                return emptyMap()
+            }
+            val arr = json.optJSONArray("drafts") ?: return emptyMap()
+            val out = LinkedHashMap<DraftKey, PageDraft>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val containerId = obj.optString("containerId", "")
+                val pageId = obj.optString("pageId", "")
+                if (containerId.isBlank() || pageId.isBlank()) continue
+                out[DraftKey(containerId, pageId)] = PageDraft(
+                    title = obj.optString("title", ""),
+                    document = NoteDocument.parse(obj.optString("body", "")),
+                    baseVersion = obj.optLong("baseVersion", 0L),
+                    revision = obj.optLong("revision", 0L),
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    @Synchronized
+    fun saveDrafts(origin: String, userId: String, drafts: Map<DraftKey, PageDraft>) {
+        val normOrigin = normalizeOrigin(origin)
+        if (normOrigin.isEmpty() || userId.isBlank()) return
+        val target = draftsFileFor(normOrigin, userId)
+        if (drafts.isEmpty()) {
+            if (target.exists()) target.delete()
+            return
+        }
+        if (!dir.exists()) dir.mkdirs()
+        val arr = JSONArray().apply {
+            for ((key, draft) in drafts) {
+                put(
+                    JSONObject()
+                        .put("containerId", key.containerId)
+                        .put("pageId", key.pageId)
+                        .put("title", draft.title)
+                        .put("body", draft.document.toWireJson())
+                        .put("baseVersion", draft.baseVersion)
+                        .put("revision", draft.revision),
+                )
+            }
+        }
+        val json = JSONObject()
+            .put("origin", normOrigin)
+            .put("userId", userId)
+            .put("drafts", arr)
+            .toString()
+        val plaintext = json.toByteArray(StandardCharsets.UTF_8)
+        try {
+            val sealed = sealBytes(plaintext, draftsAadFor(normOrigin, userId))
+            val tmp = File(dir, "${target.name}.tmp")
+            tmp.writeBytes(sealed)
+            if (!tmp.renameTo(target)) {
+                target.writeBytes(sealed)
                 tmp.delete()
             }
         } finally {
@@ -74,11 +180,36 @@ class EncryptedNoteCache(context: Context) {
 
     @Synchronized
     fun clear() {
-        if (file.exists()) file.delete()
+        dir.listFiles()?.forEach { it.delete() }
+        if (legacyFile != null && legacyFile.exists()) {
+            legacyFile.delete()
+        }
     }
 
-    private fun aadFor(userId: String): ByteArray =
-        "org.kysecurity.notes/cache/v1/$userId".toByteArray(StandardCharsets.UTF_8)
+    private fun normalizeOrigin(origin: String): String = origin.trim().trimEnd('/').lowercase()
+
+    private fun scopeHash(normOrigin: String, userId: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$normOrigin\u0000$userId".toByteArray(StandardCharsets.UTF_8))
+        val hex = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            hex.append(Character.forDigit((b.toInt() ushr 4) and 0xF, 16))
+            hex.append(Character.forDigit(b.toInt() and 0xF, 16))
+        }
+        return hex.toString()
+    }
+
+    private fun fileFor(normOrigin: String, userId: String): File =
+        File(dir, "cache_${scopeHash(normOrigin, userId)}.sealed")
+
+    private fun draftsFileFor(normOrigin: String, userId: String): File =
+        File(dir, "drafts_${scopeHash(normOrigin, userId)}.sealed")
+
+    private fun aadFor(normOrigin: String, userId: String): ByteArray =
+        "org.kysecurity.notes/cache/v2/$normOrigin\u0000$userId".toByteArray(StandardCharsets.UTF_8)
+
+    private fun draftsAadFor(normOrigin: String, userId: String): ByteArray =
+        "org.kysecurity.notes/drafts/v2/$normOrigin\u0000$userId".toByteArray(StandardCharsets.UTF_8)
 
     private fun serializeSnapshots(list: List<NotebookSnapshot>): JSONArray = JSONArray().apply {
         for (snap in list) {
