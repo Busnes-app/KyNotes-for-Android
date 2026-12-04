@@ -47,6 +47,7 @@ class MainActivity : ComponentActivity() {
             KyNotesTheme(selection = themeSelection) {
                 val active = app.signInController.account.collectAsState().value
                 val scopedDrafts by app.scopedDrafts.collectAsState()
+                val draftPersistenceError by app.draftPersistenceError.collectAsState()
                 val activeScope = active?.let { it.origin to it.userId }
                 val pageDrafts = if (scopedDrafts.scope == activeScope) scopedDrafts.drafts else emptyMap()
                 val signInBusy by app.signInController.busy.collectAsState()
@@ -99,6 +100,7 @@ class MainActivity : ComponentActivity() {
                         workspaceCoordinator = app.workspaceCoordinator,
                         railOnRight = railOnRight,
                         drafts = pageDrafts,
+                        draftPersistenceError = draftPersistenceError,
                         onRestoreDrafts = { restored ->
                             app.restorePersistedDrafts(active.origin, active.userId, restored)
                         },

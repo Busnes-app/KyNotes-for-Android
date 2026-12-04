@@ -17,6 +17,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -25,6 +26,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.kysecurity.notes.R
 import org.kysecurity.notes.core.LocalSearch
 import org.kysecurity.notes.core.NotebookSnapshot
@@ -37,7 +40,16 @@ fun SearchScreen(
     onSelectHit: (SearchHit) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
-    val hits = remember(snapshots, query) { LocalSearch.search(snapshots, query) }
+    var hits by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
+    LaunchedEffect(snapshots, query) {
+        hits = if (query.isBlank()) {
+            emptyList()
+        } else {
+            withContext(Dispatchers.Default) {
+                LocalSearch.search(snapshots, query)
+            }
+        }
+    }
 
     Column(
         modifier = Modifier.fillMaxSize().padding(16.dp),

@@ -1,6 +1,7 @@
 package org.kysecurity.notes
 
 import android.app.Application
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -49,6 +50,8 @@ class KyNotesApp : Application() {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _scopedDrafts = MutableStateFlow(ScopedDrafts())
     val scopedDrafts: StateFlow<ScopedDrafts> = _scopedDrafts.asStateFlow()
+    private val _draftPersistenceError = MutableStateFlow<String?>(null)
+    val draftPersistenceError: StateFlow<String?> = _draftPersistenceError.asStateFlow()
 
     override fun onCreate() {
         super.onCreate()
@@ -134,16 +137,26 @@ class KyNotesApp : Application() {
 
     fun clearDraftsOnSignOut() {
         _scopedDrafts.value = ScopedDrafts()
+        _draftPersistenceError.value = null
     }
 
     private fun persistDraftsAsync(origin: String, userId: String, epoch: Long) {
         val scope = origin to userId
         appScope.launch {
-            workspaceCoordinator.runDraft(epoch) { isStillCurrent ->
-                if (isStillCurrent()) {
-                    val snapshot = _scopedDrafts.value
-                    val toSave = if (snapshot.scope == scope) snapshot.drafts else emptyMap()
-                    noteCache.saveDrafts(origin, userId, toSave)
+            try {
+                workspaceCoordinator.runDraft(epoch) { isStillCurrent ->
+                    if (isStillCurrent()) {
+                        val snapshot = _scopedDrafts.value
+                        val toSave = if (snapshot.scope == scope) snapshot.drafts else emptyMap()
+                        noteCache.saveDrafts(origin, userId, toSave)
+                        _draftPersistenceError.value = null
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (workspaceCoordinator.isCurrent(epoch)) {
+                    _draftPersistenceError.value = "Draft kept in memory; could not save locally"
                 }
             }
         }
