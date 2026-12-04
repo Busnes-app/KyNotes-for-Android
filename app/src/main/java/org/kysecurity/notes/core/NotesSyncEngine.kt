@@ -458,10 +458,8 @@ class NotesSyncEngine(
                 PageSaveOutcome.Saved(page.copy(version = result.version))
             }
             is SaveObjectResult.Conflict -> {
-                if (pendingEdits.none { it.objectId == page.id }) {
-                    queuePending(PendingEdit(containerId, page.id, payload, page.version, idempotencyKey))
-                    onConflictCheckpoint?.invoke()
-                }
+                queuePending(PendingEdit(containerId, page.id, payload, page.version, idempotencyKey))
+                onConflictCheckpoint?.invoke()
                 val recovered = recoverConflicts(
                     creds = creds,
                     containerId = containerId,
@@ -536,24 +534,6 @@ class NotesSyncEngine(
         val snapshot = pendingEdits.toList()
         for (edit in snapshot) {
             val pagePayload = edit.payload as? ObjectPayload.Page ?: continue
-            if (edit.submittedCopyCreated) {
-                // Our submitted edit's copy already uploaded on an earlier pass; resume remaining
-                // conflict recovery for this object without re-uploading or duplicating our copy.
-                recoverConflicts(
-                    creds = creds,
-                    containerId = edit.containerId,
-                    objectId = edit.objectId,
-                    nextOrderAfterPage = null,
-                    submittedConflictId = "",
-                    submittedPayload = pagePayload,
-                    skipSubmittedFallback = true,
-                    onCheckpoint = { notifyProgress() },
-                )
-                pendingEdits.removeAll { it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey }
-                flushedCount++
-                notifyProgress()
-                continue
-            }
             val tempPage = NotePage(
                 id = edit.objectId,
                 title = pagePayload.title,
@@ -575,6 +555,13 @@ class NotesSyncEngine(
                 )
             } catch (e: ApiException) {
                 if (e.status == 403 || e.status == 404 || e.status == 410) {
+                    val alreadySubmitted = edit.submittedCopyCreated ||
+                        pendingEdits.any { it.objectId == edit.objectId && it.submittedCopyCreated }
+                    if (alreadySubmitted) {
+                        pendingEdits.removeAll { it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey }
+                        notifyProgress()
+                        continue
+                    }
                     val attempt = if (e.status == 404 || e.status == 410) {
                         tryRecoverDeletedPage(creds, edit.containerId, pagePayload)
                     } else {
