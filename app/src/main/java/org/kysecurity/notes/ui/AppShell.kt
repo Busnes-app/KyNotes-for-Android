@@ -154,12 +154,29 @@ fun AppShell(
     fun triggerSync() {
         scope.launch {
             syncStatus = "Syncing…"
+            var flushedVersionsAfterFlush: Map<DraftKey, Long> = emptyMap()
+            var pendingAfterFlush: Int? = null
+            var snapshotsAfterFlush: List<NotebookSnapshot>? = null
             try {
                 val outcome = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                     withContext(Dispatchers.IO) {
                         val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
                         withEngine(cached) { engine ->
                             val flushedVersions = engine.flushPendingEditsWithVersions(creds)
+                            if (flushedVersions.isNotEmpty()) {
+                                flushedVersionsAfterFlush = flushedVersions
+                                pendingAfterFlush = engine.pendingEditsSnapshot().size
+                                val checkpointSnapshots = (cached?.snapshots ?: snapshots).map { snap ->
+                                    snap.copy(
+                                        pages = snap.pages.map { page ->
+                                            val v = flushedVersions[DraftKey(snap.notebook.id, page.id)]
+                                            if (v != null && page.version < v) page.copy(version = v) else page
+                                        },
+                                    )
+                                }
+                                snapshotsAfterFlush = checkpointSnapshots
+                                persistCache(checkpointSnapshots, engine, isStillCurrent)
+                            }
                             val fresh = engine.syncAll(creds)
                             persistCache(fresh, engine, isStillCurrent)
                             Triple(fresh, engine.pendingEditsSnapshot().size, flushedVersions)
@@ -179,6 +196,11 @@ fun AppShell(
                 syncStatus = null
             } catch (e: Exception) {
                 if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                    if (flushedVersionsAfterFlush.isNotEmpty()) {
+                        onDraftsFlushed(sessionEpoch, flushedVersionsAfterFlush)
+                    }
+                    snapshotsAfterFlush?.let { snapshots = it }
+                    pendingAfterFlush?.let { pendingCount = it }
                     syncStatus = e.message ?: "Offline (showing encrypted cache)"
                 }
             }
