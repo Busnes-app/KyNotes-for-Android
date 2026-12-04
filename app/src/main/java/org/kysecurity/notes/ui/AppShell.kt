@@ -796,13 +796,23 @@ fun AppShell(
                                 syncStatus = "Recovered notes are read-only; copy content into another notebook or delete to dismiss"
                                 return@launch
                             }
+                            var pendingAfterCheckpoint: Int? = null
                             try {
                                 val (nextSnapshots, nextPending, resultPair) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
                                         val cached = noteCache.load(account.origin, account.userId)
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
-                                            when (val outcome = engine.savePage(creds, containerId, edited)) {
+                                            val outcome = engine.savePage(
+                                                creds = creds,
+                                                containerId = containerId,
+                                                page = edited,
+                                                onConflictCheckpoint = {
+                                                    pendingAfterCheckpoint = engine.pendingEditsSnapshot().size
+                                                    persistCache(base, engine, isStillCurrent)
+                                                },
+                                            )
+                                            when (outcome) {
                                                 is PageSaveOutcome.Saved -> {
                                                     val updated = base.map { s ->
                                                         if (s.notebook.id != containerId) s
@@ -847,6 +857,7 @@ fun AppShell(
                                 syncStatus = resultPair.first
                             } catch (e: Exception) {
                                 if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                                    pendingAfterCheckpoint?.let { pendingCount = it }
                                     syncStatus = e.message ?: "Could not save page"
                                 }
                             }
