@@ -404,11 +404,11 @@ class NotesSyncEngine(
 
         return when (result) {
             is SaveObjectResult.Saved -> {
-                pendingEdits.removeAll { it.objectId == page.id && it.idempotencyKey == idempotencyKey }
+                pendingEdits.removeAll { it.objectId == page.id }
                 PageSaveOutcome.Saved(page.copy(version = result.version))
             }
             is SaveObjectResult.Conflict -> {
-                pendingEdits.removeAll { it.objectId == page.id && it.idempotencyKey == idempotencyKey }
+                pendingEdits.removeAll { it.objectId == page.id }
                 recoverConflicts(creds, containerId, page.id, nextOrderAfterPage)
             }
         }

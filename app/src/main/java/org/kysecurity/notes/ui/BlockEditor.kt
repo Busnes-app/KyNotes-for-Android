@@ -73,6 +73,7 @@ fun BlockNoteEditor(
     val totalBlocks = effectiveDoc.totalBlockCount()
 
     fun updateActive(transform: (NoteBlock) -> NoteBlock) {
+        if (activeBlock.type == BlockType.UNSUPPORTED) return
         onDocumentChange(effectiveDoc.updateAt(activePath, transform))
     }
 
@@ -241,6 +242,19 @@ private fun BlockListTree(
                         Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.editor_remove_block))
                     }
                 }
+            }
+        } else if (block.type == BlockType.UNSUPPORTED) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth().padding(start = startIndent, top = 4.dp, bottom = 4.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.editor_unsupported_block, block.rawBlockType ?: "rich"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(10.dp),
+                )
             }
         } else {
             val baseStyle = blockTextStyle(block)

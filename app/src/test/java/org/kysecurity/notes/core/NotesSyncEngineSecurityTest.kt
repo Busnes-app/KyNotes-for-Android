@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -503,6 +504,91 @@ class NotesSyncEngineSecurityTest {
                 engine3.savePage(creds, containerId, page.copy(title = "Post-relogin confidential edit"))
             }
             assertEquals(0, objectUploads.get())
+        }
+    }
+
+    @Test
+    fun onlineSaveRetiresOlderOfflineQueuedEditForSamePage() {
+        val orgId = "org_test_queue"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val pageId = Ids.mint("obj", rng)
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val keyGen1 = ByteArray(32).also { rng.nextBytes(it) }
+        val envGen1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyGen1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        val offline = AtomicBoolean(true)
+        val putCount = AtomicInteger(0)
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            if (method == "PUT" && path == "/api/v1/objects/$pageId") {
+                putCount.incrementAndGet()
+                if (offline.get()) {
+                    val err = """{"error":"temporarily unavailable"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(503, err.size.toLong())
+                    ex.responseBody.use { it.write(err) }
+                    return@createContext
+                }
+                val ok = JSONObject().put("version", 2L).put("commitReceipt", "rcpt").toString().toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, ok.size.toLong())
+                ex.responseBody.use { it.write(ok) }
+                return@createContext
+            }
+            val body: ByteArray = when {
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> JSONArray()
+                    .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envGen1)),
+                    )
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                else -> "[]".toByteArray(StandardCharsets.UTF_8)
+            }
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        val basePage = NotePage(pageId, "Original", NoteDocument.empty().toWireJson(), null, "a0", 0, 1L, "", null)
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            // 1. Offline save queues edit A with its own idempotency key.
+            val queued = engine.savePage(creds, containerId, basePage.copy(title = "Offline Edit A"))
+            assertTrue(queued is PageSaveOutcome.QueuedOffline)
+            assertEquals(1, engine.pendingEditsSnapshot().size)
+            assertEquals(1, putCount.get())
+
+            // 2. Connectivity returns; newer edit B saves online with a fresh idempotency key.
+            offline.set(false)
+            val saved = engine.savePage(creds, containerId, basePage.copy(title = "Online Edit B"))
+            assertTrue(saved is PageSaveOutcome.Saved)
+            assertEquals(2L, (saved as PageSaveOutcome.Saved).page.version)
+            assertEquals("Newer online save must retire older queued edit A", 0, engine.pendingEditsSnapshot().size)
+            assertEquals(2, putCount.get())
+
+            // 3. Subsequent flush must submit zero obsolete edits.
+            assertEquals(0, engine.flushPendingEdits(creds))
+            assertEquals(2, putCount.get())
         }
     }
 }

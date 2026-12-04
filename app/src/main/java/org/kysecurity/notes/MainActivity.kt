@@ -15,9 +15,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
-import org.kysecurity.notes.core.DraftKey
-import org.kysecurity.notes.core.PageDraft
-import org.kysecurity.notes.core.PageDrafts
 import org.kysecurity.notes.ui.AppShell
 import org.kysecurity.notes.ui.KyNotesTheme
 import org.kysecurity.notes.ui.SettingsScreen
@@ -45,16 +42,13 @@ class MainActivity : ComponentActivity() {
         var themeSelection by mutableStateOf(app.preferencesStore.themeSelection())
         var railOnRight by mutableStateOf(app.preferencesStore.railOnRight())
         var showSettings by mutableStateOf(false)
-        var pageDrafts by mutableStateOf<Map<DraftKey, PageDraft>>(emptyMap())
-        var draftUserId by mutableStateOf<String?>(null)
 
         setContent {
             KyNotesTheme(selection = themeSelection) {
                 val active = app.signInController.account.collectAsState().value
-                if (active?.userId != draftUserId) {
-                    pageDrafts = emptyMap()
-                    draftUserId = active?.userId
-                }
+                val scopedDrafts by app.scopedDrafts.collectAsState()
+                val activeScope = active?.let { it.origin to it.userId }
+                val pageDrafts = if (scopedDrafts.scope == activeScope) scopedDrafts.drafts else emptyMap()
                 val signInBusy by app.signInController.busy.collectAsState()
                 val signInError by app.signInController.error.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
@@ -102,22 +96,28 @@ class MainActivity : ComponentActivity() {
                         identityVault = app.identityVault,
                         noteCache = app.noteCache,
                         trustStore = app.trustStore,
-                        workspaceMutex = app.workspaceMutex,
+                        workspaceCoordinator = app.workspaceCoordinator,
                         railOnRight = railOnRight,
                         drafts = pageDrafts,
-                        onDraftChange = { key, draft -> pageDrafts = pageDrafts + (key to draft) },
-                        onDraftSaved = { key, submitted, savedVersion ->
-                            pageDrafts = PageDrafts.afterSave(pageDrafts, key, submitted, savedVersion)
+                        onRestoreDrafts = { restored ->
+                            app.restorePersistedDrafts(active.origin, active.userId, restored)
                         },
-                        onDraftDeleted = { key ->
-                            pageDrafts = PageDrafts.afterDelete(pageDrafts, key)
+                        onDraftChange = { epoch, key, draft ->
+                            app.updateDraft(active.origin, active.userId, epoch, key, draft)
+                        },
+                        onDraftSaved = { epoch, key, submitted, savedVersion ->
+                            app.afterDraftSaved(active.origin, active.userId, epoch, key, submitted, savedVersion)
+                        },
+                        onDraftDeleted = { epoch, key ->
+                            app.afterDraftDeleted(active.origin, active.userId, epoch, key)
                         },
                         onOpenSettings = { showSettings = true },
                         onSignOut = {
-                            pageDrafts = emptyMap()
-                            // Clear disposable cached note plaintext only; preserve durable TrustStore
-                            // pins, steward approvals, and generation floors across sign-out.
-                            app.noteCache.clear()
+                            app.clearDraftsOnSignOut()
+                            // Invalidate any in-flight workspace save/sync/draft write and serialize
+                            // disposable cache clearing under the workspace lock; preserve durable
+                            // TrustStore pins, steward approvals, and generation floors across sign-out.
+                            app.workspaceCoordinator.invalidateAndClear()
                             showSettings = false
                             app.signInController.signOut()
                         },
