@@ -75,7 +75,9 @@ import org.kysecurity.notes.core.NotesClient
 import org.kysecurity.notes.core.NotesSyncEngine
 import org.kysecurity.notes.core.ObjectPayload
 import org.kysecurity.notes.core.PageDraft
+import org.kysecurity.notes.core.PageDrafts
 import org.kysecurity.notes.core.PageSaveOutcome
+import org.kysecurity.notes.core.PendingEdit
 import org.kysecurity.notes.core.RejectedEdit
 import org.kysecurity.notes.core.SessionCredentials
 import org.kysecurity.notes.core.WorkspaceCoordinator
@@ -89,7 +91,8 @@ private enum class TopDestination { NOTEBOOKS, SEARCH }
 
 private data class SyncOutcome(
     val snapshots: List<NotebookSnapshot>,
-    val pendingCount: Int,
+    val pendingEdits: List<PendingEdit>,
+    val allRejectedEdits: List<RejectedEdit>,
     val savedVersions: Map<DraftKey, Long>,
     val rejectedEdits: List<RejectedEdit>,
 )
@@ -231,9 +234,10 @@ fun AppShell(
         }
     }
 
-    fun triggerSync() {
+    fun triggerSync(extraDrafts: Map<DraftKey, PageDraft> = emptyMap()) {
         scope.launch {
             syncStatus = "Syncing…"
+            val initialDrafts = extraDrafts + drafts
             var flushedVersionsAfterFlush: Map<DraftKey, Long> = emptyMap()
             var pendingAfterFlush: Int? = null
             var snapshotsAfterFlush: List<NotebookSnapshot>? = null
@@ -256,21 +260,35 @@ fun AppShell(
                                     },
                                     pendingEdits = engine.pendingEditsSnapshot(),
                                     rejectedEdits = engine.rejectedEditsSnapshot(),
+                                    drafts = PageDrafts.afterFlushed(initialDrafts, partial.savedVersions),
                                 )
                                 snapshotsAfterFlush = checkpointSnapshots
                                 persistCache(checkpointSnapshots, engine, isStillCurrent)
                             }
                             val fresh = engine.syncAll(creds)
-                            persistCache(fresh, engine, isStillCurrent)
-                            SyncOutcome(
+                            val overlaidFresh = NotesSyncEngine.applyOfflineOverlays(
                                 snapshots = fresh,
-                                pendingCount = engine.pendingEditsSnapshot().size,
+                                pendingEdits = engine.pendingEditsSnapshot(),
+                                rejectedEdits = engine.rejectedEditsSnapshot(),
+                                drafts = PageDrafts.afterFlushed(initialDrafts, flush.savedVersions),
+                            )
+                            persistCache(overlaidFresh, engine, isStillCurrent)
+                            SyncOutcome(
+                                snapshots = overlaidFresh,
+                                pendingEdits = engine.pendingEditsSnapshot(),
+                                allRejectedEdits = engine.rejectedEditsSnapshot(),
                                 savedVersions = flush.savedVersions,
                                 rejectedEdits = flush.rejectedEdits,
                             )
                         } ?: SyncOutcome(
-                            snapshots = cached?.snapshots ?: emptyList(),
-                            pendingCount = cached?.pendingEdits?.size ?: 0,
+                            snapshots = NotesSyncEngine.applyOfflineOverlays(
+                                snapshots = cached?.snapshots ?: emptyList(),
+                                pendingEdits = cached?.pendingEdits ?: emptyList(),
+                                rejectedEdits = cached?.rejectedEdits ?: emptyList(),
+                                drafts = initialDrafts,
+                            ),
+                            pendingEdits = cached?.pendingEdits ?: emptyList(),
+                            allRejectedEdits = cached?.rejectedEdits ?: emptyList(),
                             savedVersions = emptyMap(),
                             rejectedEdits = emptyList(),
                         )
@@ -293,11 +311,18 @@ fun AppShell(
                 if (preservedDrafts.isNotEmpty()) {
                     onRestoreDrafts(preservedDrafts)
                 }
-                snapshots = outcome.snapshots
-                pendingCount = outcome.pendingCount
-                if ((selectedNotebookId == null || outcome.snapshots.none { it.notebook.id == selectedNotebookId }) && outcome.snapshots.isNotEmpty()) {
-                    selectedNotebookId = outcome.snapshots.first().notebook.id
-                    selectedSectionId = outcome.snapshots.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
+                val latestDrafts = PageDrafts.afterFlushed(extraDrafts + drafts, outcome.savedVersions) + preservedDrafts
+                val finalSnapshots = NotesSyncEngine.applyOfflineOverlays(
+                    snapshots = outcome.snapshots,
+                    pendingEdits = outcome.pendingEdits,
+                    rejectedEdits = outcome.allRejectedEdits,
+                    drafts = latestDrafts,
+                )
+                snapshots = finalSnapshots
+                pendingCount = outcome.pendingEdits.size
+                if ((selectedNotebookId == null || finalSnapshots.none { it.notebook.id == selectedNotebookId }) && finalSnapshots.isNotEmpty()) {
+                    selectedNotebookId = finalSnapshots.first().notebook.id
+                    selectedSectionId = finalSnapshots.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
                     selectedPageId = null
                 }
                 val recoveredCopies = outcome.rejectedEdits.count { it.recoveredPageId != null }
@@ -340,21 +365,23 @@ fun AppShell(
                 account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
             }
         }
-        if (cached != null) {
+        val startupDrafts = persistedDrafts.orEmpty() + drafts
+        if (cached != null || startupDrafts.isNotEmpty()) {
             val hydrated = NotesSyncEngine.applyOfflineOverlays(
-                snapshots = cached.snapshots,
-                pendingEdits = cached.pendingEdits,
-                rejectedEdits = cached.rejectedEdits,
+                snapshots = cached?.snapshots.orEmpty(),
+                pendingEdits = cached?.pendingEdits.orEmpty(),
+                rejectedEdits = cached?.rejectedEdits.orEmpty(),
+                drafts = startupDrafts,
             )
             snapshots = hydrated
-            pendingCount = cached.pendingEdits.size
+            pendingCount = cached?.pendingEdits?.size ?: 0
             if (selectedNotebookId == null && hydrated.isNotEmpty()) {
                 selectedNotebookId = hydrated.first().notebook.id
                 selectedSectionId = hydrated.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
             }
         }
         if (workspaceCoordinator.isCurrent(sessionEpoch)) {
-            triggerSync()
+            triggerSync(extraDrafts = persistedDrafts.orEmpty())
         }
     }
 
@@ -868,6 +895,8 @@ fun AppShell(
                     onDeletePage = { containerId, pageId ->
                         scope.launch {
                             try {
+                                val currentDrafts = drafts
+                                val dismissedDraftKeys = mutableListOf<DraftKey>()
                                 val (updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
                                         val cached = noteCache.load(account.origin, account.userId)
@@ -876,14 +905,25 @@ fun AppShell(
                                             val next = if (containerId == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID) {
                                                 engine.dismissRejectedEdit(pageId)
                                                 engine.discardPendingEdits(pageId)
+                                                val nonRecoveryPages = base
+                                                    .filterNot { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID }
+                                                    .flatMap { snap -> snap.pages.map { DraftKey(snap.notebook.id, it.id) } }
+                                                    .toSet()
+                                                val orphanedKeys = currentDrafts.keys.filter {
+                                                    it.pageId == pageId && it !in nonRecoveryPages
+                                                }
+                                                dismissedDraftKeys.addAll(orphanedKeys)
+                                                dismissedDraftKeys.add(DraftKey(containerId, pageId))
                                                 NotesSyncEngine.applyOfflineOverlays(
                                                     snapshots = base,
                                                     pendingEdits = engine.pendingEditsSnapshot(),
                                                     rejectedEdits = engine.rejectedEditsSnapshot(),
+                                                    drafts = currentDrafts - dismissedDraftKeys.toSet(),
                                                 )
                                             } else {
                                                 engine.deleteObject(creds, pageId)
                                                 engine.discardPendingEdits(pageId)
+                                                dismissedDraftKeys.add(DraftKey(containerId, pageId))
                                                 base.map { s ->
                                                     if (s.notebook.id != containerId) s
                                                     else s.copy(pages = s.pages.filterNot { it.id == pageId })
@@ -894,10 +934,17 @@ fun AppShell(
                                         } ?: error("Encryption identity not unlocked")
                                     }
                                 } ?: return@launch
-                                onDraftDeleted(sessionEpoch, DraftKey(containerId, pageId))
+                                dismissedDraftKeys.distinct().forEach { key ->
+                                    onDraftDeleted(sessionEpoch, key)
+                                }
                                 snapshots = updated
                                 pendingCount = nextPending
                                 if (selectedPageId == pageId) selectedPageId = null
+                                if (selectedNotebookId != null && updated.none { it.notebook.id == selectedNotebookId }) {
+                                    selectedNotebookId = updated.firstOrNull()?.notebook?.id
+                                    selectedSectionId = updated.firstOrNull()?.sections?.firstOrNull()?.id
+                                        ?: NotebookHierarchy.QUICK_NOTES
+                                }
                             } catch (e: Exception) {
                                 if (workspaceCoordinator.isCurrent(sessionEpoch)) {
                                     syncStatus = e.message ?: "Could not delete page"

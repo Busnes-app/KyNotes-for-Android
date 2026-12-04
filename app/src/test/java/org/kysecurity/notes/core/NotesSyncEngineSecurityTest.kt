@@ -3741,4 +3741,304 @@ class NotesSyncEngineSecurityTest {
         assertEquals("User local content (recovered copy)", parsed.title)
         assertEquals(overwrittenPayload.body, parsed.body)
     }
+
+    @Test
+    fun orphanedUnsavedDraftsSurviveRemoteDeletionAndRevokedNotebookInLocalRecovery() {
+        val orgId = "org_test_orphaned_drafts"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerA = Ids.mint("cnt", rng)
+        val containerB = Ids.mint("cnt", rng)
+        val keptPageId = Ids.mint("obj", rng)
+        val deletedPageId = Ids.mint("obj", rng)
+        val revokedPageId = Ids.mint("obj", rng)
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val keyA = ByteArray(32).also { rng.nextBytes(it) }
+        val keyB = ByteArray(32).also { rng.nextBytes(it) }
+        val envA = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyA,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerA,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        val envB = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyB,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerB,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        fun sealMeta(key: ByteArray, cid: String, name: String): String =
+            b64.encodeToString(
+                NoteCrypto.sealContent(
+                    contentKey = key,
+                    containerId = cid,
+                    boundId = cid,
+                    kind = ContentKind.CONTAINER_META,
+                    plaintext = JSONObject().put("name", name).toString().toByteArray(StandardCharsets.UTF_8),
+                    random = rng,
+                ),
+            )
+        fun sealPage(key: ByteArray, cid: String, oid: String, title: String, order: String): ByteArray =
+            NoteCrypto.sealContent(
+                contentKey = key,
+                containerId = cid,
+                boundId = oid,
+                kind = ContentKind.OBJECT,
+                plaintext = PayloadCodec.serialize(
+                    ObjectPayload.Page(
+                        title = title,
+                        body = NoteDocument.fromPlainText("Remote $title").toWireJson(),
+                        section = null,
+                        order = order,
+                        level = 0,
+                        legacy = null,
+                    ),
+                ).toByteArray(StandardCharsets.UTF_8),
+                random = rng,
+            )
+
+        val metaA = sealMeta(keyA, containerA, "Notebook A")
+        val metaB = sealMeta(keyB, containerB, "Notebook B")
+        val remotePages = mapOf(
+            keptPageId to sealPage(keyA, containerA, keptPageId, "Kept Page", "a0"),
+            deletedPageId to sealPage(keyA, containerA, deletedPageId, "To Be Deleted", "a1"),
+            revokedPageId to sealPage(keyB, containerB, revokedPageId, "In Revoked Notebook", "a0"),
+        )
+
+        var remoteDeleted = false
+        var remoteRevoked = false
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            when {
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val arr = JSONArray().put(
+                        JSONObject()
+                            .put("id", containerA)
+                            .put("kind", "personal")
+                            .put("metaCiphertext", metaA)
+                            .put("metaVersion", 1L)
+                            .put("keyGeneration", 1L)
+                            .put("sharedGeneration", 1L)
+                            .put("changeSeq", 1L)
+                            .put("migratedV2", true),
+                    )
+                    if (!remoteRevoked) {
+                        arr.put(
+                            JSONObject()
+                                .put("id", containerB)
+                                .put("kind", "shared")
+                                .put("metaCiphertext", metaB)
+                                .put("metaVersion", 1L)
+                                .put("keyGeneration", 1L)
+                                .put("sharedGeneration", 1L)
+                                .put("changeSeq", 1L)
+                                .put("migratedV2", true),
+                        )
+                    }
+                    val b = arr.toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && (path == "/api/v1/containers/$containerA/members" || path == "/api/v1/containers/$containerB/members") -> {
+                    val b = JSONArray()
+                        .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerA/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_a")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envA)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerB/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_b")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envB)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerA/changes" -> {
+                    val arr = JSONArray()
+                        .put(
+                            JSONObject()
+                                .put("id", keptPageId)
+                                .put("kind", "object")
+                                .put("changeSeq", 1L)
+                                .put("deleted", false),
+                        )
+                        .put(
+                            JSONObject()
+                                .put("id", deletedPageId)
+                                .put("kind", "object")
+                                .put("changeSeq", 2L)
+                                .put("deleted", remoteDeleted),
+                        )
+                    val b = JSONObject()
+                        .put("changes", arr)
+                        .put("nextCursor", "2")
+                        .put("hasMore", false)
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerB/changes" -> {
+                    val arr = JSONArray().put(
+                        JSONObject()
+                            .put("id", revokedPageId)
+                            .put("kind", "object")
+                            .put("changeSeq", 1L)
+                            .put("deleted", false),
+                    )
+                    val b = JSONObject()
+                        .put("changes", arr)
+                        .put("nextCursor", "1")
+                        .put("hasMore", false)
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path.startsWith("/api/v1/objects/") -> {
+                    val oid = path.removePrefix("/api/v1/objects/")
+                    val ct = remotePages[oid]
+                    if (ct != null) {
+                        ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                        ex.responseHeaders.add("X-Kynotes-Version", "1")
+                        ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
+                        ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-04T00:00:00Z")
+                        ex.sendResponseHeaders(200, ct.size.toLong())
+                        ex.responseBody.use { it.write(ct) }
+                    } else {
+                        val b = """{"error":"not found"}""".toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(404, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                }
+                else -> {
+                    val b = "[]".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+            }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        val keptDraft = PageDraft(
+            title = "Kept Page Unsaved",
+            document = NoteDocument.fromPlainText("Still attached to Notebook A"),
+            baseVersion = 1L,
+        )
+        val deletedDraft = PageDraft(
+            title = "Deleted Page Unsaved",
+            document = NoteDocument.fromPlainText("Important text typed before remote deletion"),
+            baseVersion = 1L,
+        )
+        val revokedDraft = PageDraft(
+            title = "Revoked Notebook Unsaved",
+            document = NoteDocument.fromPlainText("Important text typed before access revocation"),
+            baseVersion = 1L,
+        )
+        val drafts = mapOf(
+            DraftKey(containerA, keptPageId) to keptDraft,
+            DraftKey(containerA, deletedPageId) to deletedDraft,
+            DraftKey(containerB, revokedPageId) to revokedDraft,
+        )
+
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            // Sync 1: all pages exist -> no local recovery notebook created.
+            val sync1 = NotesSyncEngine.applyOfflineOverlays(
+                snapshots = engine.syncAll(creds),
+                pendingEdits = engine.pendingEditsSnapshot(),
+                rejectedEdits = engine.rejectedEditsSnapshot(),
+                drafts = drafts,
+            )
+            assertTrue(
+                "No recovery notebook should appear while all drafted pages exist remotely",
+                sync1.none { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID },
+            )
+
+            // Another client deletes deletedPageId and revokes Notebook B.
+            remoteDeleted = true
+            remoteRevoked = true
+
+            // Sync 2: refresh must preserve BOTH orphaned drafts inside LOCAL_RECOVERY_CONTAINER_ID.
+            val rawSync2 = engine.syncAll(creds)
+            val sync2 = NotesSyncEngine.applyOfflineOverlays(
+                snapshots = rawSync2,
+                pendingEdits = engine.pendingEditsSnapshot(),
+                rejectedEdits = engine.rejectedEditsSnapshot(),
+                drafts = drafts,
+            )
+            val recovery = sync2.firstOrNull { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID }
+            assertTrue("Orphaned unsaved drafts must appear in local recovery notebook", recovery != null)
+            assertEquals(setOf(deletedPageId, revokedPageId), recovery!!.pages.map { it.id }.toSet())
+            val recoveredDeleted = recovery.pages.first { it.id == deletedPageId }
+            assertEquals("Deleted Page Unsaved", recoveredDeleted.title)
+            assertEquals(
+                "Important text typed before remote deletion",
+                NoteDocument.parse(recoveredDeleted.body).toPlainText(),
+            )
+            val recoveredRevoked = recovery.pages.first { it.id == revokedPageId }
+            assertEquals("Revoked Notebook Unsaved", recoveredRevoked.title)
+            assertEquals(
+                "Important text typed before access revocation",
+                NoteDocument.parse(recoveredRevoked.body).toPlainText(),
+            )
+            assertTrue(
+                "Still-synced page draft must remain in Notebook A, not duplicated into local recovery",
+                recovery.pages.none { it.id == keptPageId },
+            )
+
+            // Simulated restart hydration from persisted snapshots + persisted drafts still surfaces both.
+            val afterRestart = NotesSyncEngine.applyOfflineOverlays(
+                snapshots = rawSync2,
+                pendingEdits = emptyList(),
+                rejectedEdits = emptyList(),
+                drafts = drafts,
+            )
+            val recoveryAfterRestart = afterRestart.first { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID }
+            assertEquals(setOf(deletedPageId, revokedPageId), recoveryAfterRestart.pages.map { it.id }.toSet())
+
+            // Dismissing both orphaned drafts removes the local recovery notebook completely.
+            val afterDismiss = NotesSyncEngine.applyOfflineOverlays(
+                snapshots = afterRestart,
+                pendingEdits = emptyList(),
+                rejectedEdits = emptyList(),
+                drafts = drafts - DraftKey(containerA, deletedPageId) - DraftKey(containerB, revokedPageId),
+            )
+            assertTrue(afterDismiss.none { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID })
+        }
+    }
 }

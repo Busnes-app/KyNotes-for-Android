@@ -1495,17 +1495,20 @@ class NotesSyncEngine(
         /**
          * Overlays queued [pendingEdits] onto [snapshots] (including pending-only pages whose
          * remote copy was deleted or unreadable) and appends a local recovery notebook containing
-         * any orphaned pending edits and unrecovered [rejectedEdits] so users can always retrieve
-         * their content across syncs and app restarts.
+         * any orphaned pending edits, unrecovered [rejectedEdits], and orphaned unsaved [drafts]
+         * whose page or notebook disappeared remotely so users can always retrieve their content
+         * across syncs and app restarts.
          */
         fun applyOfflineOverlays(
             snapshots: List<NotebookSnapshot>,
             pendingEdits: List<PendingEdit>,
             rejectedEdits: List<RejectedEdit> = emptyList(),
+            drafts: Map<DraftKey, PageDraft> = emptyMap(),
         ): List<NotebookSnapshot> {
             val baseSnapshots = snapshots.filterNot { it.notebook.id == LOCAL_RECOVERY_CONTAINER_ID }
             val unrecovered = rejectedEdits.filter { it.recoveredPageId == null }
-            if (pendingEdits.isEmpty() && unrecovered.isEmpty()) return baseSnapshots
+            val nonRecoveryDrafts = drafts.filterKeys { it.containerId != LOCAL_RECOVERY_CONTAINER_ID }
+            if (pendingEdits.isEmpty() && unrecovered.isEmpty() && nonRecoveryDrafts.isEmpty()) return baseSnapshots
 
             val pendingByKey = LinkedHashMap<Pair<String, String>, PendingEdit>()
             val pendingByContainer = LinkedHashMap<String, MutableList<PendingEdit>>()
@@ -1554,6 +1557,13 @@ class NotesSyncEngine(
                 snap.copy(pages = updatedPages)
             }
 
+            val reachablePages = HashSet<DraftKey>()
+            for (snap in overlaid) {
+                for (page in snap.pages) {
+                    reachablePages.add(DraftKey(snap.notebook.id, page.id))
+                }
+            }
+
             val recoveryPages = LinkedHashMap<String, NotePage>()
             for (edit in pendingByKey.values) {
                 if (edit.containerId in knownContainers) continue
@@ -1582,6 +1592,24 @@ class NotesSyncEngine(
                     version = rejected.edit.baseVersion,
                     savedAt = "",
                     legacy = payload.legacy,
+                )
+            }
+            var draftOrderCursor: String? = recoveryPages.values.lastOrNull()?.order?.takeIf { OrderKey.isValid(it) }
+            for ((draftKey, draft) in nonRecoveryDrafts) {
+                if (draftKey in reachablePages) continue
+                val existing = recoveryPages[draftKey.pageId]
+                val order = existing?.order?.takeIf { OrderKey.isValid(it) }
+                    ?: OrderKey.between(draftOrderCursor, null).also { draftOrderCursor = it }
+                recoveryPages[draftKey.pageId] = NotePage(
+                    id = draftKey.pageId,
+                    title = draft.title.ifBlank { "Untitled" },
+                    body = draft.document.toWireJson(),
+                    section = null,
+                    order = order,
+                    level = existing?.level ?: 0,
+                    version = draft.baseVersion,
+                    savedAt = "",
+                    legacy = existing?.legacy,
                 )
             }
 
