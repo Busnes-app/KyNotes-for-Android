@@ -2535,4 +2535,106 @@ class NotesSyncEngineSecurityTest {
             assertEquals(listOf(stuckConflictId), engine.pendingConflictResolutionsSnapshot())
         }
     }
+
+    @Test
+    fun forbiddenPendingConflictResolutionIsRetiredWithoutBlockingIndependentEdits() {
+        val orgId = "org_test_forbidden_resolve"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val healthyPageId = Ids.mint("obj", rng)
+        val forbiddenConflictId = "cnf_00000000000000000000000044"
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val keyGen1 = ByteArray(32).also { rng.nextBytes(it) }
+        val envGen1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyGen1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+
+        var healthySaved = false
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            when {
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> {
+                    val b = JSONArray()
+                        .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envGen1)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path == "/api/v1/conflicts/$forbiddenConflictId/resolve" -> {
+                    val b = """{"error":"access revoked"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(403, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path == "/api/v1/objects/$healthyPageId" -> {
+                    ex.requestBody.readBytes()
+                    healthySaved = true
+                    val b = """{"version":4,"commitReceipt":"rec-healthy-403"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                else -> {
+                    val b = "[]".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+            }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingConflictResolutions(listOf(forbiddenConflictId))
+            engine.loadPendingEdits(
+                listOf(
+                    PendingEdit(
+                        containerId = containerId,
+                        objectId = healthyPageId,
+                        payload = ObjectPayload.Page(
+                            title = "Healthy after 403 resolve",
+                            body = NoteDocument.fromPlainText("Must upload after retiring 403 conflict").toWireJson(),
+                            section = null,
+                            order = "a0",
+                            level = 0,
+                            legacy = null,
+                        ),
+                        baseVersion = 3L,
+                        idempotencyKey = "idem-healthy-403",
+                    ),
+                ),
+            )
+
+            val flush = engine.flushPendingEditsDetailed(creds)
+            assertTrue(healthySaved)
+            assertEquals(1, flush.flushedCount)
+            assertTrue(engine.pendingEditsSnapshot().isEmpty())
+            assertTrue("Permanently forbidden 403 conflict resolution must be retired", engine.pendingConflictResolutionsSnapshot().isEmpty())
+        }
+    }
 }

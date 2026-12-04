@@ -398,6 +398,23 @@ class NotesSyncEngine(
             level = page.level.coerceIn(0, 2),
             legacy = page.legacy,
         )
+        val existingSubmitted = pendingEdits.firstOrNull {
+            it.objectId == page.id && it.submittedCopyCreated && it.payload == payload && it.baseVersion == page.version
+        }
+        if (existingSubmitted != null) {
+            val recovered = recoverConflicts(
+                creds = creds,
+                containerId = containerId,
+                objectId = page.id,
+                nextOrderAfterPage = nextOrderAfterPage,
+                submittedConflictId = "",
+                submittedPayload = payload,
+                skipSubmittedFallback = true,
+                onCheckpoint = onConflictCheckpoint,
+            )
+            pendingEdits.removeAll { it.objectId == page.id }
+            return recovered
+        }
         val (key, gen) = try {
             writeKey(creds, containerId)
         } catch (e: ApiException) {
@@ -441,6 +458,10 @@ class NotesSyncEngine(
                 PageSaveOutcome.Saved(page.copy(version = result.version))
             }
             is SaveObjectResult.Conflict -> {
+                if (pendingEdits.none { it.objectId == page.id }) {
+                    queuePending(PendingEdit(containerId, page.id, payload, page.version, idempotencyKey))
+                    onConflictCheckpoint?.invoke()
+                }
                 val recovered = recoverConflicts(
                     creds = creds,
                     containerId = containerId,
@@ -650,7 +671,7 @@ class NotesSyncEngine(
             true
         } catch (e: ApiException) {
             when {
-                e.status == 404 || e.status == 410 -> true
+                e.status == 403 || e.status == 404 || e.status == 410 -> true
                 e.status in 500..599 || e.status == 429 -> false
                 else -> throw e
             }
