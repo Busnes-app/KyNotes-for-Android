@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.kysecurity.notes.R
 import org.kysecurity.notes.core.DecryptedAttachment
+import org.kysecurity.notes.core.DraftKey
 import org.kysecurity.notes.core.NoteDocument
 import org.kysecurity.notes.core.NotePage
 import org.kysecurity.notes.core.NotebookHierarchy
@@ -71,8 +72,8 @@ fun NotesWorkspace(
     selectedPageId: String?,
     syncStatus: String?,
     pendingCount: Int,
-    drafts: Map<String, PageDraft> = emptyMap(),
-    onDraftChange: (String, PageDraft) -> Unit = { _, _ -> },
+    drafts: Map<DraftKey, PageDraft> = emptyMap(),
+    onDraftChange: (DraftKey, PageDraft) -> Unit = { _, _ -> },
     onSelectNotebook: (String) -> Unit,
     onSelectSection: (String) -> Unit,
     onSelectPage: (String?) -> Unit,
@@ -126,11 +127,12 @@ fun NotesWorkspace(
     }
 
     if (!isWide && activePage != null && activeSnapshot != null) {
+        val draftKey = DraftKey(activeSnapshot.notebook.id, activePage.id)
         PageEditorPane(
             containerId = activeSnapshot.notebook.id,
             page = activePage,
-            draft = drafts[activePage.id],
-            onDraftChange = { onDraftChange(activePage.id, it) },
+            draft = drafts[draftKey],
+            onDraftChange = { onDraftChange(draftKey, it) },
             showBack = true,
             onBack = { onSelectPage(null) },
             onSave = { updated, submitted -> onSavePage(activeSnapshot.notebook.id, updated, submitted) },
@@ -294,7 +296,7 @@ fun NotesWorkspace(
                                     }
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
-                                    val draft = drafts[page.id]
+                                    val draft = drafts[DraftKey(activeSnapshot.notebook.id, page.id)]
                                     val displayTitle = (draft?.title ?: page.title).ifBlank { stringResource(R.string.notes_untitled_page) }
                                     Text(
                                         text = displayTitle,
@@ -330,11 +332,12 @@ fun NotesWorkspace(
         if (isWide) {
             VerticalDivider(color = MaterialTheme.colorScheme.outline)
             if (activePage != null && activeSnapshot != null) {
+                val draftKey = DraftKey(activeSnapshot.notebook.id, activePage.id)
                 PageEditorPane(
                     containerId = activeSnapshot.notebook.id,
                     page = activePage,
-                    draft = drafts[activePage.id],
-                    onDraftChange = { onDraftChange(activePage.id, it) },
+                    draft = drafts[draftKey],
+                    onDraftChange = { onDraftChange(draftKey, it) },
                     showBack = false,
                     onBack = {},
                     onSave = { updated, submitted -> onSavePage(activeSnapshot.notebook.id, updated, submitted) },

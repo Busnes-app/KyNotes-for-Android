@@ -1,5 +1,6 @@
 package org.kysecurity.notes.core
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
@@ -19,6 +20,83 @@ data class TrustState(
     val containers: MutableMap<String, ContainerTrustFloor> = LinkedHashMap(),
     val pinnedStewards: MutableMap<String, String> = LinkedHashMap(),
 )
+
+/**
+ * Pure-Kotlin JSON codec for [TrustState], persisted independently of disposable note caches
+ * so generation floors, steward identity pins, and container steward approvals survive sign-out.
+ */
+object TrustStateCodec {
+    fun serialize(trust: TrustState): String {
+        val containers = JSONObject()
+        for ((cid, f) in trust.containers) {
+            val stewardsArr = JSONArray()
+            for (uid in f.authorizedStewards) stewardsArr.put(uid)
+            containers.put(
+                cid,
+                JSONObject()
+                    .put("keyGeneration", f.keyGeneration)
+                    .put("sharedGeneration", f.sharedGeneration)
+                    .put("migratedV2", f.migratedV2)
+                    .put("stewardsEstablished", f.stewardsEstablished)
+                    .put("authorizedStewards", stewardsArr),
+            )
+        }
+        val pins = JSONObject()
+        for ((uid, pub) in trust.pinnedStewards) pins.put(uid, pub)
+        return JSONObject()
+            .put("containers", containers)
+            .put("pinnedStewards", pins)
+            .toString()
+    }
+
+    fun parse(rawJson: String, userId: String): TrustState {
+        val obj = JSONObject(rawJson)
+        val containers = LinkedHashMap<String, ContainerTrustFloor>()
+        val cObj = obj.optJSONObject("containers")
+        if (cObj != null) {
+            val keys = cObj.keys()
+            while (keys.hasNext()) {
+                val cid = keys.next()
+                val f = cObj.getJSONObject(cid)
+                val keyGen = f.optLong("keyGeneration", 0)
+                val established = if (f.has("stewardsEstablished")) {
+                    f.optBoolean("stewardsEstablished", true)
+                } else {
+                    // Fail closed when upgrading records created before steward tracking.
+                    keyGen > 0L
+                }
+                val stewards = LinkedHashSet<String>()
+                val arr = f.optJSONArray("authorizedStewards")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i, "")
+                        if (s.isNotBlank()) stewards.add(s)
+                    }
+                }
+                if (established && stewards.isEmpty() && userId.isNotBlank()) {
+                    stewards.add(userId)
+                }
+                containers[cid] = ContainerTrustFloor(
+                    keyGeneration = keyGen,
+                    sharedGeneration = f.optLong("sharedGeneration", 0),
+                    migratedV2 = f.optBoolean("migratedV2", false),
+                    stewardsEstablished = established,
+                    authorizedStewards = stewards.toSet(),
+                )
+            }
+        }
+        val pins = LinkedHashMap<String, String>()
+        val pObj = obj.optJSONObject("pinnedStewards")
+        if (pObj != null) {
+            val keys = pObj.keys()
+            while (keys.hasNext()) {
+                val uid = keys.next()
+                pins[uid] = pObj.optString(uid, "")
+            }
+        }
+        return TrustState(containers = containers, pinnedStewards = pins)
+    }
+}
 
 data class PendingEdit(
     val containerId: String,

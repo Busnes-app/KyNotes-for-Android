@@ -62,6 +62,7 @@ import kotlinx.coroutines.withContext
 import org.kysecurity.notes.R
 import org.kysecurity.notes.core.CreatedShareLink
 import org.kysecurity.notes.core.DecryptedAttachment
+import org.kysecurity.notes.core.DraftKey
 import org.kysecurity.notes.core.NotePage
 import java.io.ByteArrayOutputStream
 import org.kysecurity.notes.core.NotebookHierarchy
@@ -71,11 +72,11 @@ import org.kysecurity.notes.core.NotesSyncEngine
 import org.kysecurity.notes.core.PageDraft
 import org.kysecurity.notes.core.PageSaveOutcome
 import org.kysecurity.notes.core.SessionCredentials
-import org.kysecurity.notes.core.TrustState
 import org.kysecurity.notes.storage.CachedWorkspace
 import org.kysecurity.notes.storage.EncryptedNoteCache
 import org.kysecurity.notes.storage.IdentityVault
 import org.kysecurity.notes.storage.StoredAccount
+import org.kysecurity.notes.storage.TrustStore
 
 private enum class TopDestination { NOTEBOOKS, SEARCH }
 
@@ -92,11 +93,12 @@ fun AppShell(
     notesClient: NotesClient,
     identityVault: IdentityVault,
     noteCache: EncryptedNoteCache,
+    trustStore: TrustStore,
     workspaceMutex: Mutex = remember { Mutex() },
     railOnRight: Boolean,
-    drafts: Map<String, PageDraft> = emptyMap(),
-    onDraftChange: (String, PageDraft) -> Unit = { _, _ -> },
-    onDraftSaved: (String, PageDraft?, Long?) -> Unit = { _, _, _ -> },
+    drafts: Map<DraftKey, PageDraft> = emptyMap(),
+    onDraftChange: (DraftKey, PageDraft) -> Unit = { _, _ -> },
+    onDraftSaved: (DraftKey, PageDraft?, Long?) -> Unit = { _, _, _ -> },
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
 ) {
@@ -128,22 +130,28 @@ fun AppShell(
         if (account.userId.isBlank()) return null
         val held = identityVault.load(account.userId) ?: return null
         return held.use { identity ->
+            val durableTrust = trustStore.load(account.origin, account.userId)
             NotesSyncEngine(
                 client = notesClient,
                 userId = identity.userId,
                 identityDeviceId = identity.deviceId,
                 orgId = identity.orgId,
                 identity = identity.keyPair,
-                trust = cached?.trust ?: TrustState(),
+                trust = durableTrust,
             ).use { engine ->
                 if (cached != null) engine.loadPendingEdits(cached.pendingEdits)
-                block(engine)
+                try {
+                    block(engine)
+                } finally {
+                    trustStore.save(account.origin, account.userId, engine.trust)
+                }
             }
         }
     }
 
     fun persistCache(nextSnapshots: List<NotebookSnapshot>, engine: NotesSyncEngine) {
         if (account.userId.isNotBlank()) {
+            trustStore.save(account.origin, account.userId, engine.trust)
             noteCache.save(
                 account.userId,
                 CachedWorkspace(nextSnapshots, engine.trust, engine.pendingEditsSnapshot()),
@@ -514,7 +522,7 @@ fun AppShell(
                                         } ?: error("Encryption identity not unlocked")
                                     }
                                 }
-                                onDraftSaved(edited.id, submittedDraft, resultPair.second)
+                                onDraftSaved(DraftKey(containerId, edited.id), submittedDraft, resultPair.second)
                                 snapshots = nextSnapshots
                                 pendingCount = nextPending
                                 syncStatus = resultPair.first
@@ -542,7 +550,7 @@ fun AppShell(
                                         } ?: error("Encryption identity not unlocked")
                                     }
                                 }
-                                onDraftSaved(pageId, null, null)
+                                onDraftSaved(DraftKey(containerId, pageId), null, null)
                                 snapshots = updated
                                 pendingCount = nextPending
                                 if (selectedPageId == pageId) selectedPageId = null

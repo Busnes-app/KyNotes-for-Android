@@ -3,7 +3,6 @@ package org.kysecurity.notes.storage
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
-import org.kysecurity.notes.core.ContainerTrustFloor
 import org.kysecurity.notes.core.NotePage
 import org.kysecurity.notes.core.NotebookSnapshot
 import org.kysecurity.notes.core.NotebookSummary
@@ -13,6 +12,7 @@ import org.kysecurity.notes.core.PendingEdit
 import org.kysecurity.notes.core.Section
 import org.kysecurity.notes.core.SectionGroup
 import org.kysecurity.notes.core.TrustState
+import org.kysecurity.notes.core.TrustStateCodec
 import java.io.File
 import java.nio.charset.StandardCharsets
 
@@ -208,73 +208,9 @@ class EncryptedNoteCache(context: Context) {
         )
     }
 
-    private fun serializeTrust(trust: TrustState): JSONObject = JSONObject().apply {
-        val containers = JSONObject()
-        for ((cid, f) in trust.containers) {
-            val stewardsArr = JSONArray()
-            for (uid in f.authorizedStewards) stewardsArr.put(uid)
-            containers.put(
-                cid,
-                JSONObject()
-                    .put("keyGeneration", f.keyGeneration)
-                    .put("sharedGeneration", f.sharedGeneration)
-                    .put("migratedV2", f.migratedV2)
-                    .put("stewardsEstablished", f.stewardsEstablished)
-                    .put("authorizedStewards", stewardsArr),
-            )
-        }
-        val pins = JSONObject()
-        for ((uid, pub) in trust.pinnedStewards) pins.put(uid, pub)
-        put("containers", containers)
-        put("pinnedStewards", pins)
-    }
+    private fun serializeTrust(trust: TrustState): JSONObject = JSONObject(TrustStateCodec.serialize(trust))
 
-    private fun parseTrust(obj: JSONObject, userId: String): TrustState {
-        val containers = LinkedHashMap<String, ContainerTrustFloor>()
-        val cObj = obj.optJSONObject("containers")
-        if (cObj != null) {
-            val keys = cObj.keys()
-            while (keys.hasNext()) {
-                val cid = keys.next()
-                val f = cObj.getJSONObject(cid)
-                val keyGen = f.optLong("keyGeneration", 0)
-                val established = if (f.has("stewardsEstablished")) {
-                    f.optBoolean("stewardsEstablished", true)
-                } else {
-                    // Fail closed when upgrading cached containers created before steward tracking.
-                    keyGen > 0L
-                }
-                val stewards = LinkedHashSet<String>()
-                val arr = f.optJSONArray("authorizedStewards")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val s = arr.optString(i, "")
-                        if (s.isNotBlank()) stewards.add(s)
-                    }
-                }
-                if (established && stewards.isEmpty() && userId.isNotBlank()) {
-                    stewards.add(userId)
-                }
-                containers[cid] = ContainerTrustFloor(
-                    keyGeneration = keyGen,
-                    sharedGeneration = f.optLong("sharedGeneration", 0),
-                    migratedV2 = f.optBoolean("migratedV2", false),
-                    stewardsEstablished = established,
-                    authorizedStewards = stewards.toSet(),
-                )
-            }
-        }
-        val pins = LinkedHashMap<String, String>()
-        val pObj = obj.optJSONObject("pinnedStewards")
-        if (pObj != null) {
-            val keys = pObj.keys()
-            while (keys.hasNext()) {
-                val uid = keys.next()
-                pins[uid] = pObj.optString(uid, "")
-            }
-        }
-        return TrustState(containers = containers, pinnedStewards = pins)
-    }
+    private fun parseTrust(obj: JSONObject, userId: String): TrustState = TrustStateCodec.parse(obj.toString(), userId)
 
     private fun serializePending(edits: List<PendingEdit>): JSONArray = JSONArray().apply {
         for (e in edits) {

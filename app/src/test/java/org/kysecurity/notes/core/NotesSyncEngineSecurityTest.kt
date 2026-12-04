@@ -326,4 +326,183 @@ class NotesSyncEngineSecurityTest {
             assertEquals(listOf(editB), engine.pendingEditsSnapshot())
         }
     }
+
+    @Test
+    fun trustStateSurvivesSignOutAndSignInAndBlocksUnapprovedSteward() {
+        val orgId = "org_test_signout"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val rogueUserId = Ids.mint("usr", rng)
+        val rogueDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val pageId = Ids.mint("obj", rng)
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val rogueIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val aliceKeyGen1 = ByteArray(32).also { rng.nextBytes(it) }
+        val rogueKeyGen2 = ByteArray(32).also { rng.nextBytes(it) }
+
+        val aliceEnvGen1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = aliceKeyGen1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        val rogueEnvGen2 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = rogueKeyGen2,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 2L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = rogueIdentity.privateKey,
+            senderDeviceId = rogueDeviceId,
+        )
+        val metaGen1 = NoteCrypto.sealContent(
+            contentKey = aliceKeyGen1,
+            containerId = containerId,
+            boundId = containerId,
+            kind = ContentKind.CONTAINER_META,
+            plaintext = """{"name":"Durable Vault","objects":2}""".toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+        val pageGen1 = NoteCrypto.sealContent(
+            contentKey = aliceKeyGen1,
+            containerId = containerId,
+            boundId = pageId,
+            kind = ContentKind.OBJECT,
+            plaintext = PayloadCodec.serialize(
+                ObjectPayload.Page("Diary", NoteDocument.empty().toWireJson(), null, "a0", 0, emptyMap()),
+            ).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+
+        val attackPhase = AtomicReference(false)
+        val rollbackPhase = AtomicReference(false)
+        val objectUploads = AtomicInteger(0)
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            var status = 200
+            var contentType = "application/json"
+            val body: ByteArray = when {
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val gen = when {
+                        rollbackPhase.get() -> 0L
+                        attackPhase.get() -> 2L
+                        else -> 1L
+                    }
+                    JSONArray().put(
+                        JSONObject()
+                            .put("id", containerId)
+                            .put("kind", "workbook")
+                            .put("metaCiphertext", b64.encodeToString(metaGen1))
+                            .put("metaVersion", 1L)
+                            .put("changeSeq", 1L)
+                            .put("keyGeneration", gen)
+                            .put("sharedGeneration", gen),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> {
+                    val arr = JSONArray().put(
+                        JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true),
+                    )
+                    if (attackPhase.get()) {
+                        arr.put(JSONObject().put("userId", rogueUserId).put("username", "rogue").put("role", "owner").put("approved", true))
+                    }
+                    arr.toString().toByteArray(StandardCharsets.UTF_8)
+                }
+                method == "GET" && path == "/api/v1/users/$rogueUserId/identity" -> JSONObject()
+                    .put("deviceId", rogueDeviceId)
+                    .put("orgId", orgId)
+                    .put("publicKey", b64.encodeToString(rogueIdentity.publicKey))
+                    .put("wrapAlg", "aes-256-gcm")
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> {
+                    val arr = JSONArray().put(
+                        JSONObject().put("id", "e1").put("deviceId", aliceDeviceId).put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG).put("envelope", b64.encodeToString(aliceEnvGen1)),
+                    )
+                    if (attackPhase.get()) {
+                        arr.put(
+                            JSONObject().put("id", "e2").put("deviceId", aliceDeviceId).put("keyGeneration", 2L)
+                                .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG).put("envelope", b64.encodeToString(rogueEnvGen2)),
+                        )
+                    }
+                    arr.toString().toByteArray(StandardCharsets.UTF_8)
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/changes" -> JSONObject()
+                    .put("changes", JSONArray().put(JSONObject().put("id", pageId).put("kind", "object").put("changeSeq", 1L).put("deleted", false)))
+                    .put("nextCursor", "1").put("hasMore", false).toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/objects/$pageId" -> {
+                    contentType = "application/octet-stream"
+                    ex.responseHeaders.add("X-Kynotes-Version", "1")
+                    ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
+                    ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-03T00:00:00Z")
+                    pageGen1
+                }
+                method == "PUT" && path == "/api/v1/objects/$pageId" -> {
+                    objectUploads.incrementAndGet()
+                    JSONObject().put("version", 2L).put("commitReceipt", "r").toString().toByteArray(StandardCharsets.UTF_8)
+                }
+                else -> {
+                    status = 404
+                    """{"error":"not_found"}""".toByteArray(StandardCharsets.UTF_8)
+                }
+            }
+            ex.responseHeaders.add("Content-Type", contentType)
+            ex.sendResponseHeaders(status, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        // Durable trust store keyed by (origin, userId) survives sign-out while disposable cache is wiped.
+        val durableTrustByScope = LinkedHashMap<Pair<String, String>, String>()
+        val scopeKey = origin to aliceUserId
+        var disposableNoteCache: List<NotebookSnapshot> = emptyList()
+
+        // 1. Initial sign-in establishes notebook and persists durable trust.
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine1 ->
+            disposableNoteCache = engine1.syncAll(creds)
+            durableTrustByScope[scopeKey] = TrustStateCodec.serialize(engine1.trust)
+        }
+        assertEquals(1, disposableNoteCache.size)
+
+        // 2. Sign out: wipe disposable note cache; durable trust store remains.
+        disposableNoteCache = emptyList()
+        assertTrue(durableTrustByScope.containsKey(scopeKey))
+
+        // 3. Sign back in: reload TrustState from durable store; verify rollback floor survived.
+        rollbackPhase.set(true)
+        val reloadedForRollback = TrustStateCodec.parse(durableTrustByScope.getValue(scopeKey), aliceUserId)
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, reloadedForRollback, rng).use { engine2 ->
+            assertThrows(GeneralSecurityException::class.java) {
+                engine2.syncAll(creds)
+            }
+        }
+        rollbackPhase.set(false)
+
+        // 4. Server injects an unapproved steward after re-sign-in; zero uploads permitted.
+        attackPhase.set(true)
+        val reloadedAfterSignIn = TrustStateCodec.parse(durableTrustByScope.getValue(scopeKey), aliceUserId)
+        val survivedFloor = requireNotNull(reloadedAfterSignIn.containers[containerId])
+        assertEquals(1L, survivedFloor.keyGeneration)
+        assertTrue(survivedFloor.stewardsEstablished)
+        assertEquals(setOf(aliceUserId), survivedFloor.authorizedStewards)
+
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, reloadedAfterSignIn, rng).use { engine3 ->
+            val synced = engine3.syncAll(creds)
+            val page = synced[0].pages[0]
+            assertThrows(GeneralSecurityException::class.java) {
+                engine3.savePage(creds, containerId, page.copy(title = "Post-relogin confidential edit"))
+            }
+            assertEquals(0, objectUploads.get())
+        }
+    }
 }

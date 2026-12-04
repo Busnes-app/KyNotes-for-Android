@@ -31,6 +31,11 @@ enum class BlockType(val wire: String) {
     DIVIDER("divider"),
 }
 
+data class DraftKey(
+    val containerId: String,
+    val pageId: String,
+)
+
 data class PageDraft(
     val title: String,
     val document: NoteDocument,
@@ -39,8 +44,9 @@ data class PageDraft(
 )
 
 /**
- * Pure-Kotlin state transitions for unsaved page drafts so base versions are preserved across
- * background refreshes and in-flight saves never clobber edits typed after pressing Save.
+ * Pure-Kotlin state transitions for unsaved page drafts keyed by `(containerId, pageId)` so
+ * drafts never cross notebook trust boundaries, base versions survive background refreshes,
+ * and in-flight saves never clobber edits typed after pressing Save.
  */
 object PageDrafts {
     fun edit(existing: PageDraft?, pageVersion: Long, title: String, document: NoteDocument): PageDraft =
@@ -60,17 +66,17 @@ object PageDrafts {
         )
 
     fun afterSave(
-        drafts: Map<String, PageDraft>,
-        pageId: String,
+        drafts: Map<DraftKey, PageDraft>,
+        key: DraftKey,
         submitted: PageDraft?,
         savedVersion: Long?,
-    ): Map<String, PageDraft> {
-        val current = drafts[pageId] ?: return drafts
+    ): Map<DraftKey, PageDraft> {
+        val current = drafts[key] ?: return drafts
         if (submitted == null || current == submitted) {
-            return drafts - pageId
+            return drafts - key
         }
         if (savedVersion != null && current.baseVersion == submitted.baseVersion) {
-            return drafts + (pageId to current.copy(baseVersion = savedVersion))
+            return drafts + (key to current.copy(baseVersion = savedVersion))
         }
         return drafts
     }
