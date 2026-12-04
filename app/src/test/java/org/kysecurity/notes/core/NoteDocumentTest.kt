@@ -430,4 +430,14 @@ class NoteDocumentTest {
             NoteDocument.numberedListOrdinals(blocks).toList(),
         )
     }
+
+    @Test
+    fun toPlainTextPreservesBlankLinesAndLeadingTrailingSpacing() {
+        assertEquals("", NoteDocument.fromPlainText("").toPlainText())
+        assertEquals("first\n\nsecond", NoteDocument.fromPlainText("first\n\nsecond").toPlainText())
+        assertEquals("\nleading", NoteDocument.fromPlainText("\nleading").toPlainText())
+        assertEquals("trailing\n", NoteDocument.fromPlainText("trailing\n").toPlainText())
+        assertEquals("\n", NoteDocument.fromPlainText("\n").toPlainText())
+        assertEquals("a\n\n\nb", NoteDocument.fromPlainText("a\n\n\nb").toPlainText())
+    }
 }

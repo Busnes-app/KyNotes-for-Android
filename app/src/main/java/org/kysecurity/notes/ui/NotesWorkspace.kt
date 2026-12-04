@@ -303,7 +303,7 @@ fun NotesWorkspace(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    val previewText = (draft?.document ?: page.document()).toPlainText().replace('\n', ' ').take(80)
+                                    val previewText = (draft?.document ?: page.document()).toPlainText().replace('\n', ' ').trim().take(80)
                                     val preview = if (draft != null) {
                                         val tag = stringResource(R.string.notes_unsaved)
                                         if (previewText.isNotBlank()) "$tag · $previewText" else tag

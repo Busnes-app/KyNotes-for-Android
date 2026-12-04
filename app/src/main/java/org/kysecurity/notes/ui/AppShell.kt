@@ -82,6 +82,7 @@ import org.kysecurity.notes.core.PendingEdit
 import org.kysecurity.notes.core.RejectedEdit
 import org.kysecurity.notes.core.SessionCredentials
 import org.kysecurity.notes.core.WorkspaceCoordinator
+import org.kysecurity.notes.storage.CacheLoadResult
 import org.kysecurity.notes.storage.CachedWorkspace
 import org.kysecurity.notes.storage.DocumentUriGuard
 import org.kysecurity.notes.storage.EncryptedNoteCache
@@ -237,6 +238,18 @@ fun AppShell(
         }
     }
 
+    fun loadCachedWorkspaceOrThrow(): CachedWorkspace? {
+        val uid = account.userId.takeIf { it.isNotBlank() } ?: return null
+        return when (val result = noteCache.loadStrict(account.origin, uid)) {
+            is CacheLoadResult.Absent -> null
+            is CacheLoadResult.Loaded -> result.workspace
+            is CacheLoadResult.Unreadable -> throw IllegalStateException(
+                "Offline cache could not be read; refusing to overwrite pending edits",
+                result.cause,
+            )
+        }
+    }
+
     fun triggerSync(extraDrafts: Map<DraftKey, PageDraft> = emptyMap()) {
         scope.launch {
             syncStatus = "Syncing…"
@@ -247,7 +260,7 @@ fun AppShell(
             try {
                 val outcome = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                     withContext(Dispatchers.IO) {
-                        val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
+                        val cached = loadCachedWorkspaceOrThrow()
                         withEngine(cached) { engine ->
                             val flush = engine.flushPendingEditsDetailed(creds) { partial ->
                                 flushedVersionsAfterFlush = partial.savedVersions
@@ -359,11 +372,14 @@ fun AppShell(
         if (!persistedDrafts.isNullOrEmpty()) {
             onRestoreDrafts(persistedDrafts)
         }
-        val cached = workspaceCoordinator.run(sessionEpoch) {
+        val cacheLoad = workspaceCoordinator.run(sessionEpoch) {
             withContext(Dispatchers.IO) {
-                account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
+                account.userId.takeIf { it.isNotBlank() }
+                    ?.let { noteCache.loadStrict(account.origin, it) }
+                    ?: CacheLoadResult.Absent
             }
         }
+        val cached = (cacheLoad as? CacheLoadResult.Loaded)?.workspace
         val startupDrafts = PageDrafts.mergePreservingExisting(latestDraftsState.value, persistedDrafts.orEmpty())
         if (cached != null || startupDrafts.isNotEmpty()) {
             val hydrated = NotesSyncEngine.applyOfflineOverlays(
@@ -379,7 +395,11 @@ fun AppShell(
                 selectedSectionId = hydrated.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
             }
         }
-        if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+        if (cacheLoad is CacheLoadResult.Unreadable) {
+            if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                syncStatus = "Offline cache could not be read; refusing to overwrite pending edits"
+            }
+        } else if (workspaceCoordinator.isCurrent(sessionEpoch)) {
             triggerSync(extraDrafts = persistedDrafts.orEmpty())
         }
     }
@@ -733,7 +753,7 @@ fun AppShell(
                             try {
                                 val (nb, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
-                                        val cached = noteCache.load(account.origin, account.userId)
+                                        val cached = loadCachedWorkspaceOrThrow()
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
                                             val createdNb = engine.createNotebook(creds, name)
@@ -765,7 +785,7 @@ fun AppShell(
                             try {
                                 val (sec, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
-                                        val cached = noteCache.load(account.origin, account.userId)
+                                        val cached = loadCachedWorkspaceOrThrow()
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
                                             val snap = base.first { it.notebook.id == containerId }
@@ -798,7 +818,7 @@ fun AppShell(
                             try {
                                 val (page, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
-                                        val cached = noteCache.load(account.origin, account.userId)
+                                        val cached = loadCachedWorkspaceOrThrow()
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
                                             val snap = base.first { it.notebook.id == containerId }
@@ -838,7 +858,7 @@ fun AppShell(
                             try {
                                 val (nextSnapshots, nextPending, resultPair) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
-                                        val cached = noteCache.load(account.origin, account.userId)
+                                        val cached = loadCachedWorkspaceOrThrow()
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
                                             val outcome = engine.savePage(
@@ -908,7 +928,7 @@ fun AppShell(
                                 val dismissedDraftKeys = mutableListOf<DraftKey>()
                                 val (updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
-                                        val cached = noteCache.load(account.origin, account.userId)
+                                        val cached = loadCachedWorkspaceOrThrow()
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
                                             val next = if (containerId == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID) {
