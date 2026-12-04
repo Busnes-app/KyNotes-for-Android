@@ -9,10 +9,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.kysecurity.notes.core.AuthApi
-import org.kysecurity.notes.core.DeviceKeyGen
+import org.kysecurity.notes.core.IdentityCrypto
 import org.kysecurity.notes.core.PairUri
+import org.kysecurity.notes.core.persistSignIn
 import org.kysecurity.notes.storage.AuthMode
+import org.kysecurity.notes.storage.HeldIdentity
 import org.kysecurity.notes.storage.StoredAccount
+import java.util.Base64
 
 /**
  * Application-scoped sign-in and pairing coordinator so network registrations and Keystore
@@ -23,6 +26,8 @@ class SignInController(
     private val loadSession: () -> StoredAccount?,
     private val saveSession: (StoredAccount) -> Unit,
     private val clearSession: () -> Unit,
+    private val saveIdentity: (HeldIdentity) -> Unit = {},
+    private val clearIdentity: () -> Unit = {},
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
 ) {
@@ -56,8 +61,9 @@ class SignInController(
         _error.value = null
         scope.launch(ioDispatcher) {
             try {
-                val signedIn = authApi.loginWithPassword(origin, username, password).use { res ->
-                    StoredAccount(
+                val (signedIn, held) = authApi.loginWithPassword(origin, username, password).use { res ->
+                    val unlocked = authApi.unlockOrCreatePasswordIdentity(res)
+                    val stored = StoredAccount(
                         origin = res.origin,
                         pin = null,
                         authMode = AuthMode.SESSION,
@@ -66,14 +72,29 @@ class SignInController(
                         role = res.user.role,
                         sessionCookie = res.sessionCookie,
                         csrfToken = res.csrfToken,
-                        deviceId = res.identityDeviceId ?: "",
+                        deviceId = unlocked?.second ?: res.identityDeviceId ?: "",
                         deviceSecret = "",
                         deviceFingerprint = "",
                         devicePrivateKeyB64 = "",
                     )
+                    val heldIdentity = unlocked?.let { (kp, devId, orgId) ->
+                        HeldIdentity(
+                            userId = res.user.id,
+                            deviceId = devId,
+                            orgId = orgId,
+                            keyPair = kp,
+                        )
+                    }
+                    stored to heldIdentity
                 }
-                // Persist before publishing to the UI so activity recreation never drops the session.
-                saveSession(signedIn)
+                persistSignIn(
+                    account = signedIn,
+                    identity = held,
+                    clearSession = clearSession,
+                    saveIdentity = saveIdentity,
+                    clearIdentity = clearIdentity,
+                    saveSession = saveSession,
+                )
                 _awaitingSsoPair.value = false
                 _account.value = signedIn
             } catch (e: Exception) {
@@ -91,27 +112,35 @@ class SignInController(
         _error.value = null
         scope.launch(ioDispatcher) {
             try {
-                val keyPair = DeviceKeyGen.generateX25519()
-                val registered = authApi.registerPairedDevice(
-                    pairUri = pairUri,
-                    publicKeyBase64 = keyPair.publicKeyBase64,
+                val stored = IdentityCrypto.generatePqIdentity().use { kp ->
+                    val b64 = Base64.getEncoder()
+                    val registered = authApi.registerPairedDevice(
+                        pairUri = pairUri,
+                        publicKeyBase64 = b64.encodeToString(kp.publicKey),
+                    )
+                    StoredAccount(
+                        origin = registered.origin,
+                        pin = registered.pin,
+                        authMode = AuthMode.PAIRED_DEVICE,
+                        userId = "",
+                        username = pairUri.host,
+                        role = "paired device",
+                        sessionCookie = "",
+                        csrfToken = "",
+                        deviceId = registered.deviceId,
+                        deviceSecret = registered.deviceSecret,
+                        deviceFingerprint = registered.fingerprint,
+                        devicePrivateKeyB64 = b64.encodeToString(kp.privateKey),
+                    )
+                }
+                persistSignIn<StoredAccount, HeldIdentity>(
+                    account = stored,
+                    identity = null,
+                    clearSession = clearSession,
+                    saveIdentity = saveIdentity,
+                    clearIdentity = clearIdentity,
+                    saveSession = saveSession,
                 )
-                val stored = StoredAccount(
-                    origin = registered.origin,
-                    pin = registered.pin,
-                    authMode = AuthMode.PAIRED_DEVICE,
-                    userId = "",
-                    username = pairUri.host,
-                    role = "paired device",
-                    sessionCookie = "",
-                    csrfToken = "",
-                    deviceId = registered.deviceId,
-                    deviceSecret = registered.deviceSecret,
-                    deviceFingerprint = registered.fingerprint,
-                    devicePrivateKeyB64 = keyPair.privateKeyBase64,
-                )
-                // Persist the newly generated device private key and credentials before delivering to UI.
-                saveSession(stored)
                 _awaitingSsoPair.value = false
                 _account.value = stored
             } catch (e: Exception) {
@@ -125,6 +154,7 @@ class SignInController(
     fun signOut() {
         val previous = _account.value
         clearSession()
+        clearIdentity()
         _account.value = null
         _awaitingSsoPair.value = false
         _error.value = null

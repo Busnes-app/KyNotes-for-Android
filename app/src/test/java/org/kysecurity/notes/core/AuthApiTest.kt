@@ -112,14 +112,60 @@ class AuthApiTest {
 
         val tok = "eyJzdWIiOiJ1c3JfMDEyMyIsImV4cCI6MTkwMDAwMDAwMH0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         val pairUri = PairUri(origin = origin, token = tok, pin = null)
-        val kp = DeviceKeyGen.generateX25519()
-        val registered = api.registerPairedDevice(pairUri, kp.publicKeyBase64)
-        assertEquals("android", seenPlatform)
-        assertEquals("dev_0123456789abcdefghjkmnpqrs", registered.deviceId)
-        assertEquals("sec_deadbeef", registered.deviceSecret)
+        IdentityCrypto.generatePqIdentity().use { kp ->
+            val registered = api.registerPairedDevice(
+                pairUri,
+                java.util.Base64.getEncoder().encodeToString(kp.publicKey),
+            )
+            assertEquals("android", seenPlatform)
+            assertEquals("dev_0123456789abcdefghjkmnpqrs", registered.deviceId)
+            assertEquals("sec_deadbeef", registered.deviceSecret)
+        }
 
         val oidc = api.oidcLoginUrl("https://notes.krotri.app", "alice@krotrimail.com")
         assertTrue(oidc.startsWith("https://notes.krotri.app/api/v1/auth/oidc/login?return_to=%2F"))
         assertTrue(oidc.contains("login_hint=alice%40krotrimail.com"))
+    }
+
+    @Test
+    fun unlockOrCreateStepsUpBeforeUploadingFreshIdentity() {
+        val calls = mutableListOf<String>()
+        server.createContext("/api/v1/auth/login-params") { ex ->
+            val body = """{"loginSalt":"MDEyMzQ1Njc4OWFiY2RlZg==","iterations":600000}""".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/v1/auth/login") { ex ->
+            ex.responseHeaders.add("Set-Cookie", "kynotes_session=sess_1; Path=/; HttpOnly")
+            ex.responseHeaders.add("Set-Cookie", "csrf_token=csrf_1; Path=/")
+            val body = """{"user":{"id":"usr_0123456789abcdefghjkmnpqrs","username":"alice","role":"member","accountKind":"user"}}""".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/v1/me/identity") { ex ->
+            calls += "${ex.requestMethod} /api/v1/me/identity"
+            if (ex.requestMethod == "GET") {
+                ex.sendResponseHeaders(404, -1)
+            } else {
+                val body = """{"deviceId":"dev_0123456789abcdefghjkmnpqrs","orgId":"org_0123456789abcdefghjkmnpqrs"}""".toByteArray()
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+        }
+        server.createContext("/api/v1/auth/step-up") { ex ->
+            calls += "POST /api/v1/auth/step-up"
+            ex.sendResponseHeaders(204, -1)
+        }
+        server.start()
+
+        api.loginWithPassword(origin, "alice", "correct horse battery staple".toCharArray()).use { signIn ->
+            val created = requireNotNull(api.unlockOrCreatePasswordIdentity(signIn))
+            created.first.close()
+            assertEquals("dev_0123456789abcdefghjkmnpqrs", created.second)
+            assertEquals(
+                listOf("GET /api/v1/me/identity", "POST /api/v1/auth/step-up", "PUT /api/v1/me/identity"),
+                calls,
+            )
+        }
     }
 }

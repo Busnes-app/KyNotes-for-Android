@@ -32,6 +32,15 @@ data class UserProfile(
     val tenancy: String?,
 )
 
+data class ServerIdentityRecord(
+    val deviceId: String,
+    val orgId: String,
+    val publicKeyBase64: String,
+    val wrapAlg: String,
+    val wrappedPrivateKeyBase64: String?,
+    val recoveryId: String?,
+)
+
 data class PasswordSignInResult(
     val origin: String,
     val user: UserProfile,
@@ -40,11 +49,14 @@ data class PasswordSignInResult(
     val expiresAt: String,
     val hardExpiresAt: String,
     val passwordChangeRequired: Boolean,
-    val hasIdentity: Boolean,
-    val identityDeviceId: String?,
-    val identityOrgId: String?,
+    val identity: ServerIdentityRecord?,
+    val authSecret: String,
     val userKek: ByteArray,
 ) : AutoCloseable {
+    val hasIdentity: Boolean get() = identity != null
+    val identityDeviceId: String? get() = identity?.deviceId
+    val identityOrgId: String? get() = identity?.orgId
+
     override fun close() {
         userKek.fill(0)
     }
@@ -155,6 +167,7 @@ class AuthApi(
                 ?: throw ApiException(res.status, "missing_session", "Server did not issue a session cookie")
             val csrfToken = res.cookies["csrf_token"] ?: ""
             val identityObj = json.optJSONObject("identity")
+            val identityRecord = identityObj?.let { parseIdentityRecord(it) }
             val user = UserProfile(
                 id = userObj.optString("id", ""),
                 username = userObj.optString("username", cleanUser).ifBlank { cleanUser },
@@ -170,9 +183,8 @@ class AuthApi(
                 expiresAt = json.optString("expiresAt", ""),
                 hardExpiresAt = json.optString("hardExpiresAt", ""),
                 passwordChangeRequired = json.optBoolean("passwordChangeRequired", false),
-                hasIdentity = identityObj != null,
-                identityDeviceId = identityObj?.optString("deviceId", "")?.ifBlank { null },
-                identityOrgId = identityObj?.optString("orgId", "")?.ifBlank { null },
+                identity = identityRecord,
+                authSecret = keys.authSecret,
                 userKek = keys.userKek,
             )
         } catch (t: Throwable) {
@@ -249,6 +261,132 @@ class AuthApi(
         val res = send(origin, "POST", "/api/v1/auth/logout", headers = headers, pin = pin)
         if (res.status !in 200..299 && res.status != 401) throw toApiException(res)
     }
+
+    fun myIdentity(rawOrigin: String, sessionCookie: String, pin: String? = null): ServerIdentityRecord? {
+        val origin = requireOrigin(rawOrigin)
+        val res = send(
+            origin,
+            "GET",
+            "/api/v1/me/identity",
+            headers = mapOf("Cookie" to "kynotes_session=$sessionCookie"),
+            pin = pin,
+        )
+        if (res.status == 404) return null
+        if (res.status !in 200..299) throw toApiException(res)
+        return parseIdentityRecord(parseJson(res.body))
+    }
+
+    fun stepUpPassword(
+        rawOrigin: String,
+        sessionCookie: String,
+        csrfToken: String,
+        authSecret: String,
+        pin: String? = null,
+    ) {
+        val origin = requireOrigin(rawOrigin)
+        val payload = JSONObject().put("authSecret", authSecret).toString()
+        val cookieHeader = if (csrfToken.isNotEmpty()) {
+            "kynotes_session=$sessionCookie; csrf_token=$csrfToken"
+        } else {
+            "kynotes_session=$sessionCookie"
+        }
+        val headers = buildMap {
+            put("Cookie", cookieHeader)
+            if (csrfToken.isNotEmpty()) put("X-CSRF-Token", csrfToken)
+        }
+        val res = send(origin, "POST", "/api/v1/auth/step-up", body = payload, headers = headers, pin = pin)
+        if (res.status !in 200..299) throw toApiException(res)
+    }
+
+    fun uploadPasswordIdentity(
+        rawOrigin: String,
+        sessionCookie: String,
+        csrfToken: String,
+        publicKeyBase64: String,
+        wrappedPrivateKeyBase64: String,
+        pin: String? = null,
+    ): Pair<String, String> {
+        val origin = requireOrigin(rawOrigin)
+        val payload = JSONObject()
+            .put("publicKey", publicKeyBase64)
+            .put("wrapAlg", IdentityCrypto.IDENTITY_WRAP_ALG)
+            .put("wrappedPrivateKey", wrappedPrivateKeyBase64)
+            .toString()
+        val cookieHeader = if (csrfToken.isNotEmpty()) {
+            "kynotes_session=$sessionCookie; csrf_token=$csrfToken"
+        } else {
+            "kynotes_session=$sessionCookie"
+        }
+        val headers = buildMap {
+            put("Cookie", cookieHeader)
+            if (csrfToken.isNotEmpty()) put("X-CSRF-Token", csrfToken)
+        }
+        val res = send(origin, "PUT", "/api/v1/me/identity", body = payload, headers = headers, pin = pin)
+        if (res.status !in 200..299) throw toApiException(res)
+        val json = parseJson(res.body)
+        val deviceId = json.optString("deviceId", "")
+        if (!Ids.isValid("dev", deviceId)) {
+            throw ApiException(res.status, "invalid_response", "Server returned invalid identity device ID")
+        }
+        return deviceId to json.optString("orgId", "")
+    }
+
+    /**
+     * Unwraps the account's server-held password identity or creates and uploads a new PQ
+     * identity if none exists yet, verifying the unwrapped public key matches the server listing.
+     */
+    fun unlockOrCreatePasswordIdentity(
+        signIn: PasswordSignInResult,
+        pin: String? = null,
+    ): Triple<IdentityKeyPair, String, String>? {
+        val existing = signIn.identity ?: myIdentity(signIn.origin, signIn.sessionCookie, pin)
+        if (existing != null) {
+            if (existing.wrapAlg != IdentityCrypto.IDENTITY_WRAP_ALG || existing.wrappedPrivateKeyBase64.isNullOrEmpty()) {
+                return null
+            }
+            val wrapped = java.util.Base64.getDecoder().decode(existing.wrappedPrivateKeyBase64)
+            val serverPub = java.util.Base64.getDecoder().decode(existing.publicKeyBase64)
+            val unwrapped = IdentityCrypto.unwrapIdentity(signIn.userKek, wrapped, signIn.user.id)
+            if (!java.security.MessageDigest.isEqual(unwrapped.publicKey, serverPub)) {
+                unwrapped.close()
+                throw java.security.GeneralSecurityException("Unwrapped identity does not match server public key")
+            }
+            return Triple(unwrapped, existing.deviceId, existing.orgId)
+        }
+        val fresh = IdentityCrypto.generatePqIdentity()
+        val wrapped = IdentityCrypto.wrapIdentity(signIn.userKek, fresh.privateKey, signIn.user.id)
+        val b64 = java.util.Base64.getEncoder()
+        return try {
+            stepUpPassword(
+                rawOrigin = signIn.origin,
+                sessionCookie = signIn.sessionCookie,
+                csrfToken = signIn.csrfToken,
+                authSecret = signIn.authSecret,
+                pin = pin,
+            )
+            val (deviceId, orgId) = uploadPasswordIdentity(
+                rawOrigin = signIn.origin,
+                sessionCookie = signIn.sessionCookie,
+                csrfToken = signIn.csrfToken,
+                publicKeyBase64 = b64.encodeToString(fresh.publicKey),
+                wrappedPrivateKeyBase64 = b64.encodeToString(wrapped),
+                pin = pin,
+            )
+            Triple(fresh, deviceId, orgId)
+        } catch (t: Throwable) {
+            fresh.close()
+            throw t
+        }
+    }
+
+    private fun parseIdentityRecord(json: JSONObject): ServerIdentityRecord = ServerIdentityRecord(
+        deviceId = json.optString("deviceId", ""),
+        orgId = json.optString("orgId", ""),
+        publicKeyBase64 = json.optString("publicKey", ""),
+        wrapAlg = json.optString("wrapAlg", ""),
+        wrappedPrivateKeyBase64 = json.optString("wrappedPrivateKey", "").ifBlank { null },
+        recoveryId = json.optString("recoveryId", "").ifBlank { null },
+    )
 
     fun oidcLoginUrl(rawOrigin: String, emailHint: String? = null): String {
         val origin = requireOrigin(rawOrigin)
