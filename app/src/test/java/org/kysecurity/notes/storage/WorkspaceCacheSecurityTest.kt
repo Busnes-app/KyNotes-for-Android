@@ -524,6 +524,49 @@ class WorkspaceCacheSecurityTest {
                 cache.loadStrict(origin, userId) is CacheLoadResult.Unreadable,
             )
             assertNull(cache.load(origin, userId))
+
+            // 4. Unreadable draft file returns DraftsLoadResult.Unreadable and blocks saveDrafts
+            //    from overwriting the existing file until recovered or explicitly cleared.
+            assertTrue(cache.loadDraftsStrict(origin, userId) is DraftsLoadResult.Absent)
+            val draftKey = DraftKey("cnt_01h0000000000000000000001", "obj_01h0000000000000000000001")
+            val originalDraft = PageDraft("Persisted draft", NoteDocument.fromPlainText("Must not be lost"), 1L, 1L)
+            cache.saveDrafts(origin, userId, mapOf(draftKey to originalDraft))
+            val draftFile = cacheDir.listFiles()!!.single { it.name.startsWith("drafts_") }
+            val validDraftBytes = draftFile.readBytes()
+
+            // Simulate transient read/decrypt failure by replacing bytes temporarily.
+            val unreadableBytes = ByteArray(32) { 0x3C }
+            draftFile.writeBytes(unreadableBytes)
+            assertTrue(cache.loadDraftsStrict(origin, userId) is DraftsLoadResult.Unreadable)
+
+            var overwriteBlocked = false
+            try {
+                cache.saveDrafts(
+                    origin,
+                    userId,
+                    mapOf(draftKey to PageDraft("New draft", NoteDocument.fromPlainText("Should not overwrite"), 1L, 2L)),
+                )
+            } catch (_: IllegalStateException) {
+                overwriteBlocked = true
+            }
+            assertTrue("saveDrafts must refuse to overwrite an unreadable draft file", overwriteBlocked)
+            assertTrue(
+                "Existing unreadable draft file bytes must remain untouched on disk",
+                draftFile.readBytes().contentEquals(unreadableBytes),
+            )
+
+            // Once the transient failure clears and loadDraftsStrict succeeds, original drafts load
+            // and subsequent saves work again.
+            draftFile.writeBytes(validDraftBytes)
+            val recoveredDrafts = cache.loadDraftsStrict(origin, userId)
+            assertTrue(recoveredDrafts is DraftsLoadResult.Loaded)
+            assertEquals("Persisted draft", (recoveredDrafts as DraftsLoadResult.Loaded).drafts[draftKey]?.title)
+            cache.saveDrafts(
+                origin,
+                userId,
+                mapOf(draftKey to PageDraft("Updated after recovery", NoteDocument.fromPlainText("OK"), 1L, 3L)),
+            )
+            assertEquals("Updated after recovery", cache.loadDrafts(origin, userId)[draftKey]?.title)
         } finally {
             root.deleteRecursively()
         }

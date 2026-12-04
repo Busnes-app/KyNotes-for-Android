@@ -2394,6 +2394,23 @@ class NotesSyncEngineSecurityTest {
             ),
         )
         var persistedResolutions = emptyList<String>()
+        var persistedSnapshots = listOf(
+            NotebookSnapshot(
+                notebook = NotebookSummary(
+                    id = containerId,
+                    kind = "personal",
+                    name = "Test",
+                    keyGeneration = 1L,
+                    sharedGeneration = 1L,
+                    metaVersion = 1L,
+                    changeSeq = 1L,
+                    migratedV2 = true,
+                ),
+                groups = emptyList(),
+                sections = emptyList(),
+                pages = emptyList(),
+            ),
+        )
 
         // Pass 1: group 1 (submitted) uploads & resolves cleanly; group 2 copy creation fails with 503.
         NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
@@ -2401,9 +2418,14 @@ class NotesSyncEngineSecurityTest {
             engine.loadPendingConflictResolutions(persistedResolutions)
             var threw = false
             try {
-                engine.flushPendingEditsDetailed(creds) {
+                engine.flushPendingEditsDetailed(creds) { partial ->
                     persistedQueue = engine.pendingEditsSnapshot()
                     persistedResolutions = engine.pendingConflictResolutionsSnapshot()
+                    persistedSnapshots = NotesSyncEngine.mergeRecoveredPages(
+                        snapshots = persistedSnapshots,
+                        containerId = containerId,
+                        pages = partial.createdCopies[containerId].orEmpty(),
+                    )
                 }
             } catch (e: ApiException) {
                 threw = e.status == 503
@@ -2414,18 +2436,33 @@ class NotesSyncEngineSecurityTest {
         assertTrue("submittedCopyCreated must be checkpointed before group 2 fails", persistedQueue.single().submittedCopyCreated)
         assertTrue(submittedConflictId in resolvedIds)
         assertEquals(listOf("Submitted conflict (conflict copy)"), createdTitles)
+        assertEquals(
+            "Group 1 recovery copy must already be checkpointed into offline snapshots before group 2 fails",
+            listOf("Submitted conflict (conflict copy)"),
+            persistedSnapshots.single().pages.map { it.title },
+        )
 
         // Pass 2 on a fresh engine (simulated restart): resumes group 2 without re-uploading or duplicating group 1.
         failSecondCopyUpload = false
         NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
             engine.loadPendingEdits(persistedQueue)
             engine.loadPendingConflictResolutions(persistedResolutions)
-            val flush = engine.flushPendingEditsDetailed(creds) {
+            val flush = engine.flushPendingEditsDetailed(creds) { partial ->
                 persistedQueue = engine.pendingEditsSnapshot()
                 persistedResolutions = engine.pendingConflictResolutionsSnapshot()
+                persistedSnapshots = NotesSyncEngine.mergeRecoveredPages(
+                    snapshots = persistedSnapshots,
+                    containerId = containerId,
+                    pages = partial.createdCopies[containerId].orEmpty(),
+                )
             }
             assertEquals(1, flush.flushedCount)
         }
+        assertEquals(
+            "Workspace snapshots must include both group 1 (checkpointed before restart) and group 2 copies",
+            setOf("Submitted conflict (conflict copy)", "Second conflict (conflict copy)"),
+            persistedSnapshots.single().pages.map { it.title }.toSet(),
+        )
         assertTrue(persistedQueue.isEmpty())
         assertEquals("Original page PUT should not be repeated once submittedCopyCreated is true", 1, pagePutCount)
         assertEquals(

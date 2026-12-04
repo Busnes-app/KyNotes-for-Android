@@ -60,6 +60,7 @@ import org.kysecurity.notes.core.SessionCredentials
 import org.kysecurity.notes.core.WorkspaceCoordinator
 import org.kysecurity.notes.storage.CacheLoadResult
 import org.kysecurity.notes.storage.CachedWorkspace
+import org.kysecurity.notes.storage.DraftsLoadResult
 import org.kysecurity.notes.storage.EncryptedNoteCache
 import org.kysecurity.notes.storage.IdentityVault
 import org.kysecurity.notes.storage.StoredAccount
@@ -210,15 +211,19 @@ fun AppShell(
                             val flush = engine.flushPendingEditsDetailed(creds) { partial ->
                                 flushedVersionsAfterFlush = partial.savedVersions
                                 pendingAfterFlush = engine.pendingEditsSnapshot().size
+                                var baseWithCopies = (cached?.snapshots ?: snapshots).map { snap ->
+                                    snap.copy(
+                                        pages = snap.pages.map { page ->
+                                            val v = partial.savedVersions[DraftKey(snap.notebook.id, page.id)]
+                                            if (v != null && page.version < v) page.copy(version = v) else page
+                                        },
+                                    )
+                                }
+                                for ((cid, copies) in partial.createdCopies) {
+                                    baseWithCopies = NotesSyncEngine.mergeRecoveredPages(baseWithCopies, cid, copies)
+                                }
                                 val checkpointSnapshots = NotesSyncEngine.applyOfflineOverlays(
-                                    snapshots = (cached?.snapshots ?: snapshots).map { snap ->
-                                        snap.copy(
-                                            pages = snap.pages.map { page ->
-                                                val v = partial.savedVersions[DraftKey(snap.notebook.id, page.id)]
-                                                if (v != null && page.version < v) page.copy(version = v) else page
-                                            },
-                                        )
-                                    },
+                                    snapshots = baseWithCopies,
                                     pendingEdits = engine.pendingEditsSnapshot(),
                                     rejectedEdits = engine.rejectedEditsSnapshot(),
                                     drafts = PageDrafts.afterFlushed(initialDrafts, partial.savedVersions),
@@ -307,14 +312,15 @@ fun AppShell(
     }
 
     LaunchedEffect(accountKey, sessionEpoch) {
-        val persistedDrafts = workspaceCoordinator.runDraft(sessionEpoch) {
+        val draftsLoad = workspaceCoordinator.runDraft(sessionEpoch) {
             withContext(Dispatchers.IO) {
                 account.userId.takeIf { it.isNotBlank() }
-                    ?.let { noteCache.loadDrafts(account.origin, it) }
-                    .orEmpty()
+                    ?.let { noteCache.loadDraftsStrict(account.origin, it) }
+                    ?: DraftsLoadResult.Absent
             }
         }
-        if (!persistedDrafts.isNullOrEmpty()) {
+        val persistedDrafts = (draftsLoad as? DraftsLoadResult.Loaded)?.drafts.orEmpty()
+        if (persistedDrafts.isNotEmpty()) {
             onRestoreDrafts(persistedDrafts)
         }
         val cacheLoad = workspaceCoordinator.run(sessionEpoch) {
@@ -325,7 +331,7 @@ fun AppShell(
             }
         }
         val cached = (cacheLoad as? CacheLoadResult.Loaded)?.workspace
-        val startupDrafts = PageDrafts.mergePreservingExisting(latestDraftsState.value, persistedDrafts.orEmpty())
+        val startupDrafts = PageDrafts.mergePreservingExisting(latestDraftsState.value, persistedDrafts)
         if (cached != null || startupDrafts.isNotEmpty()) {
             val hydrated = NotesSyncEngine.applyOfflineOverlays(
                 snapshots = cached?.snapshots.orEmpty(),
@@ -344,8 +350,12 @@ fun AppShell(
             if (workspaceCoordinator.isCurrent(sessionEpoch)) {
                 syncStatus = "Offline cache could not be read; refusing to overwrite pending edits"
             }
+        } else if (draftsLoad is DraftsLoadResult.Unreadable) {
+            if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                syncStatus = "Saved drafts could not be read; refusing to overwrite them"
+            }
         } else if (workspaceCoordinator.isCurrent(sessionEpoch)) {
-            triggerSync(extraDrafts = persistedDrafts.orEmpty())
+            triggerSync(extraDrafts = persistedDrafts)
         }
     }
 
@@ -484,6 +494,7 @@ fun AppShell(
                                 return@launch
                             }
                             var pendingAfterCheckpoint: Int? = null
+                            var snapshotsAfterCheckpoint: List<NotebookSnapshot>? = null
                             try {
                                 val (nextSnapshots, nextPending, resultPair) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
@@ -494,9 +505,15 @@ fun AppShell(
                                                 creds = creds,
                                                 containerId = containerId,
                                                 page = edited,
-                                                onConflictCheckpoint = {
+                                                onConflictCheckpoint = { createdCopies ->
                                                     pendingAfterCheckpoint = engine.pendingEditsSnapshot().size
-                                                    persistCache(base, engine, isStillCurrent)
+                                                    val withCopies = NotesSyncEngine.mergeRecoveredPages(
+                                                        snapshots = base,
+                                                        containerId = containerId,
+                                                        pages = createdCopies,
+                                                    )
+                                                    snapshotsAfterCheckpoint = withCopies
+                                                    persistCache(withCopies, engine, isStillCurrent)
                                                 },
                                             )
                                             when (outcome) {
@@ -509,12 +526,15 @@ fun AppShell(
                                                     Triple(updated, engine.pendingEditsSnapshot().size, null to outcome.page.version)
                                                 }
                                                 is PageSaveOutcome.RecoveredConflict -> {
-                                                    val updated = base.map { s ->
+                                                    val withServerPage = base.map { s ->
                                                         if (s.notebook.id != containerId) s
-                                                        else s.copy(
-                                                            pages = s.pages.map { if (it.id == edited.id) outcome.serverPage else it } + outcome.conflictCopies,
-                                                        )
+                                                        else s.copy(pages = s.pages.map { if (it.id == edited.id) outcome.serverPage else it })
                                                     }
+                                                    val updated = NotesSyncEngine.mergeRecoveredPages(
+                                                        snapshots = withServerPage,
+                                                        containerId = containerId,
+                                                        pages = outcome.conflictCopies,
+                                                    )
                                                     persistCache(updated, engine, isStillCurrent)
                                                     Triple(
                                                         updated,
@@ -544,6 +564,7 @@ fun AppShell(
                                 syncStatus = resultPair.first
                             } catch (e: Exception) {
                                 if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                                    snapshotsAfterCheckpoint?.let { snapshots = it }
                                     pendingAfterCheckpoint?.let { pendingCount = it }
                                     syncStatus = e.message ?: "Could not save page"
                                 }
