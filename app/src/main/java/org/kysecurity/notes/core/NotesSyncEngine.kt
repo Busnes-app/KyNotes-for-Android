@@ -114,6 +114,13 @@ data class RejectedEdit(
     val recoveredPageId: String? = null,
 )
 
+data class PendingCopyUpload(
+    val recoveryKey: String,
+    val containerId: String,
+    val objectId: String,
+    val idempotencyKey: String,
+)
+
 sealed interface PageSaveOutcome {
     data class Saved(val page: NotePage) : PageSaveOutcome
     data class RecoveredConflict(val serverPage: NotePage, val conflictCopies: List<NotePage>) : PageSaveOutcome
@@ -141,6 +148,7 @@ class NotesSyncEngine(
     private val pendingEdits = mutableListOf<PendingEdit>()
     private val rejectedEdits = mutableListOf<RejectedEdit>()
     private val pendingConflictResolutions = LinkedHashSet<String>()
+    private val pendingCopyUploads = LinkedHashMap<String, PendingCopyUpload>()
 
     override fun close() {
         for (ring in keyrings.values) {
@@ -170,6 +178,17 @@ class NotesSyncEngine(
     fun loadPendingConflictResolutions(conflictIds: List<String>) {
         pendingConflictResolutions.clear()
         pendingConflictResolutions.addAll(conflictIds.filter { it.isNotBlank() })
+    }
+
+    fun pendingCopyUploadsSnapshot(): List<PendingCopyUpload> = pendingCopyUploads.values.toList()
+
+    fun loadPendingCopyUploads(uploads: List<PendingCopyUpload>) {
+        pendingCopyUploads.clear()
+        for (u in uploads) {
+            if (u.recoveryKey.isNotBlank() && Ids.isValid("obj", u.objectId) && u.idempotencyKey.isNotBlank()) {
+                pendingCopyUploads[u.recoveryKey] = u
+            }
+        }
     }
 
     fun dismissRejectedEdit(objectId: String) {
@@ -398,10 +417,11 @@ class NotesSyncEngine(
             level = page.level.coerceIn(0, 2),
             legacy = page.legacy,
         )
-        val existingSubmitted = pendingEdits.firstOrNull {
-            it.objectId == page.id && it.submittedCopyCreated && it.payload == payload && it.baseVersion == page.version
+        val matchingPending = pendingEdits.firstOrNull {
+            it.objectId == page.id && it.payload == payload && it.baseVersion == page.version
         }
-        if (existingSubmitted != null) {
+        val effectiveIdempotencyKey = matchingPending?.idempotencyKey ?: idempotencyKey
+        if (matchingPending?.submittedCopyCreated == true) {
             val recovered = recoverConflicts(
                 creds = creds,
                 containerId = containerId,
@@ -409,6 +429,7 @@ class NotesSyncEngine(
                 nextOrderAfterPage = nextOrderAfterPage,
                 submittedConflictId = "",
                 submittedPayload = payload,
+                submittedIdempotencyKey = effectiveIdempotencyKey,
                 skipSubmittedFallback = true,
                 onCheckpoint = onConflictCheckpoint,
             )
@@ -419,35 +440,52 @@ class NotesSyncEngine(
             writeKey(creds, containerId)
         } catch (e: ApiException) {
             if (e.status in 500..599 || e.status == 429) {
-                val edit = PendingEdit(containerId, page.id, payload, page.version, idempotencyKey)
+                val edit = PendingEdit(containerId, page.id, payload, page.version, effectiveIdempotencyKey)
                 queuePending(edit)
                 return PageSaveOutcome.QueuedOffline(edit)
             }
             throw e
         } catch (_: java.io.IOException) {
-            val edit = PendingEdit(containerId, page.id, payload, page.version, idempotencyKey)
+            val edit = PendingEdit(containerId, page.id, payload, page.version, effectiveIdempotencyKey)
             queuePending(edit)
             return PageSaveOutcome.QueuedOffline(edit)
         }
-        val sealed = NoteCrypto.sealContent(
-            contentKey = key,
-            containerId = containerId,
-            boundId = page.id,
-            kind = ContentKind.OBJECT,
-            plaintext = PayloadCodec.serialize(payload).toByteArray(StandardCharsets.UTF_8),
-            random = random,
-        )
+        val payloadBytes = PayloadCodec.serialize(payload).toByteArray(StandardCharsets.UTF_8)
+        fun sendSave(contentKey: ByteArray, keyGen: Long): SaveObjectResult {
+            val sealed = NoteCrypto.sealContent(
+                contentKey = contentKey,
+                containerId = containerId,
+                boundId = page.id,
+                kind = ContentKind.OBJECT,
+                plaintext = payloadBytes,
+                random = random,
+            )
+            return client.saveObject(creds, page.id, sealed, page.version, keyGen, effectiveIdempotencyKey)
+        }
         val result = try {
-            client.saveObject(creds, page.id, sealed, page.version, gen, idempotencyKey)
+            try {
+                sendSave(key, gen)
+            } catch (e: ApiException) {
+                if (e.status == 409 && e.code == "already_exists") {
+                    val (freshKey, freshGen) = writeKey(creds, containerId, forceRefresh = true)
+                    if (freshGen > gen) {
+                        sendSave(freshKey, freshGen)
+                    } else {
+                        throw e
+                    }
+                } else {
+                    throw e
+                }
+            }
         } catch (e: ApiException) {
             if (e.status in 500..599 || e.status == 429) {
-                val edit = PendingEdit(containerId, page.id, payload, page.version, idempotencyKey)
+                val edit = PendingEdit(containerId, page.id, payload, page.version, effectiveIdempotencyKey)
                 queuePending(edit)
                 return PageSaveOutcome.QueuedOffline(edit)
             }
             throw e
         } catch (_: java.io.IOException) {
-            val edit = PendingEdit(containerId, page.id, payload, page.version, idempotencyKey)
+            val edit = PendingEdit(containerId, page.id, payload, page.version, effectiveIdempotencyKey)
             queuePending(edit)
             return PageSaveOutcome.QueuedOffline(edit)
         }
@@ -458,7 +496,7 @@ class NotesSyncEngine(
                 PageSaveOutcome.Saved(page.copy(version = result.version))
             }
             is SaveObjectResult.Conflict -> {
-                queuePending(PendingEdit(containerId, page.id, payload, page.version, idempotencyKey))
+                queuePending(PendingEdit(containerId, page.id, payload, page.version, effectiveIdempotencyKey))
                 onConflictCheckpoint?.invoke()
                 val recovered = recoverConflicts(
                     creds = creds,
@@ -467,6 +505,7 @@ class NotesSyncEngine(
                     nextOrderAfterPage = nextOrderAfterPage,
                     submittedConflictId = result.conflictId,
                     submittedPayload = payload,
+                    submittedIdempotencyKey = effectiveIdempotencyKey,
                     skipSubmittedFallback = false,
                     onCheckpoint = onConflictCheckpoint,
                 )
@@ -563,7 +602,13 @@ class NotesSyncEngine(
                         continue
                     }
                     val attempt = if (e.status == 404 || e.status == 410) {
-                        tryRecoverDeletedPage(creds, edit.containerId, pagePayload)
+                        tryRecoverDeletedPage(
+                            creds = creds,
+                            containerId = edit.containerId,
+                            recoveryKey = "deleted:${edit.containerId}:${edit.objectId}:${edit.idempotencyKey}",
+                            pagePayload = pagePayload,
+                            onCheckpoint = { notifyProgress() },
+                        )
                     } else {
                         RecoveryAttempt.PreservedLocally
                     }
@@ -620,22 +665,117 @@ class NotesSyncEngine(
         )
     }
 
+    private fun createRecoveryCopy(
+        creds: SessionCredentials,
+        containerId: String,
+        recoveryKey: String,
+        sectionId: String?,
+        title: String,
+        document: NoteDocument,
+        explicitOrder: String?,
+        level: Int,
+        legacy: Map<String, String>?,
+        onCheckpoint: (() -> Unit)?,
+    ): NotePage {
+        val (key, gen) = writeKey(creds, containerId)
+        val existing = pendingCopyUploads[recoveryKey]
+        val upload = if (existing != null && existing.containerId == containerId && Ids.isValid("obj", existing.objectId)) {
+            existing
+        } else {
+            val allocatedId = client.createObject(creds, containerId, "note")
+            val created = PendingCopyUpload(
+                recoveryKey = recoveryKey,
+                containerId = containerId,
+                objectId = allocatedId,
+                idempotencyKey = UUID.randomUUID().toString(),
+            )
+            pendingCopyUploads[recoveryKey] = created
+            onCheckpoint?.invoke()
+            created
+        }
+        val order = explicitOrder?.takeIf { OrderKey.isValid(it) } ?: OrderKey.between(null, null)
+        val bodyJson = document.toWireJson()
+        val payload = ObjectPayload.Page(
+            title = title,
+            body = bodyJson,
+            section = sectionId?.takeIf { it != NotebookHierarchy.QUICK_NOTES && Ids.isValid("obj", it) },
+            order = order,
+            level = level.coerceIn(0, 2),
+            legacy = legacy ?: emptyMap(),
+        )
+        val payloadBytes = PayloadCodec.serialize(payload).toByteArray(StandardCharsets.UTF_8)
+        fun sendCopy(contentKey: ByteArray, keyGen: Long): SaveObjectResult {
+            val sealed = NoteCrypto.sealContent(
+                contentKey = contentKey,
+                containerId = containerId,
+                boundId = upload.objectId,
+                kind = ContentKind.OBJECT,
+                plaintext = payloadBytes,
+                random = random,
+            )
+            return client.saveObject(creds, upload.objectId, sealed, 0L, keyGen, upload.idempotencyKey)
+        }
+        val saved = try {
+            try {
+                sendCopy(key, gen)
+            } catch (e: ApiException) {
+                if (e.status == 409 && e.code == "already_exists") {
+                    val (freshKey, freshGen) = writeKey(creds, containerId, forceRefresh = true)
+                    if (freshGen > gen) {
+                        sendCopy(freshKey, freshGen)
+                    } else {
+                        throw e
+                    }
+                } else {
+                    throw e
+                }
+            }
+        } catch (e: ApiException) {
+            if (e.status == 403 || e.status == 404 || e.status == 410) {
+                pendingCopyUploads.remove(recoveryKey)
+                onCheckpoint?.invoke()
+            }
+            throw e
+        }
+        val ver = when (saved) {
+            is SaveObjectResult.Saved -> saved.version
+            is SaveObjectResult.Conflict -> saved.currentVersion.coerceAtLeast(1L)
+        }
+        pendingCopyUploads.remove(recoveryKey)
+        onCheckpoint?.invoke()
+        return NotePage(
+            id = upload.objectId,
+            title = payload.title,
+            body = payload.body,
+            section = payload.section,
+            order = payload.order,
+            level = payload.level ?: 0,
+            version = ver,
+            savedAt = "",
+            legacy = payload.legacy,
+        )
+    }
+
     private fun tryRecoverDeletedPage(
         creds: SessionCredentials,
         containerId: String,
+        recoveryKey: String,
         pagePayload: ObjectPayload.Page,
+        onCheckpoint: (() -> Unit)? = null,
     ): RecoveryAttempt {
         return try {
             val recoveredTitle = (pagePayload.title.ifBlank { "Untitled" }) + " (recovered copy)"
-            val copy = createPage(
+            val copy = createRecoveryCopy(
                 creds = creds,
                 containerId = containerId,
+                recoveryKey = recoveryKey,
                 sectionId = pagePayload.section,
                 title = recoveredTitle,
                 document = NoteDocument.parse(pagePayload.body),
                 explicitOrder = pagePayload.order,
                 level = pagePayload.level ?: 0,
                 legacy = pagePayload.legacy,
+                onCheckpoint = onCheckpoint,
             )
             RecoveryAttempt.Recovered(copy.id)
         } catch (e: ApiException) {
@@ -682,6 +822,7 @@ class NotesSyncEngine(
         nextOrderAfterPage: String?,
         submittedConflictId: String,
         submittedPayload: ObjectPayload.Page,
+        submittedIdempotencyKey: String = "",
         skipSubmittedFallback: Boolean = false,
         onCheckpoint: (() -> Unit)? = null,
     ): PageSaveOutcome.RecoveredConflict {
@@ -771,15 +912,23 @@ class NotesSyncEngine(
                 OrderKey.between(cursorOrder, null)
             }
             val copyTitle = (group.payload.title.ifBlank { "Untitled" }) + " (conflict copy)"
-            val copy = createPage(
+            val nonBlankIds = group.conflictIds.filter { it.isNotBlank() }
+            val recoveryKey = if (nonBlankIds.isNotEmpty()) {
+                "conflict:$containerId:$objectId:${nonBlankIds.sorted().joinToString(",")}"
+            } else {
+                "conflict-fallback:$containerId:$objectId:$submittedIdempotencyKey"
+            }
+            val copy = createRecoveryCopy(
                 creds = creds,
                 containerId = containerId,
+                recoveryKey = recoveryKey,
                 sectionId = serverPage.section,
                 title = copyTitle,
                 document = NoteDocument.parse(group.payload.body),
                 explicitOrder = copyOrder,
                 level = serverPage.level,
                 legacy = group.payload.legacy,
+                onCheckpoint = onCheckpoint,
             )
             cursorOrder = copy.order
             createdCopies.add(copy)
@@ -790,7 +939,6 @@ class NotesSyncEngine(
             if (includesSubmitted) {
                 markSubmittedCopyCreated(objectId)
             }
-            val nonBlankIds = group.conflictIds.filter { it.isNotBlank() }
             if (nonBlankIds.isNotEmpty()) {
                 pendingConflictResolutions.addAll(nonBlankIds)
             }
@@ -1025,13 +1173,29 @@ class NotesSyncEngine(
         return ring
     }
 
-    private fun writeKey(creds: SessionCredentials, containerId: String): Pair<ByteArray, Long> {
-        val ring = keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
-        val gen = trust.containers[containerId]?.keyGeneration?.takeIf { it > 0L }
-            ?: ring.keys.maxOrNull()
+    private fun writeKey(
+        creds: SessionCredentials,
+        containerId: String,
+        forceRefresh: Boolean = false,
+    ): Pair<ByteArray, Long> {
+        val ring = if (forceRefresh) {
+            openContainerRing(creds, containerId).also { keyrings[containerId] = it }
+        } else {
+            keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
+        }
+        val floor = trust.containers[containerId]
+        val floorGen = floor?.keyGeneration ?: 0L
+        val newestTrustedGen = ring.keys.maxOrNull()
             ?: throw GeneralSecurityException("No key available to write to notebook $containerId")
-        val key = ring[gen] ?: throw GeneralSecurityException("Missing key generation $gen for $containerId")
-        return key to gen
+        if (newestTrustedGen < floorGen) {
+            throw GeneralSecurityException("Container $containerId key generation rolled back ($newestTrustedGen < $floorGen)")
+        }
+        val key = ring[newestTrustedGen]
+            ?: throw GeneralSecurityException("Missing key generation $newestTrustedGen for $containerId")
+        if (newestTrustedGen > floorGen) {
+            trust.containers[containerId] = (floor ?: ContainerTrustFloor()).copy(keyGeneration = newestTrustedGen)
+        }
+        return key to newestTrustedGen
     }
 
     private fun queuePending(edit: PendingEdit) {
