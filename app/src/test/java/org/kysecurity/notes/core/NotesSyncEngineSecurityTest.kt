@@ -5323,6 +5323,37 @@ class NotesSyncEngineSecurityTest {
         )
         assertEquals(flushedPage, afterRestart.first { it.notebook.id == missingContainerId }.pages.single())
         assertEquals(recoveredCopy, afterRestart.first { it.notebook.id == missingCopyContainerId }.pages.single())
+
+        // Reapplying overlays with a newer in-flight orphaned draft typed while flush/sync was running
+        // must surface that draft in LOCAL_RECOVERY_CONTAINER_ID even if syncAll fails after checkpoint.
+        val inFlightMissingContainerId = Ids.mint("cnt", rng)
+        val inFlightOrphanPageId = Ids.mint("obj", rng)
+        val inFlightDraftKey = DraftKey(inFlightMissingContainerId, inFlightOrphanPageId)
+        val inFlightDraft = PageDraft(
+            title = "Typed While Syncing",
+            document = NoteDocument.fromPlainText("In-flight orphaned draft body"),
+            baseVersion = 1L,
+        )
+        val reconciled = PageDrafts.reconcileAfterSync(
+            liveDrafts = mapOf(inFlightDraftKey to inFlightDraft),
+            savedVersions = mapOf(DraftKey(missingContainerId, orphanedPageId) to flushedPage.version),
+            rejectedEdits = emptyList(),
+        )
+        val publishedAfterFailure = NotesSyncEngine.applyOfflineOverlays(
+            snapshots = checkpointed,
+            pendingEdits = emptyList(),
+            rejectedEdits = emptyList(),
+            drafts = reconciled.mergedDrafts,
+        )
+        val recoverySnap = publishedAfterFailure.firstOrNull {
+            it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID
+        }
+        assertTrue("In-flight orphaned draft must remain visible in recovery notebook after sync failure", recoverySnap != null)
+        assertEquals(
+            NotesSyncEngine.recoveryPageId(inFlightMissingContainerId, inFlightOrphanPageId),
+            recoverySnap!!.pages.single().id,
+        )
+        assertEquals("Typed While Syncing", recoverySnap.pages.single().title)
     }
 
     @Test

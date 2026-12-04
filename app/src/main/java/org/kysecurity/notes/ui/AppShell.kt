@@ -257,29 +257,59 @@ fun AppShell(
         scope.launch {
             syncStatus = "Syncing…"
             val initialDrafts = PageDrafts.mergePreservingExisting(latestDraftsState.value, extraDrafts)
-            var flushedVersionsAfterFlush: Map<DraftKey, Long> = emptyMap()
-            var pendingAfterFlush: Int? = null
-            var snapshotsAfterFlush: List<NotebookSnapshot>? = null
+            val initialSnapshots = snapshots
+            var partialOutcome: SyncOutcome? = null
+            fun publishOutcome(result: SyncOutcome): List<NotebookSnapshot> {
+                if (result.savedVersions.isNotEmpty()) {
+                    onDraftsFlushed(sessionEpoch, result.savedVersions)
+                }
+                // Read the latest recomposed drafts after network work so edits typed while sync
+                // was in flight are never dropped or overwritten by older rejected queued payloads.
+                val liveDraftsAfterSync = PageDrafts.mergePreservingExisting(latestDraftsState.value, extraDrafts)
+                val reconciled = PageDrafts.reconcileAfterSync(
+                    liveDrafts = liveDraftsAfterSync,
+                    savedVersions = result.savedVersions,
+                    rejectedEdits = result.rejectedEdits,
+                )
+                if (reconciled.newlyPreserved.isNotEmpty()) {
+                    onRestoreDrafts(reconciled.newlyPreserved)
+                }
+                val finalSnapshots = NotesSyncEngine.applyOfflineOverlays(
+                    snapshots = result.snapshots,
+                    pendingEdits = result.pendingEdits,
+                    rejectedEdits = result.allRejectedEdits,
+                    drafts = reconciled.mergedDrafts,
+                )
+                snapshots = finalSnapshots
+                pendingCount = result.pendingEdits.size
+                return finalSnapshots
+            }
             try {
                 val outcome = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                     withContext(Dispatchers.IO) {
                         val cached = loadCachedWorkspaceOrThrow()
                         withEngine(cached) { engine ->
                             val flush = engine.flushPendingEditsDetailed(creds) { partial ->
-                                flushedVersionsAfterFlush = partial.savedVersions
-                                pendingAfterFlush = engine.pendingEditsSnapshot().size
                                 val baseWithFlushed = NotesSyncEngine.applyFlushedPages(
-                                    snapshots = cached?.snapshots ?: snapshots,
+                                    snapshots = cached?.snapshots ?: initialSnapshots,
                                     savedPages = partial.savedPages,
                                     createdCopies = partial.createdCopies,
                                 )
+                                val currentPending = engine.pendingEditsSnapshot()
+                                val currentAllRejected = engine.rejectedEditsSnapshot()
                                 val checkpointSnapshots = NotesSyncEngine.applyOfflineOverlays(
                                     snapshots = baseWithFlushed,
-                                    pendingEdits = engine.pendingEditsSnapshot(),
-                                    rejectedEdits = engine.rejectedEditsSnapshot(),
+                                    pendingEdits = currentPending,
+                                    rejectedEdits = currentAllRejected,
                                     drafts = PageDrafts.afterFlushed(initialDrafts, partial.savedVersions),
                                 )
-                                snapshotsAfterFlush = checkpointSnapshots
+                                partialOutcome = SyncOutcome(
+                                    snapshots = checkpointSnapshots,
+                                    pendingEdits = currentPending,
+                                    allRejectedEdits = currentAllRejected,
+                                    savedVersions = partial.savedVersions,
+                                    rejectedEdits = partial.rejectedEdits,
+                                )
                                 persistCache(checkpointSnapshots, engine, isStillCurrent)
                             }
                             val fresh = engine.syncAll(creds)
@@ -311,28 +341,7 @@ fun AppShell(
                         )
                     }
                 } ?: return@launch
-                if (outcome.savedVersions.isNotEmpty()) {
-                    onDraftsFlushed(sessionEpoch, outcome.savedVersions)
-                }
-                // Read the latest recomposed drafts after network work so edits typed while sync
-                // was in flight are never dropped or overwritten by older rejected queued payloads.
-                val liveDraftsAfterSync = PageDrafts.mergePreservingExisting(latestDraftsState.value, extraDrafts)
-                val reconciled = PageDrafts.reconcileAfterSync(
-                    liveDrafts = liveDraftsAfterSync,
-                    savedVersions = outcome.savedVersions,
-                    rejectedEdits = outcome.rejectedEdits,
-                )
-                if (reconciled.newlyPreserved.isNotEmpty()) {
-                    onRestoreDrafts(reconciled.newlyPreserved)
-                }
-                val finalSnapshots = NotesSyncEngine.applyOfflineOverlays(
-                    snapshots = outcome.snapshots,
-                    pendingEdits = outcome.pendingEdits,
-                    rejectedEdits = outcome.allRejectedEdits,
-                    drafts = reconciled.mergedDrafts,
-                )
-                snapshots = finalSnapshots
-                pendingCount = outcome.pendingEdits.size
+                val finalSnapshots = publishOutcome(outcome)
                 if ((selectedNotebookId == null || finalSnapshots.none { it.notebook.id == selectedNotebookId }) && finalSnapshots.isNotEmpty()) {
                     selectedNotebookId = finalSnapshots.first().notebook.id
                     selectedSectionId = finalSnapshots.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
@@ -351,11 +360,7 @@ fun AppShell(
                 }
             } catch (e: Exception) {
                 if (workspaceCoordinator.isCurrent(sessionEpoch)) {
-                    if (flushedVersionsAfterFlush.isNotEmpty()) {
-                        onDraftsFlushed(sessionEpoch, flushedVersionsAfterFlush)
-                    }
-                    snapshotsAfterFlush?.let { snapshots = it }
-                    pendingAfterFlush?.let { pendingCount = it }
+                    partialOutcome?.let { publishOutcome(it) }
                     syncStatus = e.message ?: "Offline (showing encrypted cache)"
                 }
             }
