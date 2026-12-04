@@ -96,4 +96,16 @@ class NoteModelTest {
         assertEquals(1, hits.size)
         assertTrue(hits[0].snippet.contains("x"))
     }
+
+    @Test
+    fun payloadCodecRejectsDeeplyNestedJsonWithoutStackOverflow() {
+        val deepOuter = """{"type":"page","title":"Boom","extra":""" + "[".repeat(10_000) + "]".repeat(10_000) + "}"
+        assertNull(PayloadCodec.parse(deepOuter))
+
+        // Brackets inside a string literal must not falsely trip the nesting guard.
+        val stringWithBrackets = """{"type":"page","title":"Ok","body":"${"[".repeat(200)}"}"""
+        val parsed = PayloadCodec.parse(stringWithBrackets) as? ObjectPayload.Page
+        assertEquals("Ok", parsed?.title)
+        assertEquals("[".repeat(200), parsed?.body)
+    }
 }

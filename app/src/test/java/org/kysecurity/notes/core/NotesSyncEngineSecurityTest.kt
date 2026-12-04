@@ -894,4 +894,108 @@ class NotesSyncEngineSecurityTest {
             assertEquals(expectedLegacy, parsedCopy.legacy)
         }
     }
+
+    @Test
+    fun syncAllCountsDeeplyNestedObjectAsUnreadableWithoutCrashing() {
+        val orgId = "org_test_deep_json"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val deepPageId = Ids.mint("obj", rng)
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val keyGen1 = ByteArray(32).also { rng.nextBytes(it) }
+        val envGen1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyGen1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        val metaCt = NoteCrypto.sealContent(
+            keyGen1,
+            containerId,
+            containerId,
+            ContentKind.CONTAINER_META,
+            """{"name":"Shared","objects":2}""".toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+        val deepOuterJson = """{"type":"page","title":"Nested","body":""" + "[".repeat(10_000) + "]".repeat(10_000) + "}"
+        val deepPageCt = NoteCrypto.sealContent(
+            keyGen1,
+            containerId,
+            deepPageId,
+            ContentKind.OBJECT,
+            deepOuterJson.toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            val body: ByteArray = when {
+                method == "GET" && path == "/api/v1/containers" -> JSONArray().put(
+                    JSONObject()
+                        .put("id", containerId)
+                        .put("kind", "workbook")
+                        .put("keyGeneration", 1L)
+                        .put("sharedGeneration", 0L)
+                        .put("metaVersion", 1L)
+                        .put("changeSeq", 1L)
+                        .put("migratedV2", true)
+                        .put("metadataCiphertext", b64.encodeToString(metaCt)),
+                ).toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> JSONArray()
+                    .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> JSONArray().put(
+                    JSONObject()
+                        .put("id", "env_1")
+                        .put("deviceId", aliceDeviceId)
+                        .put("keyGeneration", 1L)
+                        .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                        .put("envelope", b64.encodeToString(envGen1)),
+                ).toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/containers/$containerId/changes" -> JSONObject()
+                    .put("nextCursor", "1")
+                    .put("hasMore", false)
+                    .put(
+                        "changes",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("id", deepPageId)
+                                .put("kind", "object")
+                                .put("changeSeq", 1L)
+                                .put("deleted", false),
+                        ),
+                    )
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/objects/$deepPageId" -> {
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    ex.responseHeaders.add("X-Kynotes-Version", "1")
+                    ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
+                    ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-03T00:00:00Z")
+                    ex.sendResponseHeaders(200, deepPageCt.size.toLong())
+                    ex.responseBody.use { it.write(deepPageCt) }
+                    return@createContext
+                }
+                else -> "[]".toByteArray(StandardCharsets.UTF_8)
+            }
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            val synced = engine.syncAll(creds)
+            val snap = synced.single()
+            assertEquals(0, snap.pages.size)
+            assertEquals(1, snap.unreadableCount)
+        }
+    }
 }

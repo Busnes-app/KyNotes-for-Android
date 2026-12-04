@@ -88,12 +88,49 @@ sealed interface ObjectPayload {
     ) : ObjectPayload
 }
 
+object JsonDepthGuard {
+    const val DEFAULT_MAX_DEPTH = 64
+
+    /**
+     * Linear-time, constant-stack preflight check ensuring [json] does not exceed [maxDepth]
+     * nested `{` / `[` levels before handing untrusted decrypted text to `org.json`.
+     */
+    fun withinLimit(json: String, maxDepth: Int = DEFAULT_MAX_DEPTH): Boolean {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in 0 until json.length) {
+            val c = json[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (c == '\\') {
+                    escaped = true
+                } else if (c == '"') {
+                    inString = false
+                }
+            } else {
+                when (c) {
+                    '"' -> inString = true
+                    '{', '[' -> {
+                        depth++
+                        if (depth > maxDepth) return false
+                    }
+                    '}', ']' -> if (depth > 0) depth--
+                }
+            }
+        }
+        return true
+    }
+}
+
 object PayloadCodec {
     private val CHILD_ID = Regex("""^(cmt_[0-9a-hjkmnp-tv-z]{26}|att_[0-9a-hjkmnp-tv-z]{26}(/meta)?)$""")
     private val DIGEST_HEX = Regex("""^[0-9a-f]{64}$""")
 
     /** Untrusted decrypted JSON narrowed field by field; malformed fields are dropped, never thrown. */
     fun parse(plaintext: String): ObjectPayload? {
+        if (!JsonDepthGuard.withinLimit(plaintext)) return null
         val obj = try {
             JSONObject(plaintext)
         } catch (_: JSONException) {

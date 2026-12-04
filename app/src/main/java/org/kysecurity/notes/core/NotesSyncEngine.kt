@@ -584,7 +584,11 @@ class NotesSyncEngine(
                 sealed = metaBytes,
                 allowV1 = !floor.migratedV2,
             )
-            val metaJson = JSONObject(String(opened.plaintext, StandardCharsets.UTF_8))
+            val metaText = String(opened.plaintext, StandardCharsets.UTF_8)
+            if (!JsonDepthGuard.withinLimit(metaText)) {
+                throw GeneralSecurityException("Container metadata exceeds maximum JSON nesting depth for ${remote.id}")
+            }
+            val metaJson = JSONObject(metaText)
             notebookName = metaJson.optString("name", "").ifBlank { "Untitled notebook" }
             val hasMarker = !opened.legacyV1 && metaJson.optInt("objects", 0) == 2
             if (hasMarker) {
@@ -626,14 +630,10 @@ class NotesSyncEngine(
                 unreadable++
                 continue
             }
-            val opened = runCatching {
-                NoteCrypto.openContent(key, remote.id, oid, ContentKind.OBJECT, raw.bytes, !floor.migratedV2)
+            val parsed = runCatching {
+                val opened = NoteCrypto.openContent(key, remote.id, oid, ContentKind.OBJECT, raw.bytes, !floor.migratedV2)
+                PayloadCodec.parse(String(opened.plaintext, StandardCharsets.UTF_8))
             }.getOrNull()
-            if (opened == null) {
-                unreadable++
-                continue
-            }
-            val parsed = PayloadCodec.parse(String(opened.plaintext, StandardCharsets.UTF_8))
             when (parsed) {
                 is ObjectPayload.GroupItem -> groups.add(
                     SectionGroup(oid, parsed.title, parsed.color, parsed.order, parsed.group, raw.version),
