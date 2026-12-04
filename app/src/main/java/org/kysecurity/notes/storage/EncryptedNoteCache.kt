@@ -19,7 +19,11 @@ import org.kysecurity.notes.core.SectionGroup
 import org.kysecurity.notes.core.TrustState
 import org.kysecurity.notes.core.TrustStateCodec
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 data class CachedWorkspace(
@@ -41,6 +45,7 @@ class EncryptedNoteCache internal constructor(
     private val legacyFile: File?,
     private val sealBytes: (ByteArray, ByteArray) -> ByteArray,
     private val openBytes: (ByteArray, ByteArray) -> ByteArray,
+    private val replaceFile: (File, File) -> Unit = ::atomicReplaceFile,
 ) {
     private constructor(dir: File, legacyFile: File?, cipher: KeystoreCipher) : this(
         dir = dir,
@@ -108,13 +113,7 @@ class EncryptedNoteCache internal constructor(
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
             val sealed = sealBytes(plaintext, aadFor(normOrigin, userId))
-            val target = fileFor(normOrigin, userId)
-            val tmp = File(dir, "${target.name}.tmp")
-            tmp.writeBytes(sealed)
-            if (!tmp.renameTo(target)) {
-                target.writeBytes(sealed)
-                tmp.delete()
-            }
+            writeAtomically(fileFor(normOrigin, userId), sealed)
         } finally {
             plaintext.fill(0)
         }
@@ -187,14 +186,27 @@ class EncryptedNoteCache internal constructor(
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
             val sealed = sealBytes(plaintext, draftsAadFor(normOrigin, userId))
-            val tmp = File(dir, "${target.name}.tmp")
-            tmp.writeBytes(sealed)
-            if (!tmp.renameTo(target)) {
-                target.writeBytes(sealed)
-                tmp.delete()
-            }
+            writeAtomically(target, sealed)
         } finally {
             plaintext.fill(0)
+        }
+    }
+
+    private fun writeAtomically(target: File, bytes: ByteArray) {
+        val tmp = File(dir, "${target.name}.tmp")
+        var replaced = false
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(bytes)
+                out.flush()
+                out.fd.sync()
+            }
+            replaceFile(tmp, target)
+            replaced = true
+        } finally {
+            if (!replaced && tmp.exists()) {
+                tmp.delete()
+            }
         }
     }
 
@@ -483,5 +495,22 @@ class EncryptedNoteCache internal constructor(
     companion object {
         private const val KEY_ALIAS = "org.kysecurity.notes.cache.v1"
         private const val DRAFTS_FILE_PREFIX = "drafts_"
+
+        internal fun atomicReplaceFile(source: File, target: File) {
+            try {
+                Files.move(
+                    source.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    source.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        }
     }
 }
