@@ -263,17 +263,21 @@ class EncryptedNoteCache internal constructor(
                         "pages",
                         JSONArray().apply {
                             for (p in snap.pages) {
-                                put(
-                                    JSONObject()
-                                        .put("id", p.id)
-                                        .put("title", p.title)
-                                        .put("body", p.body)
-                                        .put("section", p.section ?: "")
-                                        .put("order", p.order ?: "")
-                                        .put("level", p.level)
-                                        .put("version", p.version)
-                                        .put("savedAt", p.savedAt),
-                                )
+                                val pageObj = JSONObject()
+                                    .put("id", p.id)
+                                    .put("title", p.title)
+                                    .put("body", p.body)
+                                    .put("section", p.section ?: "")
+                                    .put("order", p.order ?: "")
+                                    .put("level", p.level)
+                                    .put("version", p.version)
+                                    .put("savedAt", p.savedAt)
+                                if (!p.legacy.isNullOrEmpty()) {
+                                    val legacyObj = JSONObject()
+                                    for ((k, v) in p.legacy) legacyObj.put(k, v)
+                                    pageObj.put("legacy", legacyObj)
+                                }
+                                put(pageObj)
                             }
                         },
                     )
@@ -323,6 +327,19 @@ class EncryptedNoteCache internal constructor(
             },
             pages = (0 until pagesArr.length()).map { pi ->
                 val p = pagesArr.getJSONObject(pi)
+                val legacyObj = p.optJSONObject("legacy")
+                val legacyMap = if (legacyObj != null && legacyObj.length() > 0) {
+                    LinkedHashMap<String, String>().apply {
+                        val keys = legacyObj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val v = legacyObj.optString(k, "")
+                            if (v.isNotEmpty()) put(k, v)
+                        }
+                    }.takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
                 NotePage(
                     id = p.getString("id"),
                     title = p.optString("title", ""),
@@ -332,7 +349,7 @@ class EncryptedNoteCache internal constructor(
                     level = p.optInt("level", 0),
                     version = p.optLong("version", 1),
                     savedAt = p.optString("savedAt", ""),
-                    legacy = null,
+                    legacy = legacyMap,
                 )
             },
             unreadableCount = obj.optInt("unreadableCount", 0),

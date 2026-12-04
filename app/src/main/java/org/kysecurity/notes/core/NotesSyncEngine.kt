@@ -154,7 +154,32 @@ class NotesSyncEngine(
 
     fun syncAll(creds: SessionCredentials): List<NotebookSnapshot> {
         val containers = client.listContainers(creds)
-        return containers.map { syncContainer(creds, it) }
+        return overlayPendingEdits(containers.map { syncContainer(creds, it) })
+    }
+
+    fun overlayPendingEdits(snapshots: List<NotebookSnapshot>): List<NotebookSnapshot> {
+        if (pendingEdits.isEmpty()) return snapshots
+        val byKey = LinkedHashMap<Pair<String, String>, PendingEdit>()
+        for (edit in pendingEdits) {
+            byKey[edit.containerId to edit.objectId] = edit
+        }
+        return snapshots.map { snap ->
+            val cid = snap.notebook.id
+            val updatedPages = snap.pages.map { page ->
+                val pending = byKey[cid to page.id] ?: return@map page
+                val payload = pending.payload as? ObjectPayload.Page ?: return@map page
+                page.copy(
+                    title = payload.title,
+                    body = payload.body,
+                    section = payload.section,
+                    order = payload.order,
+                    level = payload.level ?: page.level,
+                    version = pending.baseVersion,
+                    legacy = payload.legacy ?: page.legacy,
+                )
+            }
+            snap.copy(pages = updatedPages)
+        }
     }
 
     fun createNotebook(creds: SessionCredentials, name: String): NotebookSnapshot {

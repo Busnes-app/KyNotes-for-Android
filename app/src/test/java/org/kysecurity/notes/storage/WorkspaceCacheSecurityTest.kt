@@ -65,7 +65,10 @@ class WorkspaceCacheSecurityTest {
             level = 0,
             version = 2L,
             savedAt = "2026-12-03T00:00:00Z",
-            legacy = null,
+            legacy = mapOf(
+                "att_01h0000000000000000000001" to "a".repeat(64),
+                "cmt_01h0000000000000000000002" to "b".repeat(64),
+            ),
         )
         val snap = NotebookSnapshot(
             notebook = NotebookSummary(
@@ -182,6 +185,13 @@ class WorkspaceCacheSecurityTest {
             val loadedA = cache.load("HTTPS://ALPHA.EXAMPLE.COM/", userId)
             assertNotNull(loadedA)
             assertEquals("Alpha-only note", loadedA!!.snapshots.single().pages.single().title)
+            assertEquals(
+                mapOf(
+                    "att_01h0000000000000000000001" to "a".repeat(64),
+                    "cmt_01h0000000000000000000002" to "b".repeat(64),
+                ),
+                loadedA.snapshots.single().pages.single().legacy,
+            )
             assertEquals(1, loadedA.pendingEdits.size)
 
             // Same userId at another origin cannot load Origin A's cache.
