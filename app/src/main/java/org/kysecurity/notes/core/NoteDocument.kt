@@ -72,7 +72,15 @@ object PageDrafts {
         savedVersion: Long?,
     ): Map<DraftKey, PageDraft> {
         val current = drafts[key] ?: return drafts
-        if (submitted == null || current == submitted) {
+        if (submitted == null) {
+            // Save was triggered on an unchanged page; keep any draft typed while in flight.
+            return if (savedVersion != null && current.baseVersion < savedVersion) {
+                drafts + (key to current.copy(baseVersion = savedVersion))
+            } else {
+                drafts
+            }
+        }
+        if (current == submitted) {
             return drafts - key
         }
         if (savedVersion != null && current.baseVersion == submitted.baseVersion) {
@@ -80,6 +88,9 @@ object PageDrafts {
         }
         return drafts
     }
+
+    fun afterDelete(drafts: Map<DraftKey, PageDraft>, key: DraftKey): Map<DraftKey, PageDraft> =
+        drafts - key
 }
 
 data class NoteBlock(
@@ -211,6 +222,73 @@ data class NoteDocument(
         }
         walk(blocks)
         return sb.toString()
+    }
+
+    fun blockAt(path: List<Int>): NoteBlock? {
+        if (path.isEmpty()) return null
+        var list = blocks
+        var current: NoteBlock? = null
+        for (idx in path) {
+            if (idx !in list.indices) return null
+            current = list[idx]
+            list = current.children
+        }
+        return current
+    }
+
+    fun updateAt(path: List<Int>, transform: (NoteBlock) -> NoteBlock): NoteDocument {
+        if (path.isEmpty()) return this
+        fun walk(list: List<NoteBlock>, depth: Int): List<NoteBlock> {
+            val idx = path[depth]
+            if (idx !in list.indices) return list
+            val next = list.toMutableList()
+            next[idx] = if (depth == path.lastIndex) {
+                transform(list[idx])
+            } else {
+                list[idx].copy(children = walk(list[idx].children, depth + 1))
+            }
+            return next
+        }
+        return copy(blocks = walk(blocks, 0))
+    }
+
+    fun removeAt(path: List<Int>): NoteDocument {
+        if (path.isEmpty()) return this
+        fun walk(list: List<NoteBlock>, depth: Int): List<NoteBlock> {
+            val idx = path[depth]
+            if (idx !in list.indices) return list
+            val next = list.toMutableList()
+            if (depth == path.lastIndex) {
+                next.removeAt(idx)
+            } else {
+                next[idx] = list[idx].copy(children = walk(list[idx].children, depth + 1))
+            }
+            return next
+        }
+        val updated = walk(blocks, 0)
+        return copy(blocks = updated.ifEmpty { listOf(NoteBlock()) })
+    }
+
+    fun insertAfter(path: List<Int>, inserted: List<NoteBlock>): NoteDocument {
+        if (inserted.isEmpty()) return this
+        if (path.isEmpty()) return copy(blocks = blocks + inserted)
+        fun walk(list: List<NoteBlock>, depth: Int): List<NoteBlock> {
+            val idx = path[depth]
+            if (idx !in list.indices) return list
+            val next = list.toMutableList()
+            if (depth == path.lastIndex) {
+                next.addAll(idx + 1, inserted)
+            } else {
+                next[idx] = list[idx].copy(children = walk(list[idx].children, depth + 1))
+            }
+            return next
+        }
+        return copy(blocks = walk(blocks, 0))
+    }
+
+    fun totalBlockCount(): Int {
+        fun count(list: List<NoteBlock>): Int = list.sumOf { 1 + count(it.children) }
+        return count(blocks)
     }
 
     companion object {

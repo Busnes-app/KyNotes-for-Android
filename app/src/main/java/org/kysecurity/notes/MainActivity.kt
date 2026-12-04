@@ -109,6 +109,9 @@ class MainActivity : ComponentActivity() {
                         onDraftSaved = { key, submitted, savedVersion ->
                             pageDrafts = PageDrafts.afterSave(pageDrafts, key, submitted, savedVersion)
                         },
+                        onDraftDeleted = { key ->
+                            pageDrafts = PageDrafts.afterDelete(pageDrafts, key)
+                        },
                         onOpenSettings = { showSettings = true },
                         onSignOut = {
                             pageDrafts = emptyMap()
