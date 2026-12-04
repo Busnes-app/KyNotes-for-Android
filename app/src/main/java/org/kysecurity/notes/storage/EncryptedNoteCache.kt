@@ -41,6 +41,12 @@ sealed interface CacheLoadResult {
     data class Unreadable(val cause: Exception) : CacheLoadResult
 }
 
+sealed interface DraftsLoadResult {
+    data object Absent : DraftsLoadResult
+    data class Loaded(val drafts: Map<DraftKey, PageDraft>) : DraftsLoadResult
+    data class Unreadable(val cause: Exception) : DraftsLoadResult
+}
+
 /**
  * Offline notebook cache sealed at rest under a dedicated Android Keystore AES-256-GCM key
  * (StrongBox when available), AAD- and path-bound to `(origin, userId)`. Plaintext notes never
@@ -53,6 +59,8 @@ class EncryptedNoteCache internal constructor(
     private val openBytes: (ByteArray, ByteArray) -> ByteArray,
     private val replaceFile: (File, File) -> Unit = ::atomicReplaceFile,
 ) {
+    private val unreadableDraftScopes = HashSet<Pair<String, String>>()
+
     private constructor(dir: File, legacyFile: File?, cipher: KeystoreCipher) : this(
         dir = dir,
         legacyFile = legacyFile,
@@ -144,11 +152,25 @@ class EncryptedNoteCache internal constructor(
     }
 
     @Synchronized
-    fun loadDrafts(origin: String, userId: String): Map<DraftKey, PageDraft> {
+    fun loadDrafts(origin: String, userId: String): Map<DraftKey, PageDraft> =
+        (loadDraftsStrict(origin, userId) as? DraftsLoadResult.Loaded)?.drafts.orEmpty()
+
+    /**
+     * Loads persisted unsaved drafts while distinguishing an absent draft file from an existing
+     * file that failed decryption, authentication, or JSON decoding. When unreadable, the scope
+     * is marked so subsequent [saveDrafts] calls refuse to overwrite the existing file until
+     * drafts are successfully read or explicitly cleared.
+     */
+    @Synchronized
+    fun loadDraftsStrict(origin: String, userId: String): DraftsLoadResult {
         val normOrigin = normalizeOrigin(origin)
-        if (normOrigin.isEmpty() || userId.isBlank()) return emptyMap()
+        if (normOrigin.isEmpty() || userId.isBlank()) return DraftsLoadResult.Absent
+        val scope = normOrigin to userId
         val file = draftsFileFor(normOrigin, userId)
-        if (!file.exists()) return emptyMap()
+        if (!file.exists()) {
+            unreadableDraftScopes.remove(scope)
+            return DraftsLoadResult.Absent
+        }
         return try {
             val raw = openBytes(file.readBytes(), draftsAadFor(normOrigin, userId))
             val json = try {
@@ -157,9 +179,12 @@ class EncryptedNoteCache internal constructor(
                 raw.fill(0)
             }
             if (json.optString("origin") != normOrigin || json.optString("userId") != userId) {
-                return emptyMap()
+                unreadableDraftScopes.add(scope)
+                return DraftsLoadResult.Unreadable(
+                    IllegalStateException("Stored drafts origin/user scope mismatch"),
+                )
             }
-            val arr = json.optJSONArray("drafts") ?: return emptyMap()
+            val arr = json.optJSONArray("drafts") ?: JSONArray()
             val out = LinkedHashMap<DraftKey, PageDraft>()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -173,9 +198,11 @@ class EncryptedNoteCache internal constructor(
                     revision = obj.optLong("revision", 0L),
                 )
             }
-            out
-        } catch (_: Exception) {
-            emptyMap()
+            unreadableDraftScopes.remove(scope)
+            DraftsLoadResult.Loaded(out)
+        } catch (e: Exception) {
+            unreadableDraftScopes.add(scope)
+            DraftsLoadResult.Unreadable(e)
         }
     }
 
@@ -183,6 +210,12 @@ class EncryptedNoteCache internal constructor(
     fun saveDrafts(origin: String, userId: String, drafts: Map<DraftKey, PageDraft>) {
         val normOrigin = normalizeOrigin(origin)
         if (normOrigin.isEmpty() || userId.isBlank()) return
+        val scope = normOrigin to userId
+        if (scope in unreadableDraftScopes) {
+            throw IllegalStateException(
+                "Existing draft file could not be read; refusing to overwrite saved drafts",
+            )
+        }
         val target = draftsFileFor(normOrigin, userId)
         if (drafts.isEmpty()) {
             if (target.exists()) target.delete()
@@ -245,6 +278,7 @@ class EncryptedNoteCache internal constructor(
     @Synchronized
     fun clearDrafts() {
         dir.listFiles()?.filter { it.name.startsWith(DRAFTS_FILE_PREFIX) }?.forEach { it.delete() }
+        unreadableDraftScopes.clear()
     }
 
     @Synchronized

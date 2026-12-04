@@ -425,7 +425,7 @@ class NotesSyncEngine(
         page: NotePage,
         nextOrderAfterPage: String? = null,
         idempotencyKey: String = UUID.randomUUID().toString(),
-        onConflictCheckpoint: (() -> Unit)? = null,
+        onConflictCheckpoint: ((List<NotePage>) -> Unit)? = null,
     ): PageSaveOutcome {
         val payload = ObjectPayload.Page(
             title = page.title,
@@ -514,7 +514,7 @@ class NotesSyncEngine(
             }
             is SaveObjectResult.Conflict -> {
                 queuePending(PendingEdit(containerId, page.id, payload, page.version, effectiveIdempotencyKey))
-                onConflictCheckpoint?.invoke()
+                onConflictCheckpoint?.invoke(emptyList())
                 val recovered = recoverConflicts(
                     creds = creds,
                     containerId = containerId,
@@ -539,10 +539,11 @@ class NotesSyncEngine(
         val flushedCount: Int,
         val savedVersions: Map<DraftKey, Long>,
         val rejectedEdits: List<RejectedEdit> = emptyList(),
+        val createdCopies: Map<String, List<NotePage>> = emptyMap(),
     )
 
     private sealed interface RecoveryAttempt {
-        data class Recovered(val pageId: String) : RecoveryAttempt
+        data class Recovered(val page: NotePage) : RecoveryAttempt
         data object PreservedLocally : RecoveryAttempt
         data object RetryLater : RecoveryAttempt
     }
@@ -566,12 +567,23 @@ class NotesSyncEngine(
         var flushedCount = 0
         val savedVersions = LinkedHashMap<DraftKey, Long>()
         val newlyRejected = mutableListOf<RejectedEdit>()
+        val createdCopiesByContainer = LinkedHashMap<String, LinkedHashMap<String, NotePage>>()
+        fun recordCreatedCopies(containerId: String, copies: List<NotePage>) {
+            if (copies.isEmpty()) return
+            val bucket = createdCopiesByContainer.getOrPut(containerId) { LinkedHashMap() }
+            for (copy in copies) {
+                bucket[copy.id] = copy
+            }
+        }
+        fun snapshotCreatedCopies(): Map<String, List<NotePage>> =
+            createdCopiesByContainer.mapValues { (_, pages) -> pages.values.toList() }
         fun notifyProgress() {
             onProgress?.invoke(
                 FlushResult(
                     flushedCount = flushedCount,
                     savedVersions = LinkedHashMap(savedVersions),
                     rejectedEdits = newlyRejected.toList(),
+                    createdCopies = snapshotCreatedCopies(),
                 ),
             )
         }
@@ -606,7 +618,10 @@ class NotesSyncEngine(
                     containerId = edit.containerId,
                     page = tempPage,
                     idempotencyKey = edit.idempotencyKey,
-                    onConflictCheckpoint = { notifyProgress() },
+                    onConflictCheckpoint = { copies ->
+                        recordCreatedCopies(edit.containerId, copies)
+                        notifyProgress()
+                    },
                 )
             } catch (e: ApiException) {
                 if (e.status == 403 || e.status == 404 || e.status == 410) {
@@ -643,11 +658,12 @@ class NotesSyncEngine(
                             pendingEdits.removeAll {
                                 it.containerId == edit.containerId && it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey
                             }
+                            recordCreatedCopies(edit.containerId, listOf(attempt.page))
                             val rejectedRecord = RejectedEdit(
                                 edit = edit,
                                 httpStatus = e.status,
                                 reason = e.message.ifBlank { "HTTP ${e.status}" },
-                                recoveredPageId = attempt.pageId,
+                                recoveredPageId = attempt.page.id,
                             )
                             newlyRejected.add(rejectedRecord)
                             try {
@@ -655,6 +671,7 @@ class NotesSyncEngine(
                             } catch (t: Throwable) {
                                 pendingEdits.addAll(0, removedEdits)
                                 if (removedUpload != null) pendingCopyUploads[recoveryKey] = removedUpload
+                                createdCopiesByContainer[edit.containerId]?.remove(attempt.page.id)
                                 newlyRejected.remove(rejectedRecord)
                                 throw t
                             }
@@ -703,6 +720,7 @@ class NotesSyncEngine(
                 }
                 is PageSaveOutcome.RecoveredConflict -> {
                     flushedCount++
+                    recordCreatedCopies(edit.containerId, outcome.conflictCopies)
                     // Preserve conflict boundary: do not rebase newer drafts onto remote content.
                     notifyProgress()
                 }
@@ -713,6 +731,7 @@ class NotesSyncEngine(
             flushedCount = flushedCount,
             savedVersions = savedVersions,
             rejectedEdits = newlyRejected,
+            createdCopies = snapshotCreatedCopies(),
         )
     }
 
@@ -922,7 +941,7 @@ class NotesSyncEngine(
                 legacy = pagePayload.legacy,
                 onCheckpoint = onCheckpoint,
             )
-            RecoveryAttempt.Recovered(copy.id)
+            RecoveryAttempt.Recovered(copy)
         } catch (e: ApiException) {
             when {
                 e.status == 403 || e.status == 404 || e.status == 410 -> RecoveryAttempt.PreservedLocally
@@ -996,8 +1015,12 @@ class NotesSyncEngine(
         submittedConflictId: String,
         submittedPayload: ObjectPayload.Page,
         skipSubmittedFallback: Boolean = false,
-        onCheckpoint: (() -> Unit)? = null,
+        onCheckpoint: ((List<NotePage>) -> Unit)? = null,
     ): PageSaveOutcome.RecoveredConflict {
+        val createdCopies = mutableListOf<NotePage>()
+        fun checkpoint() {
+            onCheckpoint?.invoke(createdCopies.toList())
+        }
         val floor = trust.containers[containerId] ?: ContainerTrustFloor()
         val ring = keyrings[containerId] ?: openContainerRing(creds, containerId)
         val serverRaw = client.readObject(creds, objectId)
@@ -1030,7 +1053,7 @@ class NotesSyncEngine(
                 recoveredServerConflictIds.add(conflict.id)
                 if (tryResolveConflict(creds, conflict.id)) {
                     pendingConflictResolutions.remove(conflict.id)
-                    onCheckpoint?.invoke()
+                    checkpoint()
                 }
                 continue
             }
@@ -1061,7 +1084,7 @@ class NotesSyncEngine(
             if (id.isBlank()) {
                 if (usedSubmittedFallback) {
                     markSubmittedCopyCreated(containerId, objectId)
-                    onCheckpoint?.invoke()
+                    checkpoint()
                 }
                 continue
             }
@@ -1069,13 +1092,12 @@ class NotesSyncEngine(
                 markSubmittedCopyCreated(containerId, objectId)
             }
             pendingConflictResolutions.add(id)
-            onCheckpoint?.invoke()
+            checkpoint()
             if (tryResolveConflict(creds, id)) {
                 pendingConflictResolutions.remove(id)
-                onCheckpoint?.invoke()
+                checkpoint()
             }
         }
-        val createdCopies = mutableListOf<NotePage>()
         var cursorOrder = serverPage.order
         for (group in grouped.copies) {
             val copyOrder = try {
@@ -1098,7 +1120,7 @@ class NotesSyncEngine(
                 explicitOrder = copyOrder,
                 level = serverPage.level,
                 legacy = group.payload.legacy,
-                onCheckpoint = onCheckpoint,
+                onCheckpoint = { checkpoint() },
             )
             cursorOrder = copy.order
             createdCopies.add(copy)
@@ -1117,8 +1139,9 @@ class NotesSyncEngine(
                 pendingConflictResolutions.addAll(nonBlankIds)
             }
             try {
-                onCheckpoint?.invoke()
+                checkpoint()
             } catch (t: Throwable) {
+                createdCopies.removeAt(createdCopies.lastIndex)
                 pendingEdits.clear()
                 pendingEdits.addAll(prevPendingEdits)
                 pendingConflictResolutions.clear()
@@ -1129,7 +1152,7 @@ class NotesSyncEngine(
             for (cid in nonBlankIds) {
                 if (tryResolveConflict(creds, cid)) {
                     pendingConflictResolutions.remove(cid)
-                    onCheckpoint?.invoke()
+                    checkpoint()
                 }
             }
         }
@@ -1567,6 +1590,27 @@ class NotesSyncEngine(
                 containerId = pageId.substring(0, slash),
                 pageId = pageId.substring(slash + 1),
             )
+        }
+
+        /**
+         * Appends newly created recovery copies to [containerId]'s snapshot without duplicating
+         * any page ID already present, so conflict checkpoints persist uploaded copies before
+         * subsequent groups or conflict-resolve calls run.
+         */
+        fun mergeRecoveredPages(
+            snapshots: List<NotebookSnapshot>,
+            containerId: String,
+            pages: List<NotePage>,
+        ): List<NotebookSnapshot> {
+            if (pages.isEmpty()) return snapshots
+            return snapshots.map { snap ->
+                if (snap.notebook.id != containerId) snap
+                else {
+                    val existingIds = snap.pages.map { it.id }.toSet()
+                    val added = pages.filterNot { it.id in existingIds }
+                    if (added.isEmpty()) snap else snap.copy(pages = snap.pages + added)
+                }
+            }
         }
 
         /**
