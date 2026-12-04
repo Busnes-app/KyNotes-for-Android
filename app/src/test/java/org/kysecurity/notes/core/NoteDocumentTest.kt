@@ -343,6 +343,16 @@ class NoteDocumentTest {
     }
 
     @Test
+    fun legacyTipTapWithUnmodeledParagraphAttrsOpensReadOnlyAndPreservesRawJson() {
+        val raw = """{"format":"kynotes.tiptap.v1","document":{"type":"doc","content":[{"type":"paragraph","attrs":{"textAlign":"center"},"content":[{"type":"text","text":"Centered"}]}]}}"""
+        val parsed = NoteDocument.parse(raw)
+        assertTrue(parsed.isReadOnlyLegacy)
+        assertTrue(parsed.isReadOnly)
+        assertEquals(raw, parsed.toWireJson())
+        assertEquals("Centered", parsed.toPlainText())
+    }
+
+    @Test
     fun pageDraftsAfterFlushedAdvancesBaseVersionWhilePreservingNewerEdits() {
         val key = DraftKey("cnt_00000000000000000000000001", "obj_00000000000000000000000001")
         val otherKey = DraftKey("cnt_00000000000000000000000001", "obj_00000000000000000000000002")
