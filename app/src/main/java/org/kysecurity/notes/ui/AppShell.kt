@@ -909,9 +909,13 @@ fun AppShell(
                         }
                     },
                     onOpenAttachments = { containerId, page ->
-                        attachmentContainerId = containerId
-                        attachmentPageId = page.id
-                        attachmentPageVersion = page.version
+                        if (containerId == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID) {
+                            syncStatus = "Attachments are unavailable for locally recovered notes"
+                        } else {
+                            attachmentContainerId = containerId
+                            attachmentPageId = page.id
+                            attachmentPageVersion = page.version
+                        }
                     },
                 )
 
