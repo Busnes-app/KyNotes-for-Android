@@ -30,6 +30,7 @@ class SignInFooterTest {
         ApplicationProvider.getApplicationContext<KyNotesApp>().signInController.signOut()
         LegalFooterMetrics.lastOperatorOverflowed.set(true)
         LegalFooterMetrics.lastOperatorLineCount.set(0)
+        LegalFooterMetrics.lastOperatorSplitProtectedPhrase.set(true)
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             val line = awaitNode(BuildConfig.OPERATOR_LINE)
             val screen = Rect().also { checkNotNull(instrumentation.uiAutomation.rootInActiveWindow).getBoundsInScreen(it) }
@@ -41,6 +42,7 @@ class SignInFooterTest {
             val density = instrumentation.targetContext.resources.displayMetrics.density
             val row = bounds(line)
             assertFalse("operator line must not overflow or clip", LegalFooterMetrics.lastOperatorOverflowed.get())
+            assertFalse("busnes.app LLC and Ky Technologies must stay on one line", LegalFooterMetrics.lastOperatorSplitProtectedPhrase.get())
             assertTrue("operator line should stay on one line at default font", LegalFooterMetrics.lastOperatorLineCount.get() == 1)
             assertTrue("operator line is taller than one 20dp row: $row", row.height() <= 20 * density + 1)
             assertTrue("operator line is wider than the screen: $row", row.left >= screen.left && row.right <= screen.right)
@@ -74,6 +76,7 @@ class SignInFooterTest {
             ApplicationProvider.getApplicationContext<KyNotesApp>().signInController.signOut()
             LegalFooterMetrics.lastOperatorOverflowed.set(true)
             LegalFooterMetrics.lastOperatorLineCount.set(0)
+            LegalFooterMetrics.lastOperatorSplitProtectedPhrase.set(true)
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 val line = awaitNode(BuildConfig.OPERATOR_LINE)
                 val screen = Rect().also { checkNotNull(instrumentation.uiAutomation.rootInActiveWindow).getBoundsInScreen(it) }
@@ -89,6 +92,10 @@ class SignInFooterTest {
                     instrumentation.targetContext.resources.configuration.fontScale >= 1.9f,
                 )
                 assertFalse("operator line clipped or overflowed at font_scale=2.0", LegalFooterMetrics.lastOperatorOverflowed.get())
+                assertFalse(
+                    "busnes.app LLC or Ky Technologies split across lines at font_scale=2.0",
+                    LegalFooterMetrics.lastOperatorSplitProtectedPhrase.get(),
+                )
                 assertTrue("operator line did not render any lines at font_scale=2.0", LegalFooterMetrics.lastOperatorLineCount.get() >= 1)
                 assertTrue("operator line exceeds screen width at font_scale=2.0: $row vs $screen", row.left >= screen.left && row.right <= screen.right)
                 assertTrue("operator line intrudes into nav bar at font_scale=2.0: $row", row.bottom <= screen.bottom - navBar + 1)

@@ -93,6 +93,29 @@ object PageDrafts {
 
     fun afterDelete(drafts: Map<DraftKey, PageDraft>, key: DraftKey): Map<DraftKey, PageDraft> =
         drafts - key
+
+    /**
+     * Advances [PageDraft.baseVersion] for drafts whose earlier offline save just flushed on the
+     * server, while keeping any edits typed after that offline save intact.
+     */
+    fun afterFlushed(
+        drafts: Map<DraftKey, PageDraft>,
+        flushedVersions: Map<DraftKey, Long>,
+    ): Map<DraftKey, PageDraft> {
+        if (drafts.isEmpty() || flushedVersions.isEmpty()) return drafts
+        var changed = false
+        val updated = LinkedHashMap<DraftKey, PageDraft>(drafts.size)
+        for ((key, draft) in drafts) {
+            val flushed = flushedVersions[key]
+            if (flushed != null && draft.baseVersion < flushed) {
+                updated[key] = draft.copy(baseVersion = flushed)
+                changed = true
+            } else {
+                updated[key] = draft
+            }
+        }
+        return if (changed) updated else drafts
+    }
 }
 
 data class NoteBlock(
@@ -201,9 +224,14 @@ data class NoteDocument(
     val blocks: List<NoteBlock>,
     val isCanvas: Boolean = false,
     val rawCanvasJson: String? = null,
+    val isReadOnlyLegacy: Boolean = false,
+    val rawLegacyJson: String? = null,
 ) {
+    val isReadOnly: Boolean get() = isCanvas || isReadOnlyLegacy
+
     fun toWireJson(): String {
         if (isCanvas && rawCanvasJson != null) return rawCanvasJson
+        if (isReadOnlyLegacy && rawLegacyJson != null) return rawLegacyJson
         val doc = JSONArray()
         val effective = blocks.ifEmpty { listOf(NoteBlock(BlockType.PARAGRAPH, emptyList())) }
         for (block in effective) {
@@ -355,12 +383,12 @@ data class NoteDocument(
                 FORMAT_TIPTAP_V1 -> {
                     val doc = obj.optJSONObject("document")
                     val content = doc?.optJSONArray("content") ?: return empty()
-                    NoteDocument(parseTipTapArray(content).ifEmpty { listOf(NoteBlock()) })
+                    parseTipTapDocument(content, body)
                 }
                 else -> {
                     if (obj.optString("type") == "doc") {
                         val content = obj.optJSONArray("content") ?: return empty()
-                        NoteDocument(parseTipTapArray(content).ifEmpty { listOf(NoteBlock()) })
+                        parseTipTapDocument(content, body)
                     } else {
                         fromPlainText(body)
                     }
@@ -543,49 +571,86 @@ data class NoteDocument(
             )
         }
 
-        private fun parseTipTapArray(arr: JSONArray): List<NoteBlock> {
+        private fun parseTipTapDocument(content: JSONArray, rawBody: String): NoteDocument {
+            val lossless = booleanArrayOf(true)
+            val blocks = parseTipTapArray(content, lossless).ifEmpty { listOf(NoteBlock()) }
+            return if (lossless[0]) {
+                NoteDocument(blocks)
+            } else {
+                NoteDocument(
+                    blocks = blocks,
+                    isReadOnlyLegacy = true,
+                    rawLegacyJson = rawBody,
+                )
+            }
+        }
+
+        private fun parseTipTapArray(arr: JSONArray, lossless: BooleanArray): List<NoteBlock> {
             val out = mutableListOf<NoteBlock>()
             for (i in 0 until arr.length()) {
                 val node = arr.optJSONObject(i) ?: continue
                 when (node.optString("type")) {
-                    "paragraph" -> out.add(NoteBlock(BlockType.PARAGRAPH, parseTipTapInline(node.optJSONArray("content"))))
+                    "paragraph" -> out.add(NoteBlock(BlockType.PARAGRAPH, parseTipTapInline(node.optJSONArray("content"), lossless)))
                     "heading" -> out.add(
                         NoteBlock(
                             BlockType.HEADING,
-                            parseTipTapInline(node.optJSONArray("content")),
+                            parseTipTapInline(node.optJSONArray("content"), lossless),
                             headingLevel = (node.optJSONObject("attrs")?.optInt("level", 1) ?: 1).coerceIn(1, 3),
                         ),
                     )
-                    "bulletList" -> parseTipTapList(node.optJSONArray("content"), BlockType.BULLET_LIST_ITEM, out)
-                    "orderedList" -> parseTipTapList(node.optJSONArray("content"), BlockType.NUMBERED_LIST_ITEM, out)
+                    "bulletList" -> parseTipTapList(node.optJSONArray("content"), BlockType.BULLET_LIST_ITEM, out, lossless)
+                    "orderedList" -> parseTipTapList(node.optJSONArray("content"), BlockType.NUMBERED_LIST_ITEM, out, lossless)
                     "blockquote" -> {
-                        val kids = node.optJSONArray("content")?.let { parseTipTapArray(it) } ?: emptyList()
+                        val kids = node.optJSONArray("content")?.let { parseTipTapArray(it, lossless) } ?: emptyList()
                         out.add(NoteBlock(BlockType.QUOTE, children = kids))
                     }
                     "codeBlock" -> {
                         val lang = node.optJSONObject("attrs")?.optString("language", "") ?: ""
-                        val text = parseTipTapInline(node.optJSONArray("content")).joinToString("") { it.text }
+                        val text = parseTipTapInline(node.optJSONArray("content"), lossless).joinToString("") { it.text }
                         out.add(NoteBlock(BlockType.CODE_BLOCK, spans = listOf(InlineSpan(text)), language = lang))
                     }
                     "horizontalRule" -> out.add(NoteBlock(BlockType.DIVIDER))
-                    else -> node.optJSONArray("content")?.let { out.addAll(parseTipTapArray(it)) }
+                    else -> {
+                        lossless[0] = false
+                        val rawType = node.optString("type", "legacy")
+                        val nested = node.optJSONArray("content")?.let { parseTipTapArray(it, lossless) }.orEmpty()
+                        if (nested.isNotEmpty()) {
+                            out.addAll(nested)
+                        } else {
+                            out.add(
+                                NoteBlock(
+                                    type = BlockType.UNSUPPORTED,
+                                    rawBlockJson = node.toString(),
+                                    rawBlockType = rawType,
+                                ),
+                            )
+                        }
+                    }
                 }
             }
             return out
         }
 
-        private fun parseTipTapList(items: JSONArray?, type: BlockType, out: MutableList<NoteBlock>) {
+        private fun parseTipTapList(
+            items: JSONArray?,
+            type: BlockType,
+            out: MutableList<NoteBlock>,
+            lossless: BooleanArray,
+        ) {
             if (items == null) return
             for (i in 0 until items.length()) {
                 val item = items.optJSONObject(i) ?: continue
-                if (item.optString("type") != "listItem") continue
-                val blocks = item.optJSONArray("content")?.let { parseTipTapArray(it) } ?: emptyList()
+                if (item.optString("type") != "listItem") {
+                    lossless[0] = false
+                    continue
+                }
+                val blocks = item.optJSONArray("content")?.let { parseTipTapArray(it, lossless) } ?: emptyList()
                 val first = blocks.firstOrNull() ?: NoteBlock()
                 out.add(first.copy(type = type, children = blocks.drop(1)))
             }
         }
 
-        private fun parseTipTapInline(arr: JSONArray?): List<InlineSpan> {
+        private fun parseTipTapInline(arr: JSONArray?, lossless: BooleanArray): List<InlineSpan> {
             if (arr == null) return emptyList()
             val out = mutableListOf<InlineSpan>()
             for (i in 0 until arr.length()) {
@@ -595,7 +660,8 @@ data class NoteDocument(
                     continue
                 }
                 if (node.optString("type") != "text") {
-                    out.addAll(parseTipTapInline(node.optJSONArray("content")))
+                    lossless[0] = false
+                    out.addAll(parseTipTapInline(node.optJSONArray("content"), lossless))
                     continue
                 }
                 val text = node.optString("text", "")

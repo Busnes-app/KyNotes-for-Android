@@ -16,8 +16,10 @@ fun loadBrand(fileName: String): Map<String, Any> = groovy.json.JsonSlurper().pa
 ) as Map<String, Any>
 
 fun safeBrandText(value: String, label: String): String = value.also {
-    require(Regex("""[\p{L}\p{N} .,\-]+""").matches(it)) { "$label needs escaping: $it" }
+    require(Regex("""[\p{L}\p{N} .,\-\u00A0]+""").matches(it)) { "$label needs escaping: $it" }
 }
+
+fun escapeNbsp(value: String): String = value.replace("\u00A0", "\\u00A0")
 
 @Suppress("UNCHECKED_CAST")
 fun brandNative(brand: Map<String, Any>, product: String, key: String): String = safeBrandText(
@@ -50,11 +52,12 @@ fun com.android.build.api.dsl.ApplicationProductFlavor.applyBrand(profile: Strin
     val accountName = brandNative(brand, "kyidentity", "name")
     val operatorLine = brandString(brand, "operatorLine")
     val defaultThemePair = brandDefaultThemePair(brand, profile)
+    val operatorLineEscaped = escapeNbsp(operatorLine)
     buildConfigField("String", "BRAND_PROFILE", "\"$profile\"")
     buildConfigField("boolean", "DEFAULT_HOSTED", (profile == "krotri").toString())
     buildConfigField("String", "BRAND_NAME", "\"$productName\"")
     buildConfigField("String", "ACCOUNT_BRAND_NAME", "\"$accountName\"")
-    buildConfigField("String", "OPERATOR_LINE", "\"$operatorLine\"")
+    buildConfigField("String", "OPERATOR_LINE", "\"$operatorLineEscaped\"")
     buildConfigField("String", "DEFAULT_THEME_PAIR", "\"$defaultThemePair\"")
     // Krotri's legal pages, linked above the operator line; Ky builds have none.
     buildConfigField("String", "EULA_URL", if (profile == "krotri") "\"https://krotri.com/eula.html\"" else "\"\"")
@@ -63,7 +66,7 @@ fun com.android.build.api.dsl.ApplicationProductFlavor.applyBrand(profile: Strin
     // Under the phone icon: launcherLabel (Notes on Play/Krotri, KyNotes on Ky).
     resValue("string", "app_name", launcherLabel)
     resValue("string", "account_brand_name", accountName)
-    resValue("string", "operator_line", operatorLine)
+    resValue("string", "operator_line", operatorLineEscaped)
 }
 
 // Every exported component is reachable by any app on the device. The merged manifest must

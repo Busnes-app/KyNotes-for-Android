@@ -2,8 +2,8 @@
   "suite": "Ky",
   "defaultTheme": "system",
   "strings": {
-    "operatorLine": "Built on Ky Technologies.",
-    "technologyLine": "Built on Ky Technologies.",
+    "operatorLine": "Built on Ky\u00A0Technologies.",
+    "technologyLine": "Built on Ky\u00A0Technologies.",
     "encryptedMailSubject": "[Encrypted] Email Sent by KyPost"
   },
   "products": {

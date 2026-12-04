@@ -78,14 +78,16 @@ fun BlockNoteEditor(
     }
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (effectiveDoc.isCanvas) {
+        if (effectiveDoc.isReadOnly) {
             Surface(
                 color = MaterialTheme.colorScheme.primaryContainer,
                 shape = MaterialTheme.shapes.small,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = stringResource(R.string.editor_canvas_notice),
+                    text = stringResource(
+                        if (effectiveDoc.isCanvas) R.string.editor_canvas_notice else R.string.editor_legacy_notice,
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.padding(10.dp),
@@ -206,7 +208,7 @@ fun BlockNoteEditor(
             blocks = effectiveDoc.blocks,
             parentPath = emptyList(),
             depth = 0,
-            isCanvas = effectiveDoc.isCanvas,
+            isReadOnly = effectiveDoc.isReadOnly,
             activePath = activePath,
             canDelete = totalBlocks > 1,
             onFocusPath = { focusedPath = it },
@@ -221,7 +223,7 @@ private fun BlockListTree(
     blocks: List<NoteBlock>,
     parentPath: List<Int>,
     depth: Int,
-    isCanvas: Boolean,
+    isReadOnly: Boolean,
     activePath: List<Int>,
     canDelete: Boolean,
     onFocusPath: (List<Int>) -> Unit,
@@ -237,7 +239,7 @@ private fun BlockListTree(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 HorizontalDivider(modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.outline)
-                if (!isCanvas && canDelete) {
+                if (!isReadOnly && canDelete) {
                     IconButton(onClick = { onRemoveBlock(path) }) {
                         Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.editor_remove_block))
                     }
@@ -275,7 +277,7 @@ private fun BlockListTree(
                     )
                     BlockType.CHECK_LIST_ITEM -> Checkbox(
                         checked = block.checked,
-                        enabled = !isCanvas,
+                        enabled = !isReadOnly,
                         onCheckedChange = { checked ->
                             onFocusPath(path)
                             onUpdateBlock(path) { it.copy(checked = checked) }
@@ -292,11 +294,11 @@ private fun BlockListTree(
                 BasicTextField(
                     value = block.plainText,
                     onValueChange = { text ->
-                        if (isCanvas) return@BasicTextField
+                        if (isReadOnly) return@BasicTextField
                         onFocusPath(path)
                         onUpdateBlock(path) { it.applyPlainTextEdit(text) }
                     },
-                    readOnly = isCanvas,
+                    readOnly = isReadOnly,
                     textStyle = baseStyle.copy(color = MaterialTheme.colorScheme.onSurface),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     modifier = Modifier
@@ -307,7 +309,7 @@ private fun BlockListTree(
                         },
                 )
 
-                if (!isCanvas && canDelete && path == activePath) {
+                if (!isReadOnly && canDelete && path == activePath) {
                     IconButton(onClick = { onRemoveBlock(path) }) {
                         Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.editor_remove_block))
                     }
@@ -320,7 +322,7 @@ private fun BlockListTree(
                 blocks = block.children,
                 parentPath = path,
                 depth = depth + 1,
-                isCanvas = isCanvas,
+                isReadOnly = isReadOnly,
                 activePath = activePath,
                 canDelete = canDelete,
                 onFocusPath = onFocusPath,

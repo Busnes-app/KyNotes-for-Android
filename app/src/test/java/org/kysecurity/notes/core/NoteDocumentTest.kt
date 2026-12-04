@@ -311,4 +311,40 @@ class NoteDocumentTest {
         assertEquals("right", headProps.getString("textAlignment"))
         assertEquals(true, headProps.getBoolean("isToggleable"))
     }
+
+    @Test
+    fun legacyTipTapWithUnsupportedLeafNodeOpensReadOnlyAndPreservesRawJson() {
+        val raw = """{"format":"kynotes.tiptap.v1","document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Caption"}]},{"type":"image","attrs":{"src":"https://cdn.example/scan.png","alt":"Receipt"}}]}}"""
+        val parsed = NoteDocument.parse(raw)
+        assertTrue(parsed.isReadOnlyLegacy)
+        assertTrue(parsed.isReadOnly)
+        assertEquals(raw, parsed.toWireJson())
+        assertTrue(parsed.toPlainText().contains("Caption"))
+    }
+
+    @Test
+    fun pageDraftsAfterFlushedAdvancesBaseVersionWhilePreservingNewerEdits() {
+        val key = DraftKey("cnt_00000000000000000000000001", "obj_00000000000000000000000001")
+        val otherKey = DraftKey("cnt_00000000000000000000000001", "obj_00000000000000000000000002")
+        val newerDraft = PageDraft(
+            title = "Edited after offline save",
+            document = NoteDocument.fromPlainText("Post-offline body"),
+            baseVersion = 1L,
+            revision = 3L,
+        )
+        val unrelatedDraft = PageDraft(
+            title = "Other page",
+            document = NoteDocument.fromPlainText("Unrelated"),
+            baseVersion = 5L,
+            revision = 1L,
+        )
+        val updated = PageDrafts.afterFlushed(
+            drafts = mapOf(key to newerDraft, otherKey to unrelatedDraft),
+            flushedVersions = mapOf(key to 2L),
+        )
+        assertEquals(2L, updated[key]?.baseVersion)
+        assertEquals("Edited after offline save", updated[key]?.title)
+        assertEquals("Post-offline body", updated[key]?.document?.toPlainText())
+        assertEquals(5L, updated[otherKey]?.baseVersion)
+    }
 }
