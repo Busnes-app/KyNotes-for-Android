@@ -465,4 +465,67 @@ class WorkspaceCacheSecurityTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun malformedSnapshotPreservesPendingEditsAndCorruptCacheReturnsUnreadable() {
+        val root = Files.createTempDirectory("kynotes-cache-strict-test").toFile()
+        val cacheDir = File(root, "kynotes_cache").apply { mkdirs() }
+        val keyBytes = ByteArray(32) { (it * 17 + 3).toByte() }
+        val secretKey = SecretKeySpec(keyBytes, "AES")
+        val rng = SecureRandom()
+        var lastAad = ByteArray(0)
+        fun seal(pt: ByteArray, aad: ByteArray): ByteArray {
+            lastAad = aad.copyOf()
+            val iv = ByteArray(12).also { rng.nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+            cipher.updateAAD(aad)
+            return iv + cipher.doFinal(pt)
+        }
+        fun open(sealed: ByteArray, aad: ByteArray): ByteArray {
+            val iv = sealed.copyOfRange(0, 12)
+            val ct = sealed.copyOfRange(12, sealed.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+            cipher.updateAAD(aad)
+            return cipher.doFinal(ct)
+        }
+        val cache = EncryptedNoteCache(
+            dir = cacheDir,
+            legacyFile = null,
+            sealBytes = ::seal,
+            openBytes = ::open,
+        )
+        try {
+            val origin = "https://notes.example.com"
+            val userId = "usr_01h0000000000000000000097"
+
+            // 1. Missing file -> CacheLoadResult.Absent
+            assertTrue(cache.loadStrict(origin, userId) is CacheLoadResult.Absent)
+
+            // 2. Snapshot missing required `notebook` field alongside valid pendingEdits ->
+            //    must skip the malformed snapshot and recover the pending edit instead of returning null.
+            cache.save(origin, userId, sampleWorkspace("Valid first"))
+            val sealedFile = cacheDir.listFiles()!!.single { it.name.endsWith(".sealed") }
+            val json = org.json.JSONObject(String(open(sealedFile.readBytes(), lastAad), java.nio.charset.StandardCharsets.UTF_8))
+            json.getJSONArray("snapshots").put(org.json.JSONObject().put("groups", org.json.JSONArray()))
+            sealedFile.writeBytes(seal(json.toString().toByteArray(java.nio.charset.StandardCharsets.UTF_8), lastAad))
+
+            val partial = cache.loadStrict(origin, userId)
+            assertTrue("Malformed snapshot entry must not drop valid pending edits", partial is CacheLoadResult.Loaded)
+            val loaded = (partial as CacheLoadResult.Loaded).workspace
+            assertEquals(1, loaded.snapshots.size)
+            assertEquals(1, loaded.pendingEdits.size)
+
+            // 3. Tampered/corrupt ciphertext on disk -> CacheLoadResult.Unreadable (distinct from Absent)
+            sealedFile.writeBytes(ByteArray(32) { 0x5A })
+            assertTrue(
+                "Corrupt existing cache must return Unreadable so callers never overwrite queued edits",
+                cache.loadStrict(origin, userId) is CacheLoadResult.Unreadable,
+            )
+            assertNull(cache.load(origin, userId))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

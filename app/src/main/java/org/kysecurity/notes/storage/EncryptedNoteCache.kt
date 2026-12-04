@@ -35,6 +35,12 @@ data class CachedWorkspace(
     val pendingCopyUploads: List<PendingCopyUpload> = emptyList(),
 )
 
+sealed interface CacheLoadResult {
+    data object Absent : CacheLoadResult
+    data class Loaded(val workspace: CachedWorkspace) : CacheLoadResult
+    data class Unreadable(val cause: Exception) : CacheLoadResult
+}
+
 /**
  * Offline notebook cache sealed at rest under a dedicated Android Keystore AES-256-GCM key
  * (StrongBox when available), AAD- and path-bound to `(origin, userId)`. Plaintext notes never
@@ -61,11 +67,21 @@ class EncryptedNoteCache internal constructor(
     )
 
     @Synchronized
-    fun load(origin: String, userId: String): CachedWorkspace? {
+    fun load(origin: String, userId: String): CachedWorkspace? =
+        (loadStrict(origin, userId) as? CacheLoadResult.Loaded)?.workspace
+
+    /**
+     * Loads the sealed workspace cache while distinguishing an absent cache file from an existing
+     * file that failed decryption, authentication, or outer JSON decoding. Individual malformed
+     * snapshot entries are skipped so valid queued offline edits and recovery records remain
+     * recoverable instead of being lost.
+     */
+    @Synchronized
+    fun loadStrict(origin: String, userId: String): CacheLoadResult {
         val normOrigin = normalizeOrigin(origin)
-        if (normOrigin.isEmpty() || userId.isBlank()) return null
+        if (normOrigin.isEmpty() || userId.isBlank()) return CacheLoadResult.Absent
         val file = fileFor(normOrigin, userId)
-        if (!file.exists()) return null
+        if (!file.exists()) return CacheLoadResult.Absent
         return try {
             val raw = openBytes(file.readBytes(), aadFor(normOrigin, userId))
             val json = try {
@@ -73,25 +89,33 @@ class EncryptedNoteCache internal constructor(
             } finally {
                 raw.fill(0)
             }
-            if (json.optString("origin") != normOrigin || json.optString("userId") != userId) return null
+            if (json.optString("origin") != normOrigin || json.optString("userId") != userId) {
+                return CacheLoadResult.Unreadable(
+                    IllegalStateException("Cached workspace origin/user scope mismatch"),
+                )
+            }
             val snapshots = parseSnapshots(json.optJSONArray("snapshots") ?: JSONArray())
-            val trust = parseTrust(json.optJSONObject("trust") ?: JSONObject(), userId)
+            val trust = runCatching {
+                parseTrust(json.optJSONObject("trust") ?: JSONObject(), userId)
+            }.getOrDefault(TrustState())
             val pending = parsePending(json.optJSONArray("pendingEdits") ?: JSONArray())
             val rejected = parseRejected(json.optJSONArray("rejectedEdits") ?: JSONArray())
             val pendingResolutionsArr = json.optJSONArray("pendingConflictResolutions") ?: JSONArray()
             val pendingResolutions = (0 until pendingResolutionsArr.length())
                 .mapNotNull { i -> pendingResolutionsArr.optString(i, "").ifBlank { null } }
             val pendingCopyUploads = parsePendingCopyUploads(json.optJSONArray("pendingCopyUploads") ?: JSONArray())
-            CachedWorkspace(
-                snapshots = snapshots,
-                trust = trust,
-                pendingEdits = pending,
-                rejectedEdits = rejected,
-                pendingConflictResolutions = pendingResolutions,
-                pendingCopyUploads = pendingCopyUploads,
+            CacheLoadResult.Loaded(
+                CachedWorkspace(
+                    snapshots = snapshots,
+                    trust = trust,
+                    pendingEdits = pending,
+                    rejectedEdits = rejected,
+                    pendingConflictResolutions = pendingResolutions,
+                    pendingCopyUploads = pendingCopyUploads,
+                ),
             )
-        } catch (_: Exception) {
-            null
+        } catch (e: Exception) {
+            CacheLoadResult.Unreadable(e)
         }
     }
 
@@ -329,74 +353,80 @@ class EncryptedNoteCache internal constructor(
         }
     }
 
-    private fun parseSnapshots(arr: JSONArray): List<NotebookSnapshot> = (0 until arr.length()).map { i ->
-        val obj = arr.getJSONObject(i)
-        val nb = obj.getJSONObject("notebook")
-        val groupsArr = obj.optJSONArray("groups") ?: JSONArray()
-        val sectionsArr = obj.optJSONArray("sections") ?: JSONArray()
-        val pagesArr = obj.optJSONArray("pages") ?: JSONArray()
-        NotebookSnapshot(
-            notebook = NotebookSummary(
-                id = nb.getString("id"),
-                kind = nb.optString("kind", "workbook"),
-                name = nb.optString("name", "Untitled notebook"),
-                keyGeneration = nb.optLong("keyGeneration", 1),
-                sharedGeneration = nb.optLong("sharedGeneration", 0),
-                metaVersion = nb.optLong("metaVersion", 0),
-                changeSeq = nb.optLong("changeSeq", 0),
-                migratedV2 = nb.optBoolean("migratedV2", false),
-            ),
-            groups = (0 until groupsArr.length()).map { gi ->
-                val g = groupsArr.getJSONObject(gi)
-                SectionGroup(
-                    id = g.getString("id"),
-                    title = g.optString("title", "Untitled group"),
-                    color = g.optString("color", "blue"),
-                    order = g.optString("order", "").ifBlank { null },
-                    group = g.optString("group", "").ifBlank { null },
-                    version = g.optLong("version", 1),
-                )
-            },
-            sections = (0 until sectionsArr.length()).map { si ->
-                val s = sectionsArr.getJSONObject(si)
-                Section(
-                    id = s.getString("id"),
-                    title = s.optString("title", "Untitled section"),
-                    color = s.optString("color", "blue"),
-                    order = s.optString("order", "").ifBlank { null },
-                    group = s.optString("group", "").ifBlank { null },
-                    version = s.optLong("version", 1),
-                )
-            },
-            pages = (0 until pagesArr.length()).map { pi ->
-                val p = pagesArr.getJSONObject(pi)
-                val legacyObj = p.optJSONObject("legacy")
-                val legacyMap = if (legacyObj != null && legacyObj.length() > 0) {
-                    LinkedHashMap<String, String>().apply {
-                        val keys = legacyObj.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            val v = legacyObj.optString(k, "")
-                            if (v.isNotEmpty()) put(k, v)
-                        }
-                    }.takeIf { it.isNotEmpty() }
-                } else {
-                    null
-                }
-                NotePage(
-                    id = p.getString("id"),
-                    title = p.optString("title", ""),
-                    body = p.optString("body", ""),
-                    section = p.optString("section", "").ifBlank { null },
-                    order = p.optString("order", "").ifBlank { null },
-                    level = p.optInt("level", 0),
-                    version = p.optLong("version", 1),
-                    savedAt = p.optString("savedAt", ""),
-                    legacy = legacyMap,
-                )
-            },
-            unreadableCount = obj.optInt("unreadableCount", 0),
-        )
+    private fun parseSnapshots(arr: JSONArray): List<NotebookSnapshot> = (0 until arr.length()).mapNotNull { i ->
+        runCatching {
+            val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+            val nb = obj.optJSONObject("notebook") ?: return@mapNotNull null
+            val nbId = nb.optString("id", "").ifBlank { return@mapNotNull null }
+            val groupsArr = obj.optJSONArray("groups") ?: JSONArray()
+            val sectionsArr = obj.optJSONArray("sections") ?: JSONArray()
+            val pagesArr = obj.optJSONArray("pages") ?: JSONArray()
+            NotebookSnapshot(
+                notebook = NotebookSummary(
+                    id = nbId,
+                    kind = nb.optString("kind", "workbook"),
+                    name = nb.optString("name", "Untitled notebook"),
+                    keyGeneration = nb.optLong("keyGeneration", 1),
+                    sharedGeneration = nb.optLong("sharedGeneration", 0),
+                    metaVersion = nb.optLong("metaVersion", 0),
+                    changeSeq = nb.optLong("changeSeq", 0),
+                    migratedV2 = nb.optBoolean("migratedV2", false),
+                ),
+                groups = (0 until groupsArr.length()).mapNotNull { gi ->
+                    val g = groupsArr.optJSONObject(gi) ?: return@mapNotNull null
+                    val gId = g.optString("id", "").ifBlank { return@mapNotNull null }
+                    SectionGroup(
+                        id = gId,
+                        title = g.optString("title", "Untitled group"),
+                        color = g.optString("color", "blue"),
+                        order = g.optString("order", "").ifBlank { null },
+                        group = g.optString("group", "").ifBlank { null },
+                        version = g.optLong("version", 1),
+                    )
+                },
+                sections = (0 until sectionsArr.length()).mapNotNull { si ->
+                    val s = sectionsArr.optJSONObject(si) ?: return@mapNotNull null
+                    val sId = s.optString("id", "").ifBlank { return@mapNotNull null }
+                    Section(
+                        id = sId,
+                        title = s.optString("title", "Untitled section"),
+                        color = s.optString("color", "blue"),
+                        order = s.optString("order", "").ifBlank { null },
+                        group = s.optString("group", "").ifBlank { null },
+                        version = s.optLong("version", 1),
+                    )
+                },
+                pages = (0 until pagesArr.length()).mapNotNull { pi ->
+                    val p = pagesArr.optJSONObject(pi) ?: return@mapNotNull null
+                    val pId = p.optString("id", "").ifBlank { return@mapNotNull null }
+                    val legacyObj = p.optJSONObject("legacy")
+                    val legacyMap = if (legacyObj != null && legacyObj.length() > 0) {
+                        LinkedHashMap<String, String>().apply {
+                            val keys = legacyObj.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                val v = legacyObj.optString(k, "")
+                                if (v.isNotEmpty()) put(k, v)
+                            }
+                        }.takeIf { it.isNotEmpty() }
+                    } else {
+                        null
+                    }
+                    NotePage(
+                        id = pId,
+                        title = p.optString("title", ""),
+                        body = p.optString("body", ""),
+                        section = p.optString("section", "").ifBlank { null },
+                        order = p.optString("order", "").ifBlank { null },
+                        level = p.optInt("level", 0),
+                        version = p.optLong("version", 1),
+                        savedAt = p.optString("savedAt", ""),
+                        legacy = legacyMap,
+                    )
+                },
+                unreadableCount = obj.optInt("unreadableCount", 0),
+            )
+        }.getOrNull()
     }
 
     private fun serializeTrust(trust: TrustState): JSONObject = JSONObject(TrustStateCodec.serialize(trust))

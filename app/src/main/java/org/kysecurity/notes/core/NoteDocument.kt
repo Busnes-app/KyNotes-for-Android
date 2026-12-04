@@ -290,19 +290,20 @@ data class NoteDocument(
     }
 
     fun toPlainText(): String {
-        val sb = StringBuilder()
+        val lines = mutableListOf<String>()
         fun walk(list: List<NoteBlock>) {
             for (b in list) {
-                val t = b.plainText
-                if (t.isNotEmpty()) {
-                    if (sb.isNotEmpty()) sb.append('\n')
-                    sb.append(t)
+                if (b.type != BlockType.DIVIDER) {
+                    val t = b.plainText
+                    if (b.type != BlockType.UNSUPPORTED || t.isNotEmpty()) {
+                        lines.add(t)
+                    }
                 }
                 if (b.children.isNotEmpty()) walk(b.children)
             }
         }
         walk(blocks)
-        return sb.toString()
+        return lines.joinToString("\n")
     }
 
     fun blockAt(path: List<Int>): NoteBlock? {
