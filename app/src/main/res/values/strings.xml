@@ -7,8 +7,9 @@
     <string name="signin_enter_pair_link">Enter a pairing link</string>
     <string name="signin_pair_instead">Pair this device with a QR code or link</string>
     <string name="signin_back_to_signin">Back to sign in</string>
-    <string name="signin_eula">EULA</string>
-    <string name="signin_privacy_policy">Privacy Policy</string>
+    <string name="legal_eula">EULA</string>
+    <string name="legal_privacy">Privacy Policy</string>
+    <string name="legal_no_browser">No browser is installed to open that page.</string>
     <string name="signin_server_label">Server URL</string>
     <string name="signin_server_placeholder">https://notes.example.com</string>
     <string name="signin_email_label">Email or username</string>

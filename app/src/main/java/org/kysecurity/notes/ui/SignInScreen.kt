@@ -2,22 +2,16 @@ package org.kysecurity.notes.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -42,17 +36,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -61,35 +48,6 @@ import org.kysecurity.notes.R
 import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.PairUri
 import org.kysecurity.notes.core.SignInRouteKind
-import java.util.concurrent.atomic.AtomicReference
-
-private const val KROTRI_EULA_URL = "https://krotri.com/eula.html"
-private const val KROTRI_PRIVACY_URL = "https://krotri.com/privacy.html"
-
-internal data class SignInLayoutSnapshot(
-    val hasServerAddressField: Boolean = false,
-    val operatorLineText: String? = null,
-    val operatorLineCount: Int = 0,
-    val operatorOverflowWidth: Boolean = false,
-    val operatorOverflowHeight: Boolean = false,
-    val operatorVisualOverflow: Boolean = false,
-    val operatorBounds: Rect? = null,
-    val eulaBounds: Rect? = null,
-    val privacyBounds: Rect? = null,
-    val headlineBounds: Rect? = null,
-)
-
-internal object SignInLayoutMetrics {
-    private val ref = AtomicReference(SignInLayoutSnapshot())
-
-    fun clear() = ref.set(SignInLayoutSnapshot())
-
-    fun update(transform: (SignInLayoutSnapshot) -> SignInLayoutSnapshot) {
-        ref.updateAndGet(transform)
-    }
-
-    fun snapshot(): SignInLayoutSnapshot = ref.get()
-}
 
 @Composable
 fun SignInScreen(
@@ -118,6 +76,7 @@ fun SignInScreen(
     val busy = localBusy || signInBusy
     val errorMessage = localError ?: signInError
     val noBrowserError = stringResource(R.string.signin_no_browser)
+    val noBrowserForPage = stringResource(R.string.legal_no_browser)
     val scope = rememberCoroutineScope()
 
     fun clearErrors() {
@@ -131,22 +90,15 @@ fun SignInScreen(
         onClearScannedPairUri()
     }
 
-    SignInLayoutMetrics.update {
-        it.copy(hasServerAddressField = !isHostedKrotri && !showPairStep)
-    }
-
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets.safeDrawing,
         bottomBar = {
-            SignInFooter(
-                showLegalLinks = isHostedKrotri,
-                onOpenBrowserUrl = { url ->
-                    if (!onOpenBrowserUrl(url)) {
-                        localError = noBrowserError
-                    }
-                },
-            )
+            LegalFooter { url ->
+                if (!onOpenBrowserUrl(url)) {
+                    localError = noBrowserForPage
+                }
+            }
         },
     ) { innerPadding ->
         Column(
@@ -165,9 +117,6 @@ fun SignInScreen(
                     text = BuildConfig.BRAND_NAME,
                     style = MaterialTheme.typography.headlineMedium,
                     color = MaterialTheme.colorScheme.onBackground,
-                    modifier = Modifier.onGloballyPositioned { coords ->
-                        SignInLayoutMetrics.update { it.copy(headlineBounds = coords.boundsInWindow()) }
-                    },
                 )
                 Text(
                     text = stringResource(R.string.signin_tagline),
@@ -476,97 +425,5 @@ fun SignInScreen(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun SignInFooter(
-    showLegalLinks: Boolean,
-    onOpenBrowserUrl: (String) -> Unit,
-) {
-    val density = LocalDensity.current
-    // Convert dp floor to sp so the single-line operator notice still scales down cleanly even at
-    // 2.0x system font scale on narrow phones without ever wrapping or clipping.
-    val minOperatorFontSize = with(density) { 6.dp.toSp() }
-    val maxOperatorFontSize = with(density) { 12.dp.toSp() }
-    val stepOperatorFontSize = with(density) { 0.25.dp.toSp() }
-    val operatorText = BuildConfig.OPERATOR_LINE
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        if (showLegalLinks) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(
-                    onClick = { onOpenBrowserUrl(KROTRI_EULA_URL) },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.onGloballyPositioned { coords ->
-                        SignInLayoutMetrics.update { it.copy(eulaBounds = coords.boundsInWindow()) }
-                    },
-                ) {
-                    Text(
-                        text = stringResource(R.string.signin_eula),
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                }
-                Text(
-                    text = "·",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                TextButton(
-                    onClick = { onOpenBrowserUrl(KROTRI_PRIVACY_URL) },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.onGloballyPositioned { coords ->
-                        SignInLayoutMetrics.update { it.copy(privacyBounds = coords.boundsInWindow()) }
-                    },
-                ) {
-                    Text(
-                        text = stringResource(R.string.signin_privacy_policy),
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                }
-            }
-        }
-
-        BasicText(
-            text = operatorText,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Clip,
-            autoSize = TextAutoSize.StepBased(
-                minFontSize = minOperatorFontSize,
-                maxFontSize = maxOperatorFontSize,
-                stepSize = stepOperatorFontSize,
-            ),
-            style = MaterialTheme.typography.bodySmall.copy(
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            ),
-            onTextLayout = { layout ->
-                SignInLayoutMetrics.update {
-                    it.copy(
-                        operatorLineText = operatorText,
-                        operatorLineCount = layout.lineCount,
-                        operatorOverflowWidth = layout.didOverflowWidth,
-                        operatorOverflowHeight = layout.didOverflowHeight,
-                        operatorVisualOverflow = layout.hasVisualOverflow,
-                    )
-                }
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .onGloballyPositioned { coords ->
-                    SignInLayoutMetrics.update { it.copy(operatorBounds = coords.boundsInWindow()) }
-                },
-        )
     }
 }
