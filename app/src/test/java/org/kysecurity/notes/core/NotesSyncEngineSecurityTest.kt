@@ -3113,4 +3113,517 @@ class NotesSyncEngineSecurityTest {
         assertTrue(persistedQueue.isEmpty())
         assertTrue(persistedCopyUploads.isEmpty())
     }
+
+    @Test
+    fun recoveryCopyCheckpointFailurePreservesRetryRecordAtomically() {
+        val orgId = "org_test_atomic_ckpt"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val deletedPageId = Ids.mint("obj", rng)
+        val conflictPageId = Ids.mint("obj", rng)
+        val conflictId = "cnf_00000000000000000000000091"
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val keyGen1 = ByteArray(32).also { rng.nextBytes(it) }
+        val envGen1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyGen1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        val serverPageCt = NoteCrypto.sealContent(
+            keyGen1,
+            containerId,
+            conflictPageId,
+            ContentKind.OBJECT,
+            PayloadCodec.serialize(
+                ObjectPayload.Page(
+                    title = "Server v2",
+                    body = NoteDocument.fromPlainText("Server body").toWireJson(),
+                    section = null,
+                    order = "a1",
+                    level = 0,
+                    legacy = null,
+                ),
+            ).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+        val conflictPayload = ObjectPayload.Page(
+            title = "Local edit atomic",
+            body = NoteDocument.fromPlainText("Atomic conflict body").toWireJson(),
+            section = null,
+            order = "a1",
+            level = 0,
+            legacy = null,
+        )
+        val conflictCt = NoteCrypto.sealContent(
+            keyGen1,
+            containerId,
+            conflictPageId,
+            ContentKind.OBJECT,
+            PayloadCodec.serialize(conflictPayload).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+
+        var createObjectCalls = 0
+        val copyPutAttempts = mutableListOf<Pair<String, String>>()
+        val committedByIdem = LinkedHashMap<String, Pair<String, Long>>()
+        var conflictResolved = false
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            when {
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> {
+                    val b = JSONArray()
+                        .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envGen1)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path == "/api/v1/objects/$deletedPageId" -> {
+                    val b = """{"error":"deleted"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(404, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path == "/api/v1/objects/$conflictPageId" -> {
+                    val b = """{"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(409, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/objects/$conflictPageId" -> {
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    ex.responseHeaders.add("X-Kynotes-Version", "2")
+                    ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
+                    ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-03T00:00:00Z")
+                    ex.sendResponseHeaders(200, serverPageCt.size.toLong())
+                    ex.responseBody.use { it.write(serverPageCt) }
+                }
+                method == "GET" && path == "/api/v1/objects/$conflictPageId/conflicts" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", conflictId)
+                            .put("baseVersion", 1L)
+                            .put("currentVersion", 2L)
+                            .put("keyGeneration", 1L)
+                            .put("createdAt", "2026-12-03T00:00:01Z")
+                            .put("resolved", conflictResolved),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/conflicts/$conflictId" -> {
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    ex.sendResponseHeaders(200, conflictCt.size.toLong())
+                    ex.responseBody.use { it.write(conflictCt) }
+                }
+                method == "POST" && path == "/api/v1/conflicts/$conflictId/resolve" -> {
+                    conflictResolved = true
+                    val b = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path == "/api/v1/containers/$containerId/objects" -> {
+                    createObjectCalls++
+                    val newId = "obj_${"%026d".format(600 + createObjectCalls)}"
+                    val b = JSONObject().put("id", newId).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(201, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path.startsWith("/api/v1/objects/obj_") -> {
+                    val oid = path.removePrefix("/api/v1/objects/")
+                    val idemKey = ex.requestHeaders.getFirst("Idempotency-Key") ?: ""
+                    ex.requestBody.readBytes()
+                    copyPutAttempts.add(oid to idemKey)
+                    committedByIdem.putIfAbsent(idemKey, oid to 1L)
+                    val b = """{"version":1,"commitReceipt":"rec-$oid"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                else -> {
+                    val b = "[]".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+            }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+
+        // Part A: Deleted-page recovery fails on the 2nd checkpoint (completion); retry record must stay persisted.
+        var persistedQueue = listOf(
+            PendingEdit(
+                containerId = containerId,
+                objectId = deletedPageId,
+                payload = ObjectPayload.Page(
+                    title = "Atomic deleted recovery",
+                    body = NoteDocument.fromPlainText("Should not duplicate on checkpoint failure").toWireJson(),
+                    section = null,
+                    order = "a0",
+                    level = 0,
+                    legacy = null,
+                ),
+                baseVersion = 1L,
+                idempotencyKey = "idem-atomic-del",
+            ),
+        )
+        var persistedUploads = emptyList<PendingCopyUpload>()
+        var checkpoints = 0
+
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingEdits(persistedQueue)
+            engine.loadPendingCopyUploads(persistedUploads)
+            var failedCheckpoint = false
+            try {
+                engine.flushPendingEditsDetailed(creds) {
+                    checkpoints++
+                    if (checkpoints == 2) {
+                        throw java.io.IOException("simulated cache write failure")
+                    }
+                    persistedQueue = engine.pendingEditsSnapshot()
+                    persistedUploads = engine.pendingCopyUploadsSnapshot()
+                }
+            } catch (_: java.io.IOException) {
+                failedCheckpoint = true
+            }
+            assertTrue("Completion checkpoint failure should propagate", failedCheckpoint)
+            assertEquals("In-memory engine must restore retry record on checkpoint failure", 1, engine.pendingCopyUploadsSnapshot().size)
+            assertEquals("In-memory engine must restore pending edit on checkpoint failure", 1, engine.pendingEditsSnapshot().size)
+        }
+        assertEquals("Exactly 1 pre-upload checkpoint before completion checkpoint failed", 2, checkpoints)
+        assertEquals("Disk must still hold the retryable edit", 1, persistedQueue.size)
+        assertEquals("Disk must still hold the allocated copy retry record", 1, persistedUploads.size)
+
+        // Fresh engine restarts from disk -> reuses exact objectId & idempotencyKey without allocating a duplicate.
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingEdits(persistedQueue)
+            engine.loadPendingCopyUploads(persistedUploads)
+            val flush = engine.flushPendingEditsDetailed(creds) {
+                persistedQueue = engine.pendingEditsSnapshot()
+                persistedUploads = engine.pendingCopyUploadsSnapshot()
+            }
+            assertEquals(1, flush.rejectedEdits.size)
+        }
+        assertEquals(1, createObjectCalls)
+        assertEquals(copyPutAttempts[0], copyPutAttempts[1])
+        assertTrue(persistedQueue.isEmpty())
+        assertTrue(persistedUploads.isEmpty())
+
+        // Part B: Conflict-copy recovery fails on the 3rd checkpoint (1=savePage pre-recovery, 2=pre-upload alloc, 3=completion);
+        // retry record must stay persisted atomically alongside the unresolved conflict.
+        persistedQueue = listOf(
+            PendingEdit(
+                containerId = containerId,
+                objectId = conflictPageId,
+                payload = conflictPayload,
+                baseVersion = 1L,
+                idempotencyKey = "idem-atomic-cnf",
+            ),
+        )
+        var persistedResolutions = emptyList<String>()
+        checkpoints = 0
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingEdits(persistedQueue)
+            engine.loadPendingCopyUploads(persistedUploads)
+            engine.loadPendingConflictResolutions(persistedResolutions)
+            var failedCheckpoint = false
+            try {
+                engine.flushPendingEditsDetailed(creds) {
+                    checkpoints++
+                    if (checkpoints == 3) {
+                        throw java.io.IOException("simulated cache write failure")
+                    }
+                    persistedQueue = engine.pendingEditsSnapshot()
+                    persistedUploads = engine.pendingCopyUploadsSnapshot()
+                    persistedResolutions = engine.pendingConflictResolutionsSnapshot()
+                }
+            } catch (_: java.io.IOException) {
+                failedCheckpoint = true
+            }
+            assertTrue(failedCheckpoint)
+            assertEquals(1, engine.pendingCopyUploadsSnapshot().size)
+            assertTrue(engine.pendingConflictResolutionsSnapshot().isEmpty())
+        }
+        assertEquals(3, checkpoints)
+        assertEquals(1, persistedUploads.size)
+        assertTrue(persistedResolutions.isEmpty())
+        assertTrue(!conflictResolved)
+
+        // Restart from disk -> reuses exact objectId & idempotencyKey and resolves conflict cleanly.
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingEdits(persistedQueue)
+            engine.loadPendingCopyUploads(persistedUploads)
+            engine.loadPendingConflictResolutions(persistedResolutions)
+            val flush = engine.flushPendingEditsDetailed(creds) {
+                persistedQueue = engine.pendingEditsSnapshot()
+                persistedUploads = engine.pendingCopyUploadsSnapshot()
+                persistedResolutions = engine.pendingConflictResolutionsSnapshot()
+            }
+            assertEquals(1, flush.flushedCount)
+        }
+        assertEquals(2, createObjectCalls)
+        assertEquals(copyPutAttempts[2], copyPutAttempts[3])
+        assertTrue(conflictResolved)
+        assertTrue(persistedQueue.isEmpty())
+        assertTrue(persistedUploads.isEmpty())
+        assertTrue(persistedResolutions.isEmpty())
+    }
+
+    @Test
+    fun recoveryCopyConflictVerifiesRemoteContentOrAllocatesFreshCopy() {
+        val orgId = "org_test_copy_conflict"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val deletedPageMatchId = Ids.mint("obj", rng)
+        val deletedPageOverwrittenId = Ids.mint("obj", rng)
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val keyGen1 = ByteArray(32).also { rng.nextBytes(it) }
+        val envGen1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyGen1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+
+        val existingMatchObjId = "obj_00000000000000000000000701"
+        val existingOverwrittenObjId = "obj_00000000000000000000000702"
+        val freshAllocatedObjId = "obj_00000000000000000000000703"
+
+        val matchPayload = ObjectPayload.Page(
+            title = "Matched page",
+            body = NoteDocument.fromPlainText("Exact recovered content").toWireJson(),
+            section = null,
+            order = "a0",
+            level = 0,
+            legacy = null,
+        )
+        val matchRecoveredPayload = matchPayload.copy(title = "Matched page (recovered copy)")
+        val matchRemoteCt = NoteCrypto.sealContent(
+            keyGen1,
+            containerId,
+            existingMatchObjId,
+            ContentKind.OBJECT,
+            PayloadCodec.serialize(matchRecoveredPayload).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+
+        val overwrittenPayload = ObjectPayload.Page(
+            title = "User local content",
+            body = NoteDocument.fromPlainText("Must not be silently dropped").toWireJson(),
+            section = null,
+            order = "a1",
+            level = 0,
+            legacy = null,
+        )
+        val differentRemoteCt = NoteCrypto.sealContent(
+            keyGen1,
+            containerId,
+            existingOverwrittenObjId,
+            ContentKind.OBJECT,
+            PayloadCodec.serialize(
+                ObjectPayload.Page(
+                    title = "Another client overwrote this copy",
+                    body = NoteDocument.fromPlainText("Completely different text").toWireJson(),
+                    section = null,
+                    order = "a1",
+                    level = 0,
+                    legacy = null,
+                ),
+            ).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+
+        var createObjectCalls = 0
+        val storedObjects = LinkedHashMap<String, ByteArray>()
+        storedObjects[existingMatchObjId] = matchRemoteCt
+        storedObjects[existingOverwrittenObjId] = differentRemoteCt
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            when {
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> {
+                    val b = JSONArray()
+                        .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envGen1)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && (path == "/api/v1/objects/$deletedPageMatchId" || path == "/api/v1/objects/$deletedPageOverwrittenId") -> {
+                    val b = """{"error":"deleted"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(404, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path == "/api/v1/containers/$containerId/objects" -> {
+                    createObjectCalls++
+                    val b = JSONObject().put("id", freshAllocatedObjId).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(201, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && (path == "/api/v1/objects/$existingMatchObjId" || path == "/api/v1/objects/$existingOverwrittenObjId") -> {
+                    // Simulate expired server idempotency record -> 409 Conflict on baseVersion=0.
+                    ex.requestBody.readBytes()
+                    val b = """{"conflictId":"cnf_00000000000000000000000777","currentVersion":2}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(409, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path == "/api/v1/objects/$freshAllocatedObjId" -> {
+                    storedObjects[freshAllocatedObjId] = ex.requestBody.readBytes()
+                    val b = """{"version":1,"commitReceipt":"rec-fresh"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path.startsWith("/api/v1/objects/") -> {
+                    val oid = path.removePrefix("/api/v1/objects/")
+                    val ct = storedObjects[oid]
+                    if (ct != null) {
+                        ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                        ex.responseHeaders.add("X-Kynotes-Version", "2")
+                        ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
+                        ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-03T00:00:00Z")
+                        ex.sendResponseHeaders(200, ct.size.toLong())
+                        ex.responseBody.use { it.write(ct) }
+                    } else {
+                        val b = """{"error":"not found"}""".toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(404, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                }
+                else -> {
+                    val b = "[]".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+            }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+
+        // Case A: Conflict on pre-allocated copy whose remote content matches -> verified, no duplicate allocated.
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingEdits(
+                listOf(
+                    PendingEdit(
+                        containerId = containerId,
+                        objectId = deletedPageMatchId,
+                        payload = matchPayload,
+                        baseVersion = 1L,
+                        idempotencyKey = "idem-match",
+                    ),
+                ),
+            )
+            engine.loadPendingCopyUploads(
+                listOf(
+                    PendingCopyUpload(
+                        recoveryKey = "deleted:$containerId:$deletedPageMatchId:idem-match",
+                        containerId = containerId,
+                        objectId = existingMatchObjId,
+                        idempotencyKey = "copy-idem-expired-1",
+                    ),
+                ),
+            )
+            val flush = engine.flushPendingEditsDetailed(creds)
+            assertEquals(1, flush.rejectedEdits.size)
+            assertEquals(existingMatchObjId, flush.rejectedEdits.single().recoveredPageId)
+            assertEquals("Verified matching copy must not allocate a duplicate", 0, createObjectCalls)
+            assertTrue(engine.pendingEditsSnapshot().isEmpty())
+            assertTrue(engine.pendingCopyUploadsSnapshot().isEmpty())
+        }
+
+        // Case B: Conflict on pre-allocated copy overwritten by another client -> allocates fresh copy & saves user's content.
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingEdits(
+                listOf(
+                    PendingEdit(
+                        containerId = containerId,
+                        objectId = deletedPageOverwrittenId,
+                        payload = overwrittenPayload,
+                        baseVersion = 1L,
+                        idempotencyKey = "idem-overwritten",
+                    ),
+                ),
+            )
+            engine.loadPendingCopyUploads(
+                listOf(
+                    PendingCopyUpload(
+                        recoveryKey = "deleted:$containerId:$deletedPageOverwrittenId:idem-overwritten",
+                        containerId = containerId,
+                        objectId = existingOverwrittenObjId,
+                        idempotencyKey = "copy-idem-expired-2",
+                    ),
+                ),
+            )
+            val flush = engine.flushPendingEditsDetailed(creds)
+            assertEquals(1, flush.rejectedEdits.size)
+            assertEquals(
+                "Overwritten copy must NOT be treated as success; fresh copy must be allocated",
+                freshAllocatedObjId,
+                flush.rejectedEdits.single().recoveredPageId,
+            )
+            assertEquals(1, createObjectCalls)
+            assertTrue(engine.pendingEditsSnapshot().isEmpty())
+            assertTrue(engine.pendingCopyUploadsSnapshot().isEmpty())
+        }
+
+        val freshCt = storedObjects[freshAllocatedObjId]
+        assertTrue("Fresh recovery copy must be uploaded to server", freshCt != null)
+        val opened = NoteCrypto.openContent(keyGen1, containerId, freshAllocatedObjId, ContentKind.OBJECT, freshCt!!, false)
+        val parsed = PayloadCodec.parse(String(opened.plaintext, StandardCharsets.UTF_8)) as ObjectPayload.Page
+        assertEquals("User local content (recovered copy)", parsed.title)
+        assertEquals(overwrittenPayload.body, parsed.body)
+    }
 }

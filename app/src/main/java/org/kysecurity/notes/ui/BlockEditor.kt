@@ -68,12 +68,14 @@ fun BlockNoteEditor(
     document: NoteDocument,
     onDocumentChange: (NoteDocument) -> Unit,
     modifier: Modifier = Modifier,
+    readOnly: Boolean = false,
 ) {
     val effectiveDoc = if (document.blocks.isEmpty()) {
         document.copy(blocks = listOf(NoteBlock()))
     } else {
         document
     }
+    val isReadOnly = readOnly || effectiveDoc.isReadOnly
     var focusedPath by remember { mutableStateOf(listOf(0)) }
     val activePath = if (effectiveDoc.blockAt(focusedPath) != null) focusedPath else listOf(0)
     val activeBlock = effectiveDoc.blockAt(activePath) ?: effectiveDoc.blocks.first()
@@ -81,12 +83,12 @@ fun BlockNoteEditor(
     val totalBlocks = effectiveDoc.totalBlockCount()
 
     fun updateActive(transform: (NoteBlock) -> NoteBlock) {
-        if (activeBlock.type == BlockType.UNSUPPORTED) return
+        if (isReadOnly || activeBlock.type == BlockType.UNSUPPORTED) return
         onDocumentChange(effectiveDoc.updateAt(activePath, transform))
     }
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (effectiveDoc.isReadOnly) {
+        if (isReadOnly) {
             Surface(
                 color = MaterialTheme.colorScheme.primaryContainer,
                 shape = MaterialTheme.shapes.small,
@@ -94,7 +96,11 @@ fun BlockNoteEditor(
             ) {
                 Text(
                     text = stringResource(
-                        if (effectiveDoc.isCanvas) R.string.editor_canvas_notice else R.string.editor_legacy_notice,
+                        when {
+                            readOnly -> R.string.editor_local_recovery_notice
+                            effectiveDoc.isCanvas -> R.string.editor_canvas_notice
+                            else -> R.string.editor_legacy_notice
+                        },
                     ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -216,12 +222,16 @@ fun BlockNoteEditor(
             blocks = effectiveDoc.blocks,
             parentPath = emptyList(),
             depth = 0,
-            isReadOnly = effectiveDoc.isReadOnly,
+            isReadOnly = isReadOnly,
             activePath = activePath,
             canDelete = totalBlocks > 1,
             onFocusPath = { focusedPath = it },
-            onUpdateBlock = { path, transform -> onDocumentChange(effectiveDoc.updateAt(path, transform)) },
-            onRemoveBlock = { path -> onDocumentChange(effectiveDoc.removeAt(path)) },
+            onUpdateBlock = { path, transform ->
+                if (!isReadOnly) onDocumentChange(effectiveDoc.updateAt(path, transform))
+            },
+            onRemoveBlock = { path ->
+                if (!isReadOnly) onDocumentChange(effectiveDoc.removeAt(path))
+            },
         )
     }
 }

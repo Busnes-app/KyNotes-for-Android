@@ -53,6 +53,7 @@ import org.kysecurity.notes.core.NoteDocument
 import org.kysecurity.notes.core.NotePage
 import org.kysecurity.notes.core.NotebookHierarchy
 import org.kysecurity.notes.core.NotebookSnapshot
+import org.kysecurity.notes.core.NotesSyncEngine
 import org.kysecurity.notes.core.PageDraft
 import org.kysecurity.notes.core.PageDrafts
 
@@ -198,6 +199,7 @@ fun NotesWorkspace(
                     }
                 }
             } else {
+                val isLocalRecoveryNotebook = activeSnapshot.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID
                 // Section tabs + Quick Notes + "+" button
                 Row(
                     modifier = Modifier
@@ -219,8 +221,10 @@ fun NotesWorkspace(
                         onClick = { onSelectSection(NotebookHierarchy.QUICK_NOTES) },
                         label = { Text(stringResource(R.string.notes_quick_notes)) },
                     )
-                    IconButton(onClick = { showNewSectionDialog = true }) {
-                        Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.notes_new_section))
+                    if (!isLocalRecoveryNotebook) {
+                        IconButton(onClick = { showNewSectionDialog = true }) {
+                            Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.notes_new_section))
+                        }
                     }
                 }
 
@@ -237,10 +241,12 @@ fun NotesWorkspace(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(onClick = { onCreatePage(activeSnapshot.notebook.id, selectedSectionId) }) {
-                        Icon(Icons.Rounded.Add, contentDescription = null)
-                        Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.notes_new_page))
+                    if (!isLocalRecoveryNotebook) {
+                        TextButton(onClick = { onCreatePage(activeSnapshot.notebook.id, selectedSectionId) }) {
+                            Icon(Icons.Rounded.Add, contentDescription = null)
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.notes_new_page))
+                        }
                     }
                 }
 
@@ -354,43 +360,59 @@ private fun PageEditorPane(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val title = draft?.title ?: page.title
-    val doc = remember(page.id, page.version, page.body, draft) {
-        draft?.document ?: NoteDocument.parse(page.body)
+    val isLocalRecovery = containerId == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID
+    val effectiveDraft = if (isLocalRecovery) null else draft
+    val title = effectiveDraft?.title ?: page.title
+    val doc = remember(page.id, page.version, page.body, effectiveDraft) {
+        effectiveDraft?.document ?: NoteDocument.parse(page.body)
     }
-    val dirty = draft != null
+    val dirty = effectiveDraft != null
 
     Column(modifier = modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             if (showBack) {
                 IconButton(onClick = {
-                    if (dirty) onSave(PageDrafts.pageForSave(page, draft), draft)
+                    if (!isLocalRecovery && dirty) onSave(PageDrafts.pageForSave(page, effectiveDraft), effectiveDraft)
                     onBack()
                 }) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_back))
                 }
             }
             Text(
-                text = if (dirty) stringResource(R.string.notes_unsaved) else stringResource(R.string.notes_saved_v, page.version),
+                text = when {
+                    isLocalRecovery -> stringResource(R.string.notes_local_recovery_readonly)
+                    dirty -> stringResource(R.string.notes_unsaved)
+                    else -> stringResource(R.string.notes_saved_v, page.version)
+                },
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(
-                onClick = {
-                    onSave(PageDrafts.pageForSave(page, draft), draft)
-                },
-            ) {
-                Icon(Icons.Rounded.Save, contentDescription = stringResource(R.string.notes_save))
+            if (!isLocalRecovery) {
+                IconButton(
+                    onClick = {
+                        onSave(PageDrafts.pageForSave(page, effectiveDraft), effectiveDraft)
+                    },
+                ) {
+                    Icon(Icons.Rounded.Save, contentDescription = stringResource(R.string.notes_save))
+                }
             }
             IconButton(onClick = onDelete) {
-                Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.notes_delete_page))
+                Icon(
+                    Icons.Rounded.Delete,
+                    contentDescription = stringResource(
+                        if (isLocalRecovery) R.string.notes_dismiss_recovered else R.string.notes_delete_page,
+                    ),
+                )
             }
         }
 
         OutlinedTextField(
             value = title,
-            onValueChange = { nextTitle -> onDraftChange(PageDrafts.edit(draft, page.version, nextTitle, doc)) },
+            onValueChange = { nextTitle ->
+                if (!isLocalRecovery) onDraftChange(PageDrafts.edit(effectiveDraft, page.version, nextTitle, doc))
+            },
+            readOnly = isLocalRecovery,
             label = { Text(stringResource(R.string.notes_page_title)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
@@ -399,7 +421,10 @@ private fun PageEditorPane(
         Column(modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
             BlockNoteEditor(
                 document = doc,
-                onDocumentChange = { nextDoc -> onDraftChange(PageDrafts.edit(draft, page.version, title, nextDoc)) },
+                onDocumentChange = { nextDoc ->
+                    if (!isLocalRecovery) onDraftChange(PageDrafts.edit(effectiveDraft, page.version, title, nextDoc))
+                },
+                readOnly = isLocalRecovery,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
