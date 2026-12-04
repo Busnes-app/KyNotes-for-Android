@@ -429,7 +429,6 @@ class NotesSyncEngine(
                 nextOrderAfterPage = nextOrderAfterPage,
                 submittedConflictId = "",
                 submittedPayload = payload,
-                submittedIdempotencyKey = effectiveIdempotencyKey,
                 skipSubmittedFallback = true,
                 onCheckpoint = onConflictCheckpoint,
             )
@@ -505,7 +504,6 @@ class NotesSyncEngine(
                     nextOrderAfterPage = nextOrderAfterPage,
                     submittedConflictId = result.conflictId,
                     submittedPayload = payload,
-                    submittedIdempotencyKey = effectiveIdempotencyKey,
                     skipSubmittedFallback = false,
                     onCheckpoint = onConflictCheckpoint,
                 )
@@ -614,7 +612,7 @@ class NotesSyncEngine(
                         RecoveryAttempt.PreservedLocally
                     }
                     when (attempt) {
-                        is RecoveryAttempt.RetryLater -> break
+                        is RecoveryAttempt.RetryLater -> continue
                         is RecoveryAttempt.Recovered -> {
                             val removedEdits = pendingEdits.filter {
                                 it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey
@@ -761,8 +759,14 @@ class NotesSyncEngine(
                 objectId = allocatedId,
                 idempotencyKey = UUID.randomUUID().toString(),
             )
-            pendingCopyUploads[recoveryKey] = created
-            onCheckpoint?.invoke()
+            val previous = pendingCopyUploads.put(recoveryKey, created)
+            try {
+                onCheckpoint?.invoke()
+            } catch (t: Throwable) {
+                if (previous != null) pendingCopyUploads[recoveryKey] = previous
+                else pendingCopyUploads.remove(recoveryKey)
+                throw t
+            }
             return created
         }
         val existing = pendingCopyUploads[recoveryKey]
@@ -920,6 +924,31 @@ class NotesSyncEngine(
         }
     }
 
+    private fun conflictGroupRecoveryKey(
+        containerId: String,
+        objectId: String,
+        payload: ObjectPayload.Page,
+    ): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        fun feed(field: String) {
+            val bytes = field.toByteArray(StandardCharsets.UTF_8)
+            md.update((bytes.size.toString() + ":").toByteArray(StandardCharsets.US_ASCII))
+            md.update(bytes)
+        }
+        feed(containerId)
+        feed(objectId)
+        feed(payload.title)
+        feed(payload.body)
+        val sortedLegacy = payload.legacy.orEmpty().entries.sortedBy { it.key }
+        feed(sortedLegacy.size.toString())
+        for ((k, v) in sortedLegacy) {
+            feed(k)
+            feed(v)
+        }
+        val hex = md.digest().joinToString("") { "%02x".format(it) }
+        return "conflict:$containerId:$objectId:$hex"
+    }
+
     private fun markSubmittedCopyCreated(objectId: String) {
         for (i in pendingEdits.indices) {
             if (pendingEdits[i].objectId == objectId && !pendingEdits[i].submittedCopyCreated) {
@@ -935,7 +964,6 @@ class NotesSyncEngine(
         nextOrderAfterPage: String?,
         submittedConflictId: String,
         submittedPayload: ObjectPayload.Page,
-        submittedIdempotencyKey: String = "",
         skipSubmittedFallback: Boolean = false,
         onCheckpoint: (() -> Unit)? = null,
     ): PageSaveOutcome.RecoveredConflict {
@@ -1026,11 +1054,9 @@ class NotesSyncEngine(
             }
             val copyTitle = (group.payload.title.ifBlank { "Untitled" }) + " (conflict copy)"
             val nonBlankIds = group.conflictIds.filter { it.isNotBlank() }
-            val recoveryKey = if (nonBlankIds.isNotEmpty()) {
-                "conflict:$containerId:$objectId:${nonBlankIds.sorted().joinToString(",")}"
-            } else {
-                "conflict-fallback:$containerId:$objectId:$submittedIdempotencyKey"
-            }
+            // Key by canonical content hash rather than the mutable list of currently unresolved
+            // conflict IDs so retries reuse the same copy even if another client resolves a subset.
+            val recoveryKey = conflictGroupRecoveryKey(containerId, objectId, group.payload)
             val copy = createRecoveryCopy(
                 creds = creds,
                 containerId = containerId,
