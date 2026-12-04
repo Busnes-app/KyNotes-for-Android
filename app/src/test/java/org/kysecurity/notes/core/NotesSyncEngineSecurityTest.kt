@@ -5125,4 +5125,88 @@ class NotesSyncEngineSecurityTest {
             assertEquals(submittedBody, parsedCopy.body)
         }
     }
+
+    @Test
+    fun applyFlushedPagesPreservesOrphanedContainerPagesAndRecoveryCopiesAcrossOfflineOverlays() {
+        val missingContainerId = Ids.mint("cnt", rng)
+        val missingCopyContainerId = Ids.mint("cnt", rng)
+        val orphanedPageId = Ids.mint("obj", rng)
+        val recoveredCopyId = Ids.mint("obj", rng)
+
+        val flushedPage = NotePage(
+            id = orphanedPageId,
+            title = "Orphaned Pending Flushed",
+            body = NoteDocument.fromPlainText("Must stay readable offline if syncAll fails").toWireJson(),
+            section = null,
+            order = "a0",
+            level = 0,
+            version = 4L,
+            savedAt = "",
+            legacy = null,
+        )
+        val recoveredCopy = NotePage(
+            id = recoveredCopyId,
+            title = "Recovered Copy (Missing Container)",
+            body = NoteDocument.fromPlainText("Copy body").toWireJson(),
+            section = null,
+            order = "a0",
+            level = 0,
+            version = 1L,
+            savedAt = "",
+            legacy = null,
+        )
+
+        // Start from a snapshot list that only contained the local recovery notebook (no source container).
+        val initialRecoveryOnly = NotesSyncEngine.applyOfflineOverlays(
+            snapshots = emptyList(),
+            pendingEdits = listOf(
+                PendingEdit(
+                    containerId = missingContainerId,
+                    objectId = orphanedPageId,
+                    payload = ObjectPayload.Page(
+                        title = flushedPage.title,
+                        body = flushedPage.body,
+                        section = null,
+                        order = "a0",
+                        level = 0,
+                        legacy = null,
+                    ),
+                    baseVersion = 3L,
+                    idempotencyKey = "idem-orphan",
+                ),
+            ),
+        )
+        assertEquals(listOf(NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID), initialRecoveryOnly.map { it.notebook.id })
+
+        // Once the orphaned edit flushes and pendingEdits becomes empty, checkpointing via
+        // applyFlushedPages + applyOfflineOverlays must keep both the flushed page and any
+        // recovery copies for missing containers available offline.
+        val withFlushed = NotesSyncEngine.applyFlushedPages(
+            snapshots = initialRecoveryOnly,
+            savedPages = mapOf(DraftKey(missingContainerId, orphanedPageId) to flushedPage),
+            createdCopies = mapOf(missingCopyContainerId to listOf(recoveredCopy)),
+        )
+        val checkpointed = NotesSyncEngine.applyOfflineOverlays(
+            snapshots = withFlushed,
+            pendingEdits = emptyList(),
+            rejectedEdits = emptyList(),
+        )
+
+        val restoredContainer = checkpointed.firstOrNull { it.notebook.id == missingContainerId }
+        assertTrue("Flushed page from missing container must be preserved in checkpoint", restoredContainer != null)
+        assertEquals(flushedPage, restoredContainer!!.pages.single())
+
+        val copyContainer = checkpointed.firstOrNull { it.notebook.id == missingCopyContainerId }
+        assertTrue("Recovery copy from missing container must be preserved in checkpoint", copyContainer != null)
+        assertEquals(recoveredCopy, copyContainer!!.pages.single())
+
+        // Re-running applyOfflineOverlays after an offline restart still preserves both snapshots.
+        val afterRestart = NotesSyncEngine.applyOfflineOverlays(
+            snapshots = checkpointed,
+            pendingEdits = emptyList(),
+            rejectedEdits = emptyList(),
+        )
+        assertEquals(flushedPage, afterRestart.first { it.notebook.id == missingContainerId }.pages.single())
+        assertEquals(recoveredCopy, afterRestart.first { it.notebook.id == missingCopyContainerId }.pages.single())
+    }
 }
