@@ -4001,16 +4001,18 @@ class NotesSyncEngineSecurityTest {
                 rejectedEdits = engine.rejectedEditsSnapshot(),
                 drafts = drafts,
             )
+            val expectedDeletedRecId = NotesSyncEngine.recoveryPageId(containerA, deletedPageId)
+            val expectedRevokedRecId = NotesSyncEngine.recoveryPageId(containerB, revokedPageId)
             val recovery = sync2.firstOrNull { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID }
             assertTrue("Orphaned unsaved drafts must appear in local recovery notebook", recovery != null)
-            assertEquals(setOf(deletedPageId, revokedPageId), recovery!!.pages.map { it.id }.toSet())
-            val recoveredDeleted = recovery.pages.first { it.id == deletedPageId }
+            assertEquals(setOf(expectedDeletedRecId, expectedRevokedRecId), recovery!!.pages.map { it.id }.toSet())
+            val recoveredDeleted = recovery.pages.first { it.id == expectedDeletedRecId }
             assertEquals("Deleted Page Unsaved", recoveredDeleted.title)
             assertEquals(
                 "Important text typed before remote deletion",
                 NoteDocument.parse(recoveredDeleted.body).toPlainText(),
             )
-            val recoveredRevoked = recovery.pages.first { it.id == revokedPageId }
+            val recoveredRevoked = recovery.pages.first { it.id == expectedRevokedRecId }
             assertEquals("Revoked Notebook Unsaved", recoveredRevoked.title)
             assertEquals(
                 "Important text typed before access revocation",
@@ -4018,7 +4020,7 @@ class NotesSyncEngineSecurityTest {
             )
             assertTrue(
                 "Still-synced page draft must remain in Notebook A, not duplicated into local recovery",
-                recovery.pages.none { it.id == keptPageId },
+                recovery.pages.none { it.id == NotesSyncEngine.recoveryPageId(containerA, keptPageId) },
             )
 
             // Simulated restart hydration from persisted snapshots + persisted drafts still surfaces both.
@@ -4029,7 +4031,10 @@ class NotesSyncEngineSecurityTest {
                 drafts = drafts,
             )
             val recoveryAfterRestart = afterRestart.first { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID }
-            assertEquals(setOf(deletedPageId, revokedPageId), recoveryAfterRestart.pages.map { it.id }.toSet())
+            assertEquals(
+                setOf(expectedDeletedRecId, expectedRevokedRecId),
+                recoveryAfterRestart.pages.map { it.id }.toSet(),
+            )
 
             // Dismissing both orphaned drafts removes the local recovery notebook completely.
             val afterDismiss = NotesSyncEngine.applyOfflineOverlays(
@@ -4254,7 +4259,8 @@ class NotesSyncEngineSecurityTest {
             )
             val recovery = finalSnapshots.firstOrNull { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID }
             assertTrue("In-flight draft C must be preserved in local recovery notebook", recovery != null)
-            val recoveredC = recovery!!.pages.firstOrNull { it.id == inFlightDeletedPageId }
+            val expectedRecId = NotesSyncEngine.recoveryPageId(containerId, inFlightDeletedPageId)
+            val recoveredC = recovery!!.pages.firstOrNull { it.id == expectedRecId }
             assertTrue("In-flight draft C must appear as a recovery page", recoveredC != null)
             assertEquals("In-flight draft C", recoveredC!!.title)
             assertEquals(
@@ -4591,5 +4597,67 @@ class NotesSyncEngineSecurityTest {
         assertTrue(cnf2Resolved)
         assertTrue(persistedQueue.isEmpty())
         assertTrue(persistedUploads.isEmpty())
+    }
+
+    @Test
+    fun orphanedDraftsWithSamePageIdAcrossTwoNotebooksDoNotCollideAndDismissIndependently() {
+        val containerA = Ids.mint("cnt", rng)
+        val containerB = Ids.mint("cnt", rng)
+        val sharedPageId = Ids.mint("obj", rng)
+        val keyA = DraftKey(containerA, sharedPageId)
+        val keyB = DraftKey(containerB, sharedPageId)
+        val draftA = PageDraft(
+            title = "Draft from Notebook A",
+            document = NoteDocument.fromPlainText("Notebook A unsaved content"),
+            baseVersion = 1L,
+        )
+        val draftB = PageDraft(
+            title = "Draft from Notebook B",
+            document = NoteDocument.fromPlainText("Notebook B unsaved content"),
+            baseVersion = 3L,
+        )
+        val drafts = mapOf(keyA to draftA, keyB to draftB)
+
+        val overlaid = NotesSyncEngine.applyOfflineOverlays(
+            snapshots = emptyList(),
+            pendingEdits = emptyList(),
+            rejectedEdits = emptyList(),
+            drafts = drafts,
+        )
+        val recovery = overlaid.single { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID }
+        val recIdA = NotesSyncEngine.recoveryPageId(containerA, sharedPageId)
+        val recIdB = NotesSyncEngine.recoveryPageId(containerB, sharedPageId)
+        assertEquals(setOf(recIdA, recIdB), recovery.pages.map { it.id }.toSet())
+        assertEquals(keyA, NotesSyncEngine.parseRecoveryPageId(recIdA))
+        assertEquals(keyB, NotesSyncEngine.parseRecoveryPageId(recIdB))
+
+        val pageA = recovery.pages.first { it.id == recIdA }
+        val pageB = recovery.pages.first { it.id == recIdB }
+        assertEquals("Draft from Notebook A", pageA.title)
+        assertEquals("Notebook A unsaved content", NoteDocument.parse(pageA.body).toPlainText())
+        assertEquals("Draft from Notebook B", pageB.title)
+        assertEquals("Notebook B unsaved content", NoteDocument.parse(pageB.body).toPlainText())
+
+        // Dismiss ONLY Notebook A's recovered entry -> Notebook B's entry must remain untouched.
+        val sourceA = NotesSyncEngine.parseRecoveryPageId(recIdA)!!
+        val afterDismissA = NotesSyncEngine.applyOfflineOverlays(
+            snapshots = overlaid,
+            pendingEdits = emptyList(),
+            rejectedEdits = emptyList(),
+            drafts = drafts - sourceA,
+        )
+        val remainingRecovery = afterDismissA.single { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID }
+        assertEquals(listOf(recIdB), remainingRecovery.pages.map { it.id })
+        assertEquals("Draft from Notebook B", remainingRecovery.pages.single().title)
+
+        // Dismiss Notebook B's entry -> local recovery notebook disappears completely.
+        val sourceB = NotesSyncEngine.parseRecoveryPageId(recIdB)!!
+        val afterDismissBoth = NotesSyncEngine.applyOfflineOverlays(
+            snapshots = afterDismissA,
+            pendingEdits = emptyList(),
+            rejectedEdits = emptyList(),
+            drafts = drafts - sourceA - sourceB,
+        )
+        assertTrue(afterDismissBoth.isEmpty())
     }
 }
