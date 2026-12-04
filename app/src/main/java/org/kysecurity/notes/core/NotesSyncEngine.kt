@@ -285,6 +285,16 @@ class NotesSyncEngine(
         )
     }
 
+    private fun requireCreatedVersion(oid: String, saved: SaveObjectResult): Long =
+        when (saved) {
+            is SaveObjectResult.Saved -> saved.version
+            is SaveObjectResult.Conflict -> throw ApiException(
+                status = 409,
+                code = "conflict",
+                message = "Initial upload conflicted on newly created object $oid",
+            )
+        }
+
     fun createSection(
         creds: SessionCredentials,
         containerId: String,
@@ -311,7 +321,7 @@ class NotesSyncEngine(
             random = random,
         )
         val saved = client.saveObject(creds, oid, sealed, 0L, gen, UUID.randomUUID().toString())
-        val ver = (saved as? SaveObjectResult.Saved)?.version ?: 1L
+        val ver = requireCreatedVersion(oid, saved)
         return Section(id = oid, title = payload.title, color = payload.color, order = order, group = group, version = ver)
     }
 
@@ -341,7 +351,7 @@ class NotesSyncEngine(
             random = random,
         )
         val saved = client.saveObject(creds, oid, sealed, 0L, gen, UUID.randomUUID().toString())
-        val ver = (saved as? SaveObjectResult.Saved)?.version ?: 1L
+        val ver = requireCreatedVersion(oid, saved)
         return SectionGroup(id = oid, title = payload.title, color = payload.color, order = order, group = parentGroup, version = ver)
     }
 
@@ -377,7 +387,7 @@ class NotesSyncEngine(
             random = random,
         )
         val saved = client.saveObject(creds, oid, sealed, 0L, gen, UUID.randomUUID().toString())
-        val ver = (saved as? SaveObjectResult.Saved)?.version ?: 1L
+        val ver = requireCreatedVersion(oid, saved)
         return NotePage(
             id = oid,
             title = payload.title,
@@ -426,7 +436,7 @@ class NotesSyncEngine(
             legacy = page.legacy,
         )
         val matchingPending = pendingEdits.firstOrNull {
-            it.objectId == page.id && it.payload == payload && it.baseVersion == page.version
+            it.containerId == containerId && it.objectId == page.id && it.payload == payload && it.baseVersion == page.version
         }
         val effectiveIdempotencyKey = matchingPending?.idempotencyKey ?: idempotencyKey
         if (matchingPending?.submittedCopyCreated == true) {
@@ -440,7 +450,7 @@ class NotesSyncEngine(
                 skipSubmittedFallback = true,
                 onCheckpoint = onConflictCheckpoint,
             )
-            pendingEdits.removeAll { it.objectId == page.id }
+            pendingEdits.removeAll { it.containerId == containerId && it.objectId == page.id }
             return recovered
         }
         val (key, gen) = try {
@@ -499,7 +509,7 @@ class NotesSyncEngine(
 
         return when (result) {
             is SaveObjectResult.Saved -> {
-                pendingEdits.removeAll { it.objectId == page.id }
+                pendingEdits.removeAll { it.containerId == containerId && it.objectId == page.id }
                 PageSaveOutcome.Saved(page.copy(version = result.version))
             }
             is SaveObjectResult.Conflict -> {
@@ -515,7 +525,7 @@ class NotesSyncEngine(
                     skipSubmittedFallback = false,
                     onCheckpoint = onConflictCheckpoint,
                 )
-                pendingEdits.removeAll { it.objectId == page.id }
+                pendingEdits.removeAll { it.containerId == containerId && it.objectId == page.id }
                 recovered
             }
         }
@@ -601,9 +611,13 @@ class NotesSyncEngine(
             } catch (e: ApiException) {
                 if (e.status == 403 || e.status == 404 || e.status == 410) {
                     val alreadySubmitted = edit.submittedCopyCreated ||
-                        pendingEdits.any { it.objectId == edit.objectId && it.submittedCopyCreated }
+                        pendingEdits.any {
+                            it.containerId == edit.containerId && it.objectId == edit.objectId && it.submittedCopyCreated
+                        }
                     if (alreadySubmitted) {
-                        pendingEdits.removeAll { it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey }
+                        pendingEdits.removeAll {
+                            it.containerId == edit.containerId && it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey
+                        }
                         notifyProgress()
                         continue
                     }
@@ -623,10 +637,12 @@ class NotesSyncEngine(
                         is RecoveryAttempt.RetryLater -> continue
                         is RecoveryAttempt.Recovered -> {
                             val removedEdits = pendingEdits.filter {
-                                it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey
+                                it.containerId == edit.containerId && it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey
                             }
                             val removedUpload = pendingCopyUploads.remove(recoveryKey)
-                            pendingEdits.removeAll { it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey }
+                            pendingEdits.removeAll {
+                                it.containerId == edit.containerId && it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey
+                            }
                             val rejectedRecord = RejectedEdit(
                                 edit = edit,
                                 httpStatus = e.status,
@@ -645,11 +661,13 @@ class NotesSyncEngine(
                         }
                         is RecoveryAttempt.PreservedLocally -> {
                             val removedEdits = pendingEdits.filter {
-                                it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey
+                                it.containerId == edit.containerId && it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey
                             }
                             val removedUpload = pendingCopyUploads.remove(recoveryKey)
                             val prevRejected = rejectedEdits.toList()
-                            pendingEdits.removeAll { it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey }
+                            pendingEdits.removeAll {
+                                it.containerId == edit.containerId && it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey
+                            }
                             val rejected = RejectedEdit(
                                 edit = edit,
                                 httpStatus = e.status,
@@ -959,9 +977,12 @@ class NotesSyncEngine(
         return "conflict:$containerId:$objectId:$hex"
     }
 
-    private fun markSubmittedCopyCreated(objectId: String) {
+    private fun markSubmittedCopyCreated(containerId: String, objectId: String) {
         for (i in pendingEdits.indices) {
-            if (pendingEdits[i].objectId == objectId && !pendingEdits[i].submittedCopyCreated) {
+            if (pendingEdits[i].containerId == containerId &&
+                pendingEdits[i].objectId == objectId &&
+                !pendingEdits[i].submittedCopyCreated
+            ) {
                 pendingEdits[i] = pendingEdits[i].copy(submittedCopyCreated = true)
             }
         }
@@ -1039,13 +1060,13 @@ class NotesSyncEngine(
         for (id in grouped.resolveOnlyIds) {
             if (id.isBlank()) {
                 if (usedSubmittedFallback) {
-                    markSubmittedCopyCreated(objectId)
+                    markSubmittedCopyCreated(containerId, objectId)
                     onCheckpoint?.invoke()
                 }
                 continue
             }
             if (submittedConflictId.isNotBlank() && id == submittedConflictId) {
-                markSubmittedCopyCreated(objectId)
+                markSubmittedCopyCreated(containerId, objectId)
             }
             pendingConflictResolutions.add(id)
             onCheckpoint?.invoke()
@@ -1090,7 +1111,7 @@ class NotesSyncEngine(
             val includesSubmitted = (submittedConflictId.isNotBlank() && submittedConflictId in group.conflictIds) ||
                 (usedSubmittedFallback && group.conflictIds.any { it.isBlank() })
             if (includesSubmitted) {
-                markSubmittedCopyCreated(objectId)
+                markSubmittedCopyCreated(containerId, objectId)
             }
             if (nonBlankIds.isNotEmpty()) {
                 pendingConflictResolutions.addAll(nonBlankIds)
@@ -1521,7 +1542,7 @@ class NotesSyncEngine(
     fun revokeShareLink(creds: SessionCredentials, linkId: String) = client.revokeShareLink(creds, linkId)
 
     private fun queuePending(edit: PendingEdit) {
-        pendingEdits.removeAll { it.objectId == edit.objectId }
+        pendingEdits.removeAll { it.containerId == edit.containerId && it.objectId == edit.objectId }
         pendingEdits.add(edit)
     }
 

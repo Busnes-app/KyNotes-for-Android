@@ -4660,4 +4660,196 @@ class NotesSyncEngineSecurityTest {
         )
         assertTrue(afterDismissBoth.isEmpty())
     }
+
+    @Test
+    fun pendingQueueAndCreateOperationsScopeByContainerAndRejectCreationConflicts() {
+        val orgId = "org_test_queue_and_create"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerA = Ids.mint("cnt", rng)
+        val containerB = Ids.mint("cnt", rng)
+        val sharedPageId = Ids.mint("obj", rng)
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val keyA = ByteArray(32).also { rng.nextBytes(it) }
+        val keyB = ByteArray(32).also { rng.nextBytes(it) }
+        val envA = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyA,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerA,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        val envB = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyB,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerB,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+
+        var failSavesWith503 = true
+        var createSeq = 0
+        val createdIds = HashSet<String>()
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            when {
+                method == "GET" && (path == "/api/v1/containers/$containerA/members" || path == "/api/v1/containers/$containerB/members") -> {
+                    val b = JSONArray()
+                        .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerA/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_a")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envA)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerB/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_b")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envB)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path == "/api/v1/objects/$sharedPageId" -> {
+                    ex.requestBody.readBytes()
+                    if (failSavesWith503) {
+                        val b = """{"error":"offline"}""".toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(503, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    } else {
+                        val b = """{"version":2,"commitReceipt":"rec-ok"}""".toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(200, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                }
+                method == "POST" && path == "/api/v1/containers/$containerA/objects" -> {
+                    createSeq++
+                    val newId = "obj_${"%026d".format(900 + createSeq)}"
+                    createdIds.add(newId)
+                    val b = JSONObject().put("id", newId).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(201, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path.startsWith("/api/v1/objects/") -> {
+                    val oid = path.removePrefix("/api/v1/objects/")
+                    ex.requestBody.readBytes()
+                    if (oid in createdIds) {
+                        // Simulate another client racing to write the newly allocated object -> 409 Conflict.
+                        val b = """{"conflictId":"cnf_00000000000000000000000999","currentVersion":1}""".toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(409, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    } else {
+                        val b = """{"version":1,"commitReceipt":"rec"}""".toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(200, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                }
+                else -> {
+                    val b = "[]".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+            }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        val pageA = NotePage(
+            id = sharedPageId,
+            title = "Notebook A edit",
+            body = NoteDocument.fromPlainText("A body").toWireJson(),
+            section = null,
+            order = "a0",
+            level = 0,
+            version = 1L,
+            savedAt = "",
+            legacy = null,
+        )
+        val pageB = NotePage(
+            id = sharedPageId,
+            title = "Notebook B edit",
+            body = NoteDocument.fromPlainText("B body").toWireJson(),
+            section = null,
+            order = "a0",
+            level = 0,
+            version = 1L,
+            savedAt = "",
+            legacy = null,
+        )
+
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            // 1. Offline queue must scope by (containerId, objectId) so Notebook B does not delete Notebook A's edit.
+            assertTrue(engine.savePage(creds, containerA, pageA) is PageSaveOutcome.QueuedOffline)
+            assertTrue(engine.savePage(creds, containerB, pageB) is PageSaveOutcome.QueuedOffline)
+            assertEquals(
+                setOf(containerA to sharedPageId, containerB to sharedPageId),
+                engine.pendingEditsSnapshot().map { it.containerId to it.objectId }.toSet(),
+            )
+
+            // Saving Notebook B removes ONLY Notebook B's queued entry, leaving Notebook A intact.
+            failSavesWith503 = false
+            assertTrue(engine.savePage(creds, containerB, pageB) is PageSaveOutcome.Saved)
+            assertEquals(
+                listOf(containerA to sharedPageId),
+                engine.pendingEditsSnapshot().map { it.containerId to it.objectId },
+            )
+
+            // 2. createPage, createSection, and createSectionGroup must throw ApiException(409) on Conflict.
+            var pageConflict = false
+            try {
+                engine.createPage(creds, containerA, null, "Conflicting page")
+            } catch (e: ApiException) {
+                pageConflict = e.status == 409
+            }
+            assertTrue("createPage must reject initial Conflict instead of returning false success", pageConflict)
+
+            var sectionConflict = false
+            try {
+                engine.createSection(creds, containerA, "Conflicting section")
+            } catch (e: ApiException) {
+                sectionConflict = e.status == 409
+            }
+            assertTrue("createSection must reject initial Conflict instead of returning false success", sectionConflict)
+
+            var groupConflict = false
+            try {
+                engine.createSectionGroup(creds, containerA, "Conflicting group")
+            } catch (e: ApiException) {
+                groupConflict = e.status == 409
+            }
+            assertTrue("createSectionGroup must reject initial Conflict instead of returning false success", groupConflict)
+        }
+    }
 }

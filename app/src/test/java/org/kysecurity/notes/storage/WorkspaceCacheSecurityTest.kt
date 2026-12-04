@@ -392,4 +392,77 @@ class WorkspaceCacheSecurityTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun failedReplacementPreservesPreviousCacheAndDraftFilesWithoutTruncation() {
+        val root = Files.createTempDirectory("kynotes-atomic-replace-test").toFile()
+        val cacheDir = File(root, "kynotes_cache").apply { mkdirs() }
+        val keyBytes = ByteArray(32) { (it * 13 + 7).toByte() }
+        val secretKey = SecretKeySpec(keyBytes, "AES")
+        val rng = SecureRandom()
+        var failReplace = false
+        val cache = EncryptedNoteCache(
+            dir = cacheDir,
+            legacyFile = null,
+            sealBytes = { pt, aad ->
+                val iv = ByteArray(12).also { rng.nextBytes(it) }
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+                cipher.updateAAD(aad)
+                iv + cipher.doFinal(pt)
+            },
+            openBytes = { sealed, aad ->
+                val iv = sealed.copyOfRange(0, 12)
+                val ct = sealed.copyOfRange(12, sealed.size)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+                cipher.updateAAD(aad)
+                cipher.doFinal(ct)
+            },
+            replaceFile = { src, dst ->
+                if (failReplace) throw java.io.IOException("simulated rename failure")
+                EncryptedNoteCache.atomicReplaceFile(src, dst)
+            },
+        )
+        try {
+            val origin = "https://notes.example.com"
+            val userId = "usr_01h0000000000000000000098"
+            val draftKey = DraftKey("cnt_01h0000000000000000000001", "obj_01h0000000000000000000001")
+            val initialDraft = PageDraft("Original draft", NoteDocument.fromPlainText("Keep intact"), 2L, 1L)
+
+            cache.save(origin, userId, sampleWorkspace("Original cache"))
+            cache.saveDrafts(origin, userId, mapOf(draftKey to initialDraft))
+
+            failReplace = true
+            var cacheSaveThrew = false
+            try {
+                cache.save(origin, userId, sampleWorkspace("Replacement cache"))
+            } catch (_: java.io.IOException) {
+                cacheSaveThrew = true
+            }
+            assertTrue("Cache replacement failure must propagate", cacheSaveThrew)
+
+            var draftSaveThrew = false
+            try {
+                cache.saveDrafts(
+                    origin,
+                    userId,
+                    mapOf(draftKey to PageDraft("Replacement draft", NoteDocument.fromPlainText("New"), 2L, 2L)),
+                )
+            } catch (_: java.io.IOException) {
+                draftSaveThrew = true
+            }
+            assertTrue("Draft replacement failure must propagate", draftSaveThrew)
+
+            // Previous valid files must remain completely intact and no .tmp files left behind.
+            assertEquals("Original cache", cache.load(origin, userId)?.snapshots?.single()?.pages?.single()?.title)
+            assertEquals("Original draft", cache.loadDrafts(origin, userId)[draftKey]?.title)
+            assertTrue(
+                "Temporary files must be cleaned up after failed replacement",
+                cacheDir.listFiles().orEmpty().none { it.name.endsWith(".tmp") },
+            )
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

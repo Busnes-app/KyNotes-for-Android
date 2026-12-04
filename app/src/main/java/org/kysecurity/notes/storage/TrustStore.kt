@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.kysecurity.notes.core.TrustState
 import org.kysecurity.notes.core.TrustStateCodec
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
@@ -58,10 +59,19 @@ class TrustStore(context: Context) {
             val sealed = cipher.seal(plaintext, aadFor(normOrigin, userId))
             val target = fileFor(normOrigin, userId)
             val tmp = File(dir, "${target.name}.tmp")
-            tmp.writeBytes(sealed)
-            if (!tmp.renameTo(target)) {
-                target.writeBytes(sealed)
-                tmp.delete()
+            var replaced = false
+            try {
+                FileOutputStream(tmp).use { out ->
+                    out.write(sealed)
+                    out.flush()
+                    out.fd.sync()
+                }
+                EncryptedNoteCache.atomicReplaceFile(tmp, target)
+                replaced = true
+            } finally {
+                if (!replaced && tmp.exists()) {
+                    tmp.delete()
+                }
             }
         } finally {
             plaintext.fill(0)
