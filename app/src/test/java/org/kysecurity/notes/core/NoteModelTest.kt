@@ -81,4 +81,19 @@ class NoteModelTest {
         assertTrue(hits[0].snippet.contains("Shinkansen"))
         assertTrue(LocalSearch.search(listOf(snap), "missing-term").isEmpty())
     }
+
+    @Test
+    fun localSearchHandlesExpandingUnicodeLowercaseWithoutCrashing() {
+        val expandingBody = "\u0130".repeat(40) + "x"
+        val doc = NoteDocument(listOf(NoteBlock(BlockType.PARAGRAPH, listOf(InlineSpan(expandingBody)))))
+        val snap = NotebookSnapshot(
+            notebook = NotebookSummary("cnt_00000000000000000000000001", "workbook", "Unicode", 1, 1, 1, 1, true),
+            groups = emptyList(),
+            sections = emptyList(),
+            pages = listOf(NotePage(obj1, "Turkish Dotted I", doc.toWireJson(), null, "a", 0, 1, "", null)),
+        )
+        val hits = LocalSearch.search(listOf(snap), "x")
+        assertEquals(1, hits.size)
+        assertTrue(hits[0].snippet.contains("x"))
+    }
 }

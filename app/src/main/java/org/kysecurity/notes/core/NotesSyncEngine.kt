@@ -321,6 +321,7 @@ class NotesSyncEngine(
         afterOrder: String? = null,
         explicitOrder: String? = null,
         level: Int = 0,
+        legacy: Map<String, String>? = emptyMap(),
     ): NotePage {
         val (key, gen) = writeKey(creds, containerId)
         val oid = client.createObject(creds, containerId, "note")
@@ -332,7 +333,7 @@ class NotesSyncEngine(
             section = sectionId?.takeIf { it != NotebookHierarchy.QUICK_NOTES && Ids.isValid("obj", it) },
             order = order,
             level = level.coerceIn(0, 2),
-            legacy = emptyMap(),
+            legacy = legacy ?: emptyMap(),
         )
         val sealed = NoteCrypto.sealContent(
             contentKey = key,
@@ -529,6 +530,7 @@ class NotesSyncEngine(
                 document = NoteDocument.parse(group.payload.body),
                 explicitOrder = copyOrder,
                 level = serverPage.level,
+                legacy = group.payload.legacy,
             )
             cursorOrder = copy.order
             createdCopies.add(copy)
