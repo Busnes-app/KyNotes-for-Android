@@ -180,7 +180,7 @@ class EncryptedNoteCache internal constructor(
 
     @Synchronized
     fun clearSnapshots() {
-        dir.listFiles()?.filterNot { it.name.contains(".drafts.") }?.forEach { it.delete() }
+        dir.listFiles()?.filterNot { it.name.startsWith(DRAFTS_FILE_PREFIX) }?.forEach { it.delete() }
         if (legacyFile != null && legacyFile.exists()) {
             legacyFile.delete()
         }
@@ -188,7 +188,7 @@ class EncryptedNoteCache internal constructor(
 
     @Synchronized
     fun clearDrafts() {
-        dir.listFiles()?.filter { it.name.contains(".drafts.") }?.forEach { it.delete() }
+        dir.listFiles()?.filter { it.name.startsWith(DRAFTS_FILE_PREFIX) }?.forEach { it.delete() }
     }
 
     @Synchronized
@@ -214,7 +214,7 @@ class EncryptedNoteCache internal constructor(
         File(dir, "cache_${scopeHash(normOrigin, userId)}.sealed")
 
     private fun draftsFileFor(normOrigin: String, userId: String): File =
-        File(dir, "drafts_${scopeHash(normOrigin, userId)}.sealed")
+        File(dir, "${DRAFTS_FILE_PREFIX}${scopeHash(normOrigin, userId)}.sealed")
 
     private fun aadFor(normOrigin: String, userId: String): ByteArray =
         "org.kysecurity.notes/cache/v2/$normOrigin\u0000$userId".toByteArray(StandardCharsets.UTF_8)
@@ -398,5 +398,6 @@ class EncryptedNoteCache internal constructor(
 
     companion object {
         private const val KEY_ALIAS = "org.kysecurity.notes.cache.v1"
+        private const val DRAFTS_FILE_PREFIX = "drafts_"
     }
 }

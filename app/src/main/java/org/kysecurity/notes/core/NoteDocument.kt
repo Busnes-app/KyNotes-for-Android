@@ -615,6 +615,16 @@ data class NoteDocument(
             }
         }
 
+        private fun hasUnmodeledKeys(obj: JSONObject?, allowed: Set<String> = emptySet()): Boolean {
+            if (obj == null) return false
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (k !in allowed && !obj.isNull(k)) return true
+            }
+            return false
+        }
+
         private fun parseTipTapArray(arr: JSONArray, lossless: BooleanArray, depth: Int = 0): List<NoteBlock> {
             if (depth > JsonDepthGuard.DEFAULT_MAX_DEPTH) {
                 lossless[0] = false
@@ -624,9 +634,14 @@ data class NoteDocument(
             for (i in 0 until arr.length()) {
                 val node = arr.optJSONObject(i) ?: continue
                 when (node.optString("type")) {
-                    "paragraph" -> out.add(NoteBlock(BlockType.PARAGRAPH, parseTipTapInline(node.optJSONArray("content"), lossless, depth + 1)))
+                    "paragraph" -> {
+                        if (hasUnmodeledKeys(node.optJSONObject("attrs"))) lossless[0] = false
+                        out.add(NoteBlock(BlockType.PARAGRAPH, parseTipTapInline(node.optJSONArray("content"), lossless, depth + 1)))
+                    }
                     "heading" -> {
-                        val rawLevel = node.optJSONObject("attrs")?.optInt("level", 1) ?: 1
+                        val attrs = node.optJSONObject("attrs")
+                        if (hasUnmodeledKeys(attrs, setOf("level"))) lossless[0] = false
+                        val rawLevel = attrs?.optInt("level", 1) ?: 1
                         if (rawLevel !in 1..3) lossless[0] = false
                         out.add(
                             NoteBlock(
@@ -636,18 +651,30 @@ data class NoteDocument(
                             ),
                         )
                     }
-                    "bulletList" -> parseTipTapList(node.optJSONArray("content"), BlockType.BULLET_LIST_ITEM, out, lossless, depth + 1)
-                    "orderedList" -> parseTipTapList(node.optJSONArray("content"), BlockType.NUMBERED_LIST_ITEM, out, lossless, depth + 1)
+                    "bulletList" -> {
+                        if (hasUnmodeledKeys(node.optJSONObject("attrs"))) lossless[0] = false
+                        parseTipTapList(node.optJSONArray("content"), BlockType.BULLET_LIST_ITEM, out, lossless, depth + 1)
+                    }
+                    "orderedList" -> {
+                        if (hasUnmodeledKeys(node.optJSONObject("attrs"))) lossless[0] = false
+                        parseTipTapList(node.optJSONArray("content"), BlockType.NUMBERED_LIST_ITEM, out, lossless, depth + 1)
+                    }
                     "blockquote" -> {
+                        if (hasUnmodeledKeys(node.optJSONObject("attrs"))) lossless[0] = false
                         val kids = node.optJSONArray("content")?.let { parseTipTapArray(it, lossless, depth + 1) } ?: emptyList()
                         out.add(NoteBlock(BlockType.QUOTE, children = kids))
                     }
                     "codeBlock" -> {
-                        val lang = node.optJSONObject("attrs")?.optString("language", "") ?: ""
+                        val attrs = node.optJSONObject("attrs")
+                        if (hasUnmodeledKeys(attrs, setOf("language"))) lossless[0] = false
+                        val lang = attrs?.optString("language", "") ?: ""
                         val text = parseTipTapInline(node.optJSONArray("content"), lossless, depth + 1).joinToString("") { it.text }
                         out.add(NoteBlock(BlockType.CODE_BLOCK, spans = listOf(InlineSpan(text)), language = lang))
                     }
-                    "horizontalRule" -> out.add(NoteBlock(BlockType.DIVIDER))
+                    "horizontalRule" -> {
+                        if (hasUnmodeledKeys(node.optJSONObject("attrs"))) lossless[0] = false
+                        out.add(NoteBlock(BlockType.DIVIDER))
+                    }
                     else -> {
                         lossless[0] = false
                         val rawType = node.optString("type", "legacy")
@@ -683,6 +710,7 @@ data class NoteDocument(
                     lossless[0] = false
                     continue
                 }
+                if (hasUnmodeledKeys(item.optJSONObject("attrs"))) lossless[0] = false
                 val blocks = item.optJSONArray("content")?.let { parseTipTapArray(it, lossless, depth + 1) } ?: emptyList()
                 val first = blocks.firstOrNull() ?: NoteBlock()
                 out.add(first.copy(type = type, children = blocks.drop(1)))
@@ -695,6 +723,7 @@ data class NoteDocument(
             for (i in 0 until arr.length()) {
                 val node = arr.optJSONObject(i) ?: continue
                 if (node.optString("type") == "hardBreak") {
+                    if (hasUnmodeledKeys(node.optJSONObject("attrs"))) lossless[0] = false
                     out.add(InlineSpan("\n"))
                     continue
                 }
@@ -714,13 +743,32 @@ data class NoteDocument(
                 if (marks != null) {
                     for (m in 0 until marks.length()) {
                         val mark = marks.optJSONObject(m) ?: continue
+                        val markAttrs = mark.optJSONObject("attrs")
                         when (mark.optString("type")) {
-                            "bold" -> bold = true
-                            "italic" -> italic = true
-                            "underline" -> underline = true
-                            "strike" -> strike = true
-                            "code" -> code = true
-                            "link" -> href = mark.optJSONObject("attrs")?.optString("href", "")?.ifBlank { null }
+                            "bold" -> {
+                                if (hasUnmodeledKeys(markAttrs)) lossless[0] = false
+                                bold = true
+                            }
+                            "italic" -> {
+                                if (hasUnmodeledKeys(markAttrs)) lossless[0] = false
+                                italic = true
+                            }
+                            "underline" -> {
+                                if (hasUnmodeledKeys(markAttrs)) lossless[0] = false
+                                underline = true
+                            }
+                            "strike" -> {
+                                if (hasUnmodeledKeys(markAttrs)) lossless[0] = false
+                                strike = true
+                            }
+                            "code" -> {
+                                if (hasUnmodeledKeys(markAttrs)) lossless[0] = false
+                                code = true
+                            }
+                            "link" -> {
+                                if (hasUnmodeledKeys(markAttrs, setOf("href"))) lossless[0] = false
+                                href = markAttrs?.optString("href", "")?.ifBlank { null }
+                            }
                             else -> lossless[0] = false
                         }
                     }

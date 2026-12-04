@@ -308,12 +308,26 @@ class WorkspaceCacheSecurityTest {
             assertEquals(true, wroteDraft)
             assertEquals("Typed during sync", cache.loadDrafts(origin, userId)[key]?.title)
 
-            // Sign-out invalidates both and clears drafts cleanly.
-            coordinator.invalidateAndClear()
+            // Sign-out invalidates both and clears Session A's drafts immediately under draftMutex,
+            // while syncJob is still in flight on the workspace mutex.
+            val epochB = coordinator.invalidateAndClear()
+            val userB = "usr_01h0000000000000000000089"
+            val draftB = PageDraft("Session B draft", NoteDocument.fromPlainText("Must survive"), 1L, 1L)
+            val wroteDraftB = coordinator.runDraft(epochB) { isStillCurrent ->
+                if (isStillCurrent()) cache.saveDrafts(origin, userB, mapOf(key to draftB))
+                true
+            }
+            assertEquals(true, wroteDraftB)
+            // Session A's draft was cleared by clearDrafts() before Session B wrote.
+            assertTrue(cache.loadDrafts(origin, userId).isEmpty())
+
+            // Now let Session A's slow sync finish and drain clearSnapshots(): Session B's draft
+            // MUST NOT be deleted by clearSnapshots().
             allowSyncFinish.complete(Unit)
             assertNull(syncJob.await())
             coordinator.drainPendingClear()
             assertTrue(cache.loadDrafts(origin, userId).isEmpty())
+            assertEquals("Session B draft", cache.loadDrafts(origin, userB)[key]?.title)
         } finally {
             cleanupScope.cancel()
             root.deleteRecursively()
