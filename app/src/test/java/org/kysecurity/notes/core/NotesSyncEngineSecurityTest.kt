@@ -2300,4 +2300,354 @@ class NotesSyncEngineSecurityTest {
             assertEquals("Retry must resume resolution without creating a duplicate copy", 1, createObjectCalls)
         }
     }
+
+    @Test
+    fun multiGroupConflictRecoverySecondCopyFailureDoesNotDuplicateFirstCopyAfterRestart() {
+        val orgId = "org_test_multigroup_retry"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val pageId = Ids.mint("obj", rng)
+        val submittedConflictId = "cnf_00000000000000000000000021"
+        val secondConflictId = "cnf_00000000000000000000000022"
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val keyGen1 = ByteArray(32).also { rng.nextBytes(it) }
+        val envGen1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyGen1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        val serverPageCt = NoteCrypto.sealContent(
+            keyGen1,
+            containerId,
+            pageId,
+            ContentKind.OBJECT,
+            PayloadCodec.serialize(
+                ObjectPayload.Page(
+                    title = "Server version",
+                    body = NoteDocument.fromPlainText("Server body").toWireJson(),
+                    section = null,
+                    order = "a0",
+                    level = 0,
+                    legacy = null,
+                ),
+            ).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+        val submittedPayload = ObjectPayload.Page(
+            title = "Submitted conflict",
+            body = NoteDocument.fromPlainText("First group body").toWireJson(),
+            section = null,
+            order = "a0",
+            level = 0,
+            legacy = null,
+        )
+        val secondPayload = ObjectPayload.Page(
+            title = "Second conflict",
+            body = NoteDocument.fromPlainText("Second group body").toWireJson(),
+            section = null,
+            order = "a0",
+            level = 0,
+            legacy = null,
+        )
+        val submittedCt = NoteCrypto.sealContent(
+            keyGen1,
+            containerId,
+            pageId,
+            ContentKind.OBJECT,
+            PayloadCodec.serialize(submittedPayload).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+        val secondCt = NoteCrypto.sealContent(
+            keyGen1,
+            containerId,
+            pageId,
+            ContentKind.OBJECT,
+            PayloadCodec.serialize(secondPayload).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+
+        val resolvedIds = LinkedHashSet<String>()
+        val createdTitles = mutableListOf<String>()
+        var failSecondCopyUpload = true
+        var createSeq = 0
+        var pagePutCount = 0
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            when {
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> {
+                    val b = JSONArray()
+                        .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envGen1)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path == "/api/v1/objects/$pageId" -> {
+                    pagePutCount++
+                    val b = """{"conflictId":"$submittedConflictId"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(409, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/objects/$pageId" -> {
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    ex.responseHeaders.add("X-Kynotes-Version", "2")
+                    ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
+                    ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-03T00:00:00Z")
+                    ex.sendResponseHeaders(200, serverPageCt.size.toLong())
+                    ex.responseBody.use { it.write(serverPageCt) }
+                }
+                method == "GET" && path == "/api/v1/objects/$pageId/conflicts" -> {
+                    val b = JSONArray()
+                        .put(
+                            JSONObject()
+                                .put("id", submittedConflictId)
+                                .put("baseVersion", 1L)
+                                .put("currentVersion", 2L)
+                                .put("keyGeneration", 1L)
+                                .put("createdAt", "2026-12-03T00:00:01Z")
+                                .put("resolved", submittedConflictId in resolvedIds),
+                        )
+                        .put(
+                            JSONObject()
+                                .put("id", secondConflictId)
+                                .put("baseVersion", 1L)
+                                .put("currentVersion", 2L)
+                                .put("keyGeneration", 1L)
+                                .put("createdAt", "2026-12-03T00:00:02Z")
+                                .put("resolved", secondConflictId in resolvedIds),
+                        )
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/conflicts/$submittedConflictId" -> {
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    ex.sendResponseHeaders(200, submittedCt.size.toLong())
+                    ex.responseBody.use { it.write(submittedCt) }
+                }
+                method == "GET" && path == "/api/v1/conflicts/$secondConflictId" -> {
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    ex.sendResponseHeaders(200, secondCt.size.toLong())
+                    ex.responseBody.use { it.write(secondCt) }
+                }
+                method == "POST" && path == "/api/v1/containers/$containerId/objects" -> {
+                    createSeq++
+                    if (failSecondCopyUpload && createSeq == 2) {
+                        val b = """{"error":"503 on second copy"}""".toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(503, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    } else {
+                        val newId = "obj_${"%026d".format(200 + createSeq)}"
+                        val b = JSONObject().put("id", newId).toString().toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(201, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                }
+                method == "PUT" && path.startsWith("/api/v1/objects/obj_") -> {
+                    val oid = path.removePrefix("/api/v1/objects/")
+                    val ct = ex.requestBody.readBytes()
+                    val opened = NoteCrypto.openContent(keyGen1, containerId, oid, ContentKind.OBJECT, ct, false)
+                    val parsed = PayloadCodec.parse(String(opened.plaintext, StandardCharsets.UTF_8)) as ObjectPayload.Page
+                    createdTitles.add(parsed.title)
+                    val b = """{"version":1,"commitReceipt":"rec-$oid"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path.endsWith("/resolve") -> {
+                    val cid = path.removePrefix("/api/v1/conflicts/").removeSuffix("/resolve")
+                    resolvedIds.add(cid)
+                    val b = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                else -> {
+                    val b = "[]".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+            }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        var persistedQueue = listOf(
+            PendingEdit(
+                containerId = containerId,
+                objectId = pageId,
+                payload = submittedPayload,
+                baseVersion = 1L,
+                idempotencyKey = "idem-multigroup",
+            ),
+        )
+        var persistedResolutions = emptyList<String>()
+
+        // Pass 1: group 1 (submitted) uploads & resolves cleanly; group 2 copy creation fails with 503.
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingEdits(persistedQueue)
+            engine.loadPendingConflictResolutions(persistedResolutions)
+            var threw = false
+            try {
+                engine.flushPendingEditsDetailed(creds) {
+                    persistedQueue = engine.pendingEditsSnapshot()
+                    persistedResolutions = engine.pendingConflictResolutionsSnapshot()
+                }
+            } catch (e: ApiException) {
+                threw = e.status == 503
+            }
+            assertTrue("503 on second copy upload must propagate", threw)
+        }
+        assertEquals(1, persistedQueue.size)
+        assertTrue("submittedCopyCreated must be checkpointed before group 2 fails", persistedQueue.single().submittedCopyCreated)
+        assertTrue(submittedConflictId in resolvedIds)
+        assertEquals(listOf("Submitted conflict (conflict copy)"), createdTitles)
+
+        // Pass 2 on a fresh engine (simulated restart): resumes group 2 without re-uploading or duplicating group 1.
+        failSecondCopyUpload = false
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingEdits(persistedQueue)
+            engine.loadPendingConflictResolutions(persistedResolutions)
+            val flush = engine.flushPendingEditsDetailed(creds) {
+                persistedQueue = engine.pendingEditsSnapshot()
+                persistedResolutions = engine.pendingConflictResolutionsSnapshot()
+            }
+            assertEquals(1, flush.flushedCount)
+        }
+        assertTrue(persistedQueue.isEmpty())
+        assertEquals("Original page PUT should not be repeated once submittedCopyCreated is true", 1, pagePutCount)
+        assertEquals(
+            listOf("Submitted conflict (conflict copy)", "Second conflict (conflict copy)"),
+            createdTitles,
+        )
+    }
+
+    @Test
+    fun failedPendingConflictResolutionDoesNotBlockIndependentPendingEdits() {
+        val orgId = "org_test_nonblocking_resolve"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val healthyPageId = Ids.mint("obj", rng)
+        val stuckConflictId = "cnf_00000000000000000000000033"
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val keyGen1 = ByteArray(32).also { rng.nextBytes(it) }
+        val envGen1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyGen1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+
+        var healthySaved = false
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            when {
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> {
+                    val b = JSONArray()
+                        .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envGen1)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path == "/api/v1/conflicts/$stuckConflictId/resolve" -> {
+                    val b = """{"error":"resolve endpoint 503"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(503, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path == "/api/v1/objects/$healthyPageId" -> {
+                    ex.requestBody.readBytes()
+                    healthySaved = true
+                    val b = """{"version":3,"commitReceipt":"rec-healthy"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                else -> {
+                    val b = "[]".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+            }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingConflictResolutions(listOf(stuckConflictId))
+            engine.loadPendingEdits(
+                listOf(
+                    PendingEdit(
+                        containerId = containerId,
+                        objectId = healthyPageId,
+                        payload = ObjectPayload.Page(
+                            title = "Independent healthy edit",
+                            body = NoteDocument.fromPlainText("Must upload despite 503 on conflict resolve").toWireJson(),
+                            section = null,
+                            order = "a0",
+                            level = 0,
+                            legacy = null,
+                        ),
+                        baseVersion = 2L,
+                        idempotencyKey = "idem-healthy",
+                    ),
+                ),
+            )
+
+            val flush = engine.flushPendingEditsDetailed(creds)
+            assertTrue("Independent pending edit must flush even when conflict resolve returns 503", healthySaved)
+            assertEquals(1, flush.flushedCount)
+            assertTrue(engine.pendingEditsSnapshot().isEmpty())
+            assertEquals(listOf(stuckConflictId), engine.pendingConflictResolutionsSnapshot())
+        }
+    }
 }

@@ -104,6 +104,7 @@ data class PendingEdit(
     val payload: ObjectPayload,
     val baseVersion: Long,
     val idempotencyKey: String,
+    val submittedCopyCreated: Boolean = false,
 )
 
 data class RejectedEdit(
@@ -447,6 +448,7 @@ class NotesSyncEngine(
                     nextOrderAfterPage = nextOrderAfterPage,
                     submittedConflictId = result.conflictId,
                     submittedPayload = payload,
+                    skipSubmittedFallback = false,
                     onCheckpoint = onConflictCheckpoint,
                 )
                 pendingEdits.removeAll { it.objectId == page.id }
@@ -500,22 +502,37 @@ class NotesSyncEngine(
             )
         }
         // Resume any conflict resolutions whose recovery copy was already persisted on an earlier attempt.
+        // Retain failed resolution IDs for retry, but never block independent pending edits.
         for (cid in pendingConflictResolutions.toList()) {
             val resolved = tryResolveConflict(creds, cid)
             if (resolved) {
                 pendingConflictResolutions.remove(cid)
                 notifyProgress()
             } else {
-                return FlushResult(
-                    flushedCount = flushedCount,
-                    savedVersions = savedVersions,
-                    rejectedEdits = newlyRejected,
-                )
+                break
             }
         }
         val snapshot = pendingEdits.toList()
         for (edit in snapshot) {
             val pagePayload = edit.payload as? ObjectPayload.Page ?: continue
+            if (edit.submittedCopyCreated) {
+                // Our submitted edit's copy already uploaded on an earlier pass; resume remaining
+                // conflict recovery for this object without re-uploading or duplicating our copy.
+                recoverConflicts(
+                    creds = creds,
+                    containerId = edit.containerId,
+                    objectId = edit.objectId,
+                    nextOrderAfterPage = null,
+                    submittedConflictId = "",
+                    submittedPayload = pagePayload,
+                    skipSubmittedFallback = true,
+                    onCheckpoint = { notifyProgress() },
+                )
+                pendingEdits.removeAll { it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey }
+                flushedCount++
+                notifyProgress()
+                continue
+            }
             val tempPage = NotePage(
                 id = edit.objectId,
                 title = pagePayload.title,
@@ -642,6 +659,14 @@ class NotesSyncEngine(
         }
     }
 
+    private fun markSubmittedCopyCreated(objectId: String) {
+        for (i in pendingEdits.indices) {
+            if (pendingEdits[i].objectId == objectId && !pendingEdits[i].submittedCopyCreated) {
+                pendingEdits[i] = pendingEdits[i].copy(submittedCopyCreated = true)
+            }
+        }
+    }
+
     private fun recoverConflicts(
         creds: SessionCredentials,
         containerId: String,
@@ -649,6 +674,7 @@ class NotesSyncEngine(
         nextOrderAfterPage: String?,
         submittedConflictId: String,
         submittedPayload: ObjectPayload.Page,
+        skipSubmittedFallback: Boolean = false,
         onCheckpoint: (() -> Unit)? = null,
     ): PageSaveOutcome.RecoveredConflict {
         val floor = trust.containers[containerId] ?: ContainerTrustFloor()
@@ -698,7 +724,9 @@ class NotesSyncEngine(
         }
         // If the server conflict record for our just-submitted edit could not be read/decrypted/parsed,
         // fall back to the locally readable submittedPayload so the user's edit is never silently lost.
-        if (submittedConflictId.isBlank() || submittedConflictId !in recoveredServerConflictIds) {
+        val usedSubmittedFallback = !skipSubmittedFallback &&
+            (submittedConflictId.isBlank() || submittedConflictId !in recoveredServerConflictIds)
+        if (usedSubmittedFallback) {
             rejected.add(NotebookHierarchy.RejectedConflict(id = "", createdAt = "", payload = submittedPayload))
         }
 
@@ -709,7 +737,16 @@ class NotesSyncEngine(
             serverLegacy = serverPage.legacy,
         )
         for (id in grouped.resolveOnlyIds) {
-            if (id.isBlank()) continue
+            if (id.isBlank()) {
+                if (usedSubmittedFallback) {
+                    markSubmittedCopyCreated(objectId)
+                    onCheckpoint?.invoke()
+                }
+                continue
+            }
+            if (submittedConflictId.isNotBlank() && id == submittedConflictId) {
+                markSubmittedCopyCreated(objectId)
+            }
             pendingConflictResolutions.add(id)
             onCheckpoint?.invoke()
             if (tryResolveConflict(creds, id)) {
@@ -739,16 +776,23 @@ class NotesSyncEngine(
             cursorOrder = copy.order
             createdCopies.add(copy)
             // Persist completed copy creation BEFORE resolving conflicts so a transient resolve
-            // error resumes resolution on retry instead of creating duplicate copies.
+            // or later-group failure resumes cleanly without duplicating this copy.
+            val includesSubmitted = (submittedConflictId.isNotBlank() && submittedConflictId in group.conflictIds) ||
+                (usedSubmittedFallback && group.conflictIds.any { it.isBlank() })
+            if (includesSubmitted) {
+                markSubmittedCopyCreated(objectId)
+            }
             val nonBlankIds = group.conflictIds.filter { it.isNotBlank() }
             if (nonBlankIds.isNotEmpty()) {
                 pendingConflictResolutions.addAll(nonBlankIds)
+            }
+            if (includesSubmitted || nonBlankIds.isNotEmpty()) {
                 onCheckpoint?.invoke()
-                for (cid in nonBlankIds) {
-                    if (tryResolveConflict(creds, cid)) {
-                        pendingConflictResolutions.remove(cid)
-                        onCheckpoint?.invoke()
-                    }
+            }
+            for (cid in nonBlankIds) {
+                if (tryResolveConflict(creds, cid)) {
+                    pendingConflictResolutions.remove(cid)
+                    onCheckpoint?.invoke()
                 }
             }
         }
