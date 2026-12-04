@@ -762,11 +762,13 @@ class NotesSyncEngine(
             keyrings[containerId] = ring
             key = ring[remote.keyGeneration] ?: return null
         }
-        val plain = String(
-            NoteCrypto.openContent(key, containerId, objectId, ContentKind.OBJECT, remote.bytes, !floor.migratedV2).plaintext,
-            StandardCharsets.UTF_8,
-        )
-        val remotePayload = PayloadCodec.parse(plain) as? ObjectPayload.Page ?: return null
+        val remotePayload = runCatching {
+            val plain = String(
+                NoteCrypto.openContent(key, containerId, objectId, ContentKind.OBJECT, remote.bytes, !floor.migratedV2).plaintext,
+                StandardCharsets.UTF_8,
+            )
+            PayloadCodec.parse(plain) as? ObjectPayload.Page
+        }.getOrNull() ?: return null
         val matches = remotePayload.title == expected.title &&
             remotePayload.body == expected.body &&
             remotePayload.section == expected.section &&
@@ -1066,10 +1068,10 @@ class NotesSyncEngine(
             }
             val cKey = ring[conflict.keyGeneration] ?: continue
             val cBytes = client.readConflict(creds, conflict.id)
-            val opened = runCatching {
-                NoteCrypto.openContent(cKey, containerId, objectId, ContentKind.OBJECT, cBytes, !floor.migratedV2)
+            val parsed = runCatching {
+                val opened = NoteCrypto.openContent(cKey, containerId, objectId, ContentKind.OBJECT, cBytes, !floor.migratedV2)
+                PayloadCodec.parse(String(opened.plaintext, StandardCharsets.UTF_8)) as? ObjectPayload.Page
             }.getOrNull() ?: continue
-            val parsed = PayloadCodec.parse(String(opened.plaintext, StandardCharsets.UTF_8)) as? ObjectPayload.Page ?: continue
             recoveredServerConflictIds.add(conflict.id)
             rejected.add(NotebookHierarchy.RejectedConflict(conflict.id, conflict.createdAt, parsed))
         }
