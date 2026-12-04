@@ -364,4 +364,32 @@ class NoteDocumentTest {
         val parsed = NoteDocument.parse(deepJson)
         assertEquals(deepJson, parsed.toPlainText())
     }
+
+    @Test
+    fun unknownBlockNoteInlineNodePreservesBlockVerbatim() {
+        val raw = """
+            {
+              "format": "kynotes.blocknote.v1",
+              "document": [
+                {
+                  "id": "p-mention",
+                  "type": "paragraph",
+                  "content": [
+                    {"type": "text", "text": "Hi ", "styles": {}},
+                    {"type": "mention", "props": {"user": "alice"}}
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = NoteDocument.parse(raw)
+        assertEquals(1, parsed.blocks.size)
+        assertEquals(BlockType.UNSUPPORTED, parsed.blocks[0].type)
+        val out = org.json.JSONObject(parsed.toWireJson())
+            .getJSONArray("document")
+            .getJSONObject(0)
+        assertEquals("p-mention", out.getString("id"))
+        assertEquals("mention", out.getJSONArray("content").getJSONObject(1).getString("type"))
+        assertEquals("alice", out.getJSONArray("content").getJSONObject(1).getJSONObject("props").getString("user"))
+    }
 }

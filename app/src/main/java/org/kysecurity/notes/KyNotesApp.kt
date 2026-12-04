@@ -58,7 +58,8 @@ class KyNotesApp : Application() {
         trustStore = TrustStore(this)
         preferencesStore = PreferencesStore(this)
         workspaceCoordinator = WorkspaceCoordinator(
-            clearCache = { noteCache.clear() },
+            clearCache = { noteCache.clearSnapshots() },
+            clearDrafts = { noteCache.clearDrafts() },
             cleanupScope = appScope,
         )
         authApi = DeviceTls.authApi()
@@ -138,7 +139,7 @@ class KyNotesApp : Application() {
     private fun persistDraftsAsync(origin: String, userId: String, epoch: Long) {
         val scope = origin to userId
         appScope.launch {
-            workspaceCoordinator.run(epoch) { isStillCurrent ->
+            workspaceCoordinator.runDraft(epoch) { isStillCurrent ->
                 if (isStillCurrent()) {
                     val snapshot = _scopedDrafts.value
                     val toSave = if (snapshot.scope == scope) snapshot.drafts else emptyMap()

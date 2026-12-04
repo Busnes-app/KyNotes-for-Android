@@ -75,7 +75,10 @@ fun AppShell(
     noteCache: EncryptedNoteCache,
     trustStore: TrustStore,
     workspaceCoordinator: WorkspaceCoordinator = remember(noteCache) {
-        WorkspaceCoordinator(clearCache = { noteCache.clear() })
+        WorkspaceCoordinator(
+            clearCache = { noteCache.clearSnapshots() },
+            clearDrafts = { noteCache.clearDrafts() },
+        )
     },
     railOnRight: Boolean,
     drafts: Map<DraftKey, PageDraft> = emptyMap(),
@@ -208,27 +211,27 @@ fun AppShell(
     }
 
     LaunchedEffect(accountKey, sessionEpoch) {
-        val loaded = workspaceCoordinator.run(sessionEpoch) {
+        val persistedDrafts = workspaceCoordinator.runDraft(sessionEpoch) {
             withContext(Dispatchers.IO) {
-                val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
-                val persistedDrafts = account.userId.takeIf { it.isNotBlank() }
+                account.userId.takeIf { it.isNotBlank() }
                     ?.let { noteCache.loadDrafts(account.origin, it) }
                     .orEmpty()
-                cached to persistedDrafts
             }
         }
-        if (loaded != null) {
-            val (cached, persistedDrafts) = loaded
-            if (persistedDrafts.isNotEmpty()) {
-                onRestoreDrafts(persistedDrafts)
+        if (!persistedDrafts.isNullOrEmpty()) {
+            onRestoreDrafts(persistedDrafts)
+        }
+        val cached = workspaceCoordinator.run(sessionEpoch) {
+            withContext(Dispatchers.IO) {
+                account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
             }
-            if (cached != null) {
-                snapshots = cached.snapshots
-                pendingCount = cached.pendingEdits.size
-                if (selectedNotebookId == null && cached.snapshots.isNotEmpty()) {
-                    selectedNotebookId = cached.snapshots.first().notebook.id
-                    selectedSectionId = cached.snapshots.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
-                }
+        }
+        if (cached != null) {
+            snapshots = cached.snapshots
+            pendingCount = cached.pendingEdits.size
+            if (selectedNotebookId == null && cached.snapshots.isNotEmpty()) {
+                selectedNotebookId = cached.snapshots.first().notebook.id
+                selectedSectionId = cached.snapshots.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
             }
         }
         if (workspaceCoordinator.isCurrent(sessionEpoch)) {

@@ -270,4 +270,53 @@ class WorkspaceCacheSecurityTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun draftPersistenceIsNotBlockedByInFlightSyncAndStillFencesSignOut() = runBlocking {
+        val root = Files.createTempDirectory("kynotes-draft-mutex-test").toFile()
+        val cacheDir = File(root, "kynotes_cache").apply { mkdirs() }
+        val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val cache = testCache(cacheDir)
+            val coordinator = WorkspaceCoordinator(
+                clearCache = { cache.clearSnapshots() },
+                clearDrafts = { cache.clearDrafts() },
+                cleanupScope = cleanupScope,
+            )
+            val origin = "https://notes.example.com"
+            val userId = "usr_01h0000000000000000000088"
+            val key = DraftKey("cnt_01h0000000000000000000001", "obj_01h0000000000000000000001")
+            val draft = PageDraft("Typed during sync", NoteDocument.fromPlainText("Live edit"), 1L, 1L)
+            val epoch = coordinator.currentEpoch()
+
+            val syncEntered = CompletableDeferred<Unit>()
+            val allowSyncFinish = CompletableDeferred<Unit>()
+            val syncJob = async(Dispatchers.IO) {
+                coordinator.run(epoch) {
+                    syncEntered.complete(Unit)
+                    allowSyncFinish.await()
+                    "synced"
+                }
+            }
+            syncEntered.await()
+
+            // Draft write MUST complete immediately while syncJob still holds the workspace mutex.
+            val wroteDraft = coordinator.runDraft(epoch) { isStillCurrent ->
+                if (isStillCurrent()) cache.saveDrafts(origin, userId, mapOf(key to draft))
+                true
+            }
+            assertEquals(true, wroteDraft)
+            assertEquals("Typed during sync", cache.loadDrafts(origin, userId)[key]?.title)
+
+            // Sign-out invalidates both and clears drafts cleanly.
+            coordinator.invalidateAndClear()
+            allowSyncFinish.complete(Unit)
+            assertNull(syncJob.await())
+            coordinator.drainPendingClear()
+            assertTrue(cache.loadDrafts(origin, userId).isEmpty())
+        } finally {
+            cleanupScope.cancel()
+            root.deleteRecursively()
+        }
+    }
 }

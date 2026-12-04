@@ -179,11 +179,22 @@ class EncryptedNoteCache internal constructor(
     }
 
     @Synchronized
-    fun clear() {
-        dir.listFiles()?.forEach { it.delete() }
+    fun clearSnapshots() {
+        dir.listFiles()?.filterNot { it.name.contains(".drafts.") }?.forEach { it.delete() }
         if (legacyFile != null && legacyFile.exists()) {
             legacyFile.delete()
         }
+    }
+
+    @Synchronized
+    fun clearDrafts() {
+        dir.listFiles()?.filter { it.name.contains(".drafts.") }?.forEach { it.delete() }
+    }
+
+    @Synchronized
+    fun clear() {
+        clearSnapshots()
+        clearDrafts()
     }
 
     private fun normalizeOrigin(origin: String): String = origin.trim().trimEnd('/').lowercase()

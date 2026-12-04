@@ -36,12 +36,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import org.kysecurity.notes.R
 import org.kysecurity.notes.core.BlockType
@@ -291,6 +299,10 @@ private fun BlockListTree(
                     else -> Unit
                 }
 
+                val linkColor = MaterialTheme.colorScheme.primary
+                val spanTransformation = remember(block.spans, linkColor) {
+                    SpanVisualTransformation(block.spans, linkColor)
+                }
                 BasicTextField(
                     value = block.plainText,
                     onValueChange = { text ->
@@ -301,6 +313,7 @@ private fun BlockListTree(
                     readOnly = isReadOnly,
                     textStyle = baseStyle.copy(color = MaterialTheme.colorScheme.onSurface),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    visualTransformation = spanTransformation,
                     modifier = Modifier
                         .weight(1f)
                         .padding(vertical = 4.dp)
@@ -334,21 +347,64 @@ private fun BlockListTree(
 }
 
 @Composable
-private fun blockTextStyle(block: NoteBlock): TextStyle {
-    val styles = block.spans.firstOrNull()?.styles ?: InlineStyles()
-    val base = when (block.type) {
-        BlockType.HEADING -> when (block.headingLevel) {
-            1 -> MaterialTheme.typography.headlineSmall
-            2 -> MaterialTheme.typography.titleLarge
-            else -> MaterialTheme.typography.titleMedium
-        }
-        BlockType.CODE_BLOCK -> MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace)
-        BlockType.QUOTE -> MaterialTheme.typography.bodyLarge.copy(fontStyle = FontStyle.Italic)
-        else -> MaterialTheme.typography.bodyLarge
+private fun blockTextStyle(block: NoteBlock): TextStyle = when (block.type) {
+    BlockType.HEADING -> when (block.headingLevel) {
+        1 -> MaterialTheme.typography.headlineSmall
+        2 -> MaterialTheme.typography.titleLarge
+        else -> MaterialTheme.typography.titleMedium
     }
-    return base.copy(
-        fontWeight = if (styles.bold) FontWeight.Bold else base.fontWeight,
-        fontStyle = if (styles.italic) FontStyle.Italic else base.fontStyle,
-        fontFamily = if (styles.code) FontFamily.Monospace else base.fontFamily,
-    )
+    BlockType.CODE_BLOCK -> MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace)
+    BlockType.QUOTE -> MaterialTheme.typography.bodyLarge.copy(fontStyle = FontStyle.Italic)
+    else -> MaterialTheme.typography.bodyLarge
+}
+
+/**
+ * Renders per-span inline formatting (bold, italic, underline, strike, inline code, links) on
+ * top of `block.plainText` without disturbing cursor offsets or span-preserving plain-text edits.
+ */
+private class SpanVisualTransformation(
+    private val spans: List<InlineSpan>,
+    private val linkColor: Color,
+) : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        if (spans.isEmpty() || text.isEmpty()) {
+            return TransformedText(text, OffsetMapping.Identity)
+        }
+        val styled = buildAnnotatedString {
+            append(text.text)
+            var cursor = 0
+            for (span in spans) {
+                val len = span.text.length
+                if (len <= 0) continue
+                val start = cursor
+                val end = (cursor + len).coerceAtMost(text.length)
+                cursor = end
+                if (start >= end) break
+                val s = span.styles
+                val isLink = !span.linkHref.isNullOrBlank()
+                if (!s.isEmpty || isLink) {
+                    val decoration = when {
+                        (s.underline || isLink) && s.strike -> TextDecoration.combine(
+                            listOf(TextDecoration.Underline, TextDecoration.LineThrough),
+                        )
+                        s.underline || isLink -> TextDecoration.Underline
+                        s.strike -> TextDecoration.LineThrough
+                        else -> null
+                    }
+                    addStyle(
+                        SpanStyle(
+                            fontWeight = if (s.bold) FontWeight.Bold else null,
+                            fontStyle = if (s.italic) FontStyle.Italic else null,
+                            fontFamily = if (s.code) FontFamily.Monospace else null,
+                            textDecoration = decoration,
+                            color = if (isLink) linkColor else Color.Unspecified,
+                        ),
+                        start = start,
+                        end = end,
+                    )
+                }
+            }
+        }
+        return TransformedText(styled, OffsetMapping.Identity)
+    }
 }
