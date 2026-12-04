@@ -102,7 +102,19 @@ class NoteModelTest {
         val deepOuter = """{"type":"page","title":"Boom","extra":""" + "[".repeat(10_000) + "]".repeat(10_000) + "}"
         assertNull(PayloadCodec.parse(deepOuter))
 
-        // Brackets inside a string literal must not falsely trip the nesting guard.
+        // Lenient org.json constructs (single quotes, comments, unquoted keys) must also be
+        // rejected before org.json runs so they cannot disguise deep nesting.
+        val singleQuoteBypass = """{"a":'"',"b":""" + "[".repeat(10_000) + "]".repeat(10_000) + ""","c":'"'}"""
+        assertNull(PayloadCodec.parse(singleQuoteBypass))
+        val lineCommentBypass = "// \"\n" + """{"type":"page","x":""" + "[".repeat(10_000) + "]".repeat(10_000) + "}"
+        assertNull(PayloadCodec.parse(lineCommentBypass))
+        val blockCommentBypass = "/* \" */" + """{"type":"page","x":""" + "[".repeat(10_000) + "]".repeat(10_000) + "}"
+        assertNull(PayloadCodec.parse(blockCommentBypass))
+        val hashCommentBypass = "# \"\n" + """{"type":"page","x":""" + "[".repeat(10_000) + "]".repeat(10_000) + "}"
+        assertNull(PayloadCodec.parse(hashCommentBypass))
+        assertNull(PayloadCodec.parse("""{unquoted: "value"}"""))
+
+        // Brackets inside a strict RFC 8259 string literal must not falsely trip the nesting guard.
         val stringWithBrackets = """{"type":"page","title":"Ok","body":"${"[".repeat(200)}"}"""
         val parsed = PayloadCodec.parse(stringWithBrackets) as? ObjectPayload.Page
         assertEquals("Ok", parsed?.title)

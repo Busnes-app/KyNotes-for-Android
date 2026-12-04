@@ -625,13 +625,17 @@ data class NoteDocument(
                 val node = arr.optJSONObject(i) ?: continue
                 when (node.optString("type")) {
                     "paragraph" -> out.add(NoteBlock(BlockType.PARAGRAPH, parseTipTapInline(node.optJSONArray("content"), lossless, depth + 1)))
-                    "heading" -> out.add(
-                        NoteBlock(
-                            BlockType.HEADING,
-                            parseTipTapInline(node.optJSONArray("content"), lossless, depth + 1),
-                            headingLevel = (node.optJSONObject("attrs")?.optInt("level", 1) ?: 1).coerceIn(1, 3),
-                        ),
-                    )
+                    "heading" -> {
+                        val rawLevel = node.optJSONObject("attrs")?.optInt("level", 1) ?: 1
+                        if (rawLevel !in 1..3) lossless[0] = false
+                        out.add(
+                            NoteBlock(
+                                BlockType.HEADING,
+                                parseTipTapInline(node.optJSONArray("content"), lossless, depth + 1),
+                                headingLevel = rawLevel.coerceIn(1, 3),
+                            ),
+                        )
+                    }
                     "bulletList" -> parseTipTapList(node.optJSONArray("content"), BlockType.BULLET_LIST_ITEM, out, lossless, depth + 1)
                     "orderedList" -> parseTipTapList(node.optJSONArray("content"), BlockType.NUMBERED_LIST_ITEM, out, lossless, depth + 1)
                     "blockquote" -> {
