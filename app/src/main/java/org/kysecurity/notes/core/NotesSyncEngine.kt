@@ -1469,7 +1469,20 @@ class NotesSyncEngine(
         if (finalized.digest.isNotEmpty() && !finalized.digest.equals(expectedDigest, ignoreCase = true)) {
             throw GeneralSecurityException("Server finalized attachment digest does not match uploaded ciphertext")
         }
-        client.attachToObject(creds, pageId, finalized.attachmentId, pageVersion)
+        var attachVersion = pageVersion
+        var attachAttempts = 0
+        while (true) {
+            try {
+                client.attachToObject(creds, pageId, finalized.attachmentId, attachVersion)
+                break
+            } catch (e: ApiException) {
+                if (e.status != 409 || attachAttempts >= 2) throw e
+                val latestVersion = client.readObject(creds, pageId).version
+                if (latestVersion == attachVersion) throw e
+                attachVersion = latestVersion
+                attachAttempts++
+            }
+        }
         val meta = SharingAndAttachments.parseAttachmentMetaJson(metaJson)
         return DecryptedAttachment(
             id = finalized.attachmentId,

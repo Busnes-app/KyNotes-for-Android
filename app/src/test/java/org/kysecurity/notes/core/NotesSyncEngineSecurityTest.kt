@@ -5240,4 +5240,163 @@ class NotesSyncEngineSecurityTest {
             assertEquals(submittedBody, parsedCopy.body)
         }
     }
+
+    @Test
+    fun uploadAttachmentRetriesAttachOnVersionConflictWithoutReuploading() {
+        val orgId = "org_test_attachment_attach_retry"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val pageId = Ids.mint("obj", rng)
+        val uploadId = "ups_00000000000000000000000001"
+        val attachmentId = Ids.mint("att", rng)
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val key1 = ByteArray(32).also { rng.nextBytes(it) }
+        val env1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = key1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        val serverPageCt = NoteCrypto.sealContent(
+            key1,
+            containerId,
+            pageId,
+            ContentKind.OBJECT,
+            PayloadCodec.serialize(
+                ObjectPayload.Page(
+                    title = "Updated Server Page",
+                    body = NoteDocument.fromPlainText("Latest").toWireJson(),
+                    section = null,
+                    order = "a0",
+                    level = 0,
+                    legacy = null,
+                ),
+            ).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+
+        var createUploads = 0
+        var chunkUploads = 0
+        var finalizeUploads = 0
+        var expectedDigestFromCreate = ""
+        var uploadedBytes = 0L
+        val attachVersions = mutableListOf<Long>()
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            when {
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> {
+                    val b = JSONArray()
+                        .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(env1)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path == "/api/v1/containers/$containerId/uploads" -> {
+                    createUploads++
+                    val body = JSONObject(String(ex.requestBody.readBytes(), StandardCharsets.UTF_8))
+                    expectedDigestFromCreate = body.getString("expectedDigest")
+                    val b = JSONObject()
+                        .put("uploadId", uploadId)
+                        .put("chunkBytes", 65536)
+                        .put("nextChunk", 0L)
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(201, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PATCH" && path == "/api/v1/uploads/$uploadId" -> {
+                    chunkUploads++
+                    uploadedBytes += ex.requestBody.readBytes().size.toLong()
+                    val b = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path == "/api/v1/uploads/$uploadId/finalize" -> {
+                    finalizeUploads++
+                    ex.requestBody.readBytes()
+                    val b = JSONObject()
+                        .put("attachmentId", attachmentId)
+                        .put("digest", expectedDigestFromCreate)
+                        .put("bytes", uploadedBytes)
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path == "/api/v1/objects/$pageId/attachments" -> {
+                    val body = JSONObject(String(ex.requestBody.readBytes(), StandardCharsets.UTF_8))
+                    val version = body.getLong("objectVersion")
+                    attachVersions.add(version)
+                    if (version < 3L) {
+                        val b = """{"error":"version_conflict","currentVersion":3}""".toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(409, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    } else {
+                        val b = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(200, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                }
+                method == "GET" && path == "/api/v1/objects/$pageId" -> {
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    ex.responseHeaders.add("X-Kynotes-Version", "3")
+                    ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
+                    ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-04T00:00:00Z")
+                    ex.sendResponseHeaders(200, serverPageCt.size.toLong())
+                    ex.responseBody.use { it.write(serverPageCt) }
+                }
+                else -> {
+                    val b = "[]".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+            }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            val attached = engine.uploadAttachment(
+                creds = creds,
+                containerId = containerId,
+                pageId = pageId,
+                pageVersion = 1L,
+                name = "report.pdf",
+                mimeType = "application/pdf",
+                plaintextBytes = "attachment payload".toByteArray(StandardCharsets.UTF_8),
+            )
+            assertEquals(attachmentId, attached.id)
+            assertEquals("report.pdf", attached.name)
+            assertEquals("Must create upload session once without re-uploading", 1, createUploads)
+            assertEquals("Must upload chunk once without re-uploading", 1, chunkUploads)
+            assertEquals("Must finalize once without re-uploading", 1, finalizeUploads)
+            assertEquals(listOf(1L, 3L), attachVersions)
+        }
+    }
 }

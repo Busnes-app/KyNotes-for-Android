@@ -175,6 +175,8 @@ fun AppShell(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val latestDraftsState = rememberUpdatedState(drafts)
+    val latestSnapshotsState = rememberUpdatedState(snapshots)
+    val latestAttachmentPageVersionState = rememberUpdatedState(attachmentPageVersion)
 
     val creds = remember(account) {
         SessionCredentials(
@@ -443,10 +445,6 @@ fun AppShell(
             syncStatus = "Refused unsupported document URI"
             return@rememberLauncherForActivityResult
         }
-        val liveVersion = snapshots.firstOrNull { it.notebook.id == cid }
-            ?.pages
-            ?.firstOrNull { it.id == pid }
-            ?.version
         scope.launch {
             syncStatus = "Encrypting and uploading attachment…"
             try {
@@ -476,13 +474,22 @@ fun AppShell(
                     } ?: error("Could not read selected file")
                     workspaceCoordinator.run(sessionEpoch) {
                         val cached = noteCache.load(account.origin, account.userId)
-                        val resolvedVersion = liveVersion
-                            ?: cached?.snapshots
-                                ?.firstOrNull { it.notebook.id == cid }
-                                ?.pages
-                                ?.firstOrNull { it.id == pid }
-                                ?.version
-                            ?: attachmentPageVersion
+                        val cachedVersion = cached?.snapshots
+                            ?.firstOrNull { it.notebook.id == cid }
+                            ?.pages
+                            ?.firstOrNull { it.id == pid }
+                            ?.version
+                        val liveVersion = latestSnapshotsState.value
+                            .firstOrNull { it.notebook.id == cid }
+                            ?.pages
+                            ?.firstOrNull { it.id == pid }
+                            ?.version
+                        val fallbackVersion = latestAttachmentPageVersionState.value
+                        val resolvedVersion = listOfNotNull(
+                            cachedVersion,
+                            liveVersion,
+                            fallbackVersion.takeIf { it > 0L },
+                        ).maxOrNull() ?: fallbackVersion
                         withEngine(cached) { engine ->
                             val added = engine.uploadAttachment(
                                 creds = creds,
