@@ -541,16 +541,22 @@ fun AppShell(
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
                                             val next = if (containerId == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID) {
-                                                engine.dismissRejectedEdit(pageId)
-                                                engine.discardPendingEdits(pageId)
-                                                val nonRecoveryPages = base
-                                                    .filterNot { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID }
-                                                    .flatMap { snap -> snap.pages.map { DraftKey(snap.notebook.id, it.id) } }
-                                                    .toSet()
-                                                val orphanedKeys = currentDrafts.keys.filter {
-                                                    it.pageId == pageId && it !in nonRecoveryPages
+                                                val sourceKey = NotesSyncEngine.parseRecoveryPageId(pageId)
+                                                if (sourceKey != null) {
+                                                    engine.dismissRejectedEdit(sourceKey.containerId, sourceKey.pageId)
+                                                    engine.discardPendingEdits(sourceKey.containerId, sourceKey.pageId)
+                                                    dismissedDraftKeys.add(sourceKey)
+                                                } else {
+                                                    engine.dismissRejectedEdit(pageId)
+                                                    engine.discardPendingEdits(pageId)
+                                                    val nonRecoveryPages = base
+                                                        .filterNot { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID }
+                                                        .flatMap { snap -> snap.pages.map { DraftKey(snap.notebook.id, it.id) } }
+                                                        .toSet()
+                                                    dismissedDraftKeys.addAll(
+                                                        currentDrafts.keys.filter { it.pageId == pageId && it !in nonRecoveryPages },
+                                                    )
                                                 }
-                                                dismissedDraftKeys.addAll(orphanedKeys)
                                                 dismissedDraftKeys.add(DraftKey(containerId, pageId))
                                                 NotesSyncEngine.applyOfflineOverlays(
                                                     snapshots = base,
@@ -560,7 +566,7 @@ fun AppShell(
                                                 )
                                             } else {
                                                 engine.deleteObject(creds, pageId)
-                                                engine.discardPendingEdits(pageId)
+                                                engine.discardPendingEdits(containerId, pageId)
                                                 dismissedDraftKeys.add(DraftKey(containerId, pageId))
                                                 base.map { s ->
                                                     if (s.notebook.id != containerId) s
