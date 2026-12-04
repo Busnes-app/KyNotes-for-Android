@@ -431,7 +431,14 @@ class NotesSyncEngine(
                 PageSaveOutcome.Saved(page.copy(version = result.version))
             }
             is SaveObjectResult.Conflict -> {
-                val recovered = recoverConflicts(creds, containerId, page.id, nextOrderAfterPage)
+                val recovered = recoverConflicts(
+                    creds = creds,
+                    containerId = containerId,
+                    objectId = page.id,
+                    nextOrderAfterPage = nextOrderAfterPage,
+                    submittedConflictId = result.conflictId,
+                    submittedPayload = payload,
+                )
                 pendingEdits.removeAll { it.objectId == page.id }
                 recovered
             }
@@ -466,10 +473,22 @@ class NotesSyncEngine(
      * deleted pages in writable notebooks are recovered as a new copy, and otherwise the edit is
      * moved to [rejectedEdits] so its content remains preserved for recovery.
      */
-    fun flushPendingEditsDetailed(creds: SessionCredentials): FlushResult {
+    fun flushPendingEditsDetailed(
+        creds: SessionCredentials,
+        onProgress: ((FlushResult) -> Unit)? = null,
+    ): FlushResult {
         var flushedCount = 0
         val savedVersions = LinkedHashMap<DraftKey, Long>()
         val newlyRejected = mutableListOf<RejectedEdit>()
+        fun notifyProgress() {
+            onProgress?.invoke(
+                FlushResult(
+                    flushedCount = flushedCount,
+                    savedVersions = LinkedHashMap(savedVersions),
+                    rejectedEdits = newlyRejected.toList(),
+                ),
+            )
+        }
         val snapshot = pendingEdits.toList()
         for (edit in snapshot) {
             val pagePayload = edit.payload as? ObjectPayload.Page ?: continue
@@ -505,6 +524,7 @@ class NotesSyncEngine(
                                     recoveredPageId = attempt.pageId,
                                 ),
                             )
+                            notifyProgress()
                         }
                         is RecoveryAttempt.PreservedLocally -> {
                             pendingEdits.removeAll { it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey }
@@ -517,6 +537,7 @@ class NotesSyncEngine(
                             newlyRejected.add(rejected)
                             rejectedEdits.removeAll { it.edit.objectId == edit.objectId }
                             rejectedEdits.add(rejected)
+                            notifyProgress()
                         }
                     }
                     continue
@@ -527,10 +548,12 @@ class NotesSyncEngine(
                 is PageSaveOutcome.Saved -> {
                     flushedCount++
                     savedVersions[DraftKey(edit.containerId, edit.objectId)] = outcome.page.version
+                    notifyProgress()
                 }
                 is PageSaveOutcome.RecoveredConflict -> {
                     flushedCount++
                     // Preserve conflict boundary: do not rebase newer drafts onto remote content.
+                    notifyProgress()
                 }
                 is PageSaveOutcome.QueuedOffline -> break
             }
@@ -578,6 +601,8 @@ class NotesSyncEngine(
         containerId: String,
         objectId: String,
         nextOrderAfterPage: String?,
+        submittedConflictId: String,
+        submittedPayload: ObjectPayload.Page,
     ): PageSaveOutcome.RecoveredConflict {
         val floor = trust.containers[containerId] ?: ContainerTrustFloor()
         val ring = keyrings[containerId] ?: openContainerRing(creds, containerId)
@@ -604,6 +629,7 @@ class NotesSyncEngine(
 
         val unresolved = client.listConflicts(creds, objectId).filter { !it.resolved }
         val rejected = mutableListOf<NotebookHierarchy.RejectedConflict>()
+        val recoveredServerConflictIds = HashSet<String>()
         for (conflict in unresolved) {
             val cKey = ring[conflict.keyGeneration] ?: continue
             val cBytes = client.readConflict(creds, conflict.id)
@@ -611,7 +637,13 @@ class NotesSyncEngine(
                 NoteCrypto.openContent(cKey, containerId, objectId, ContentKind.OBJECT, cBytes, !floor.migratedV2)
             }.getOrNull() ?: continue
             val parsed = PayloadCodec.parse(String(opened.plaintext, StandardCharsets.UTF_8)) as? ObjectPayload.Page ?: continue
+            recoveredServerConflictIds.add(conflict.id)
             rejected.add(NotebookHierarchy.RejectedConflict(conflict.id, conflict.createdAt, parsed))
+        }
+        // If the server conflict record for our just-submitted edit could not be read/decrypted/parsed,
+        // fall back to the locally readable submittedPayload so the user's edit is never silently lost.
+        if (submittedConflictId.isBlank() || submittedConflictId !in recoveredServerConflictIds) {
+            rejected.add(NotebookHierarchy.RejectedConflict(id = "", createdAt = "", payload = submittedPayload))
         }
 
         val grouped = NotebookHierarchy.groupConflicts(
@@ -621,7 +653,7 @@ class NotesSyncEngine(
             serverLegacy = serverPage.legacy,
         )
         for (id in grouped.resolveOnlyIds) {
-            client.resolveConflict(creds, id)
+            if (id.isNotBlank()) client.resolveConflict(creds, id)
         }
         val createdCopies = mutableListOf<NotePage>()
         var cursorOrder = serverPage.order
@@ -645,7 +677,7 @@ class NotesSyncEngine(
             cursorOrder = copy.order
             createdCopies.add(copy)
             for (cid in group.conflictIds) {
-                client.resolveConflict(creds, cid)
+                if (cid.isNotBlank()) client.resolveConflict(creds, cid)
             }
         }
         return PageSaveOutcome.RecoveredConflict(serverPage = serverPage, conflictCopies = createdCopies)

@@ -184,18 +184,21 @@ fun AppShell(
                     withContext(Dispatchers.IO) {
                         val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
                         withEngine(cached) { engine ->
-                            val flush = engine.flushPendingEditsDetailed(creds)
-                            if (flush.flushedCount > 0 || flush.rejectedEdits.isNotEmpty()) {
-                                flushedVersionsAfterFlush = flush.savedVersions
+                            val flush = engine.flushPendingEditsDetailed(creds) { partial ->
+                                flushedVersionsAfterFlush = partial.savedVersions
                                 pendingAfterFlush = engine.pendingEditsSnapshot().size
-                                val checkpointSnapshots = (cached?.snapshots ?: snapshots).map { snap ->
-                                    snap.copy(
-                                        pages = snap.pages.map { page ->
-                                            val v = flush.savedVersions[DraftKey(snap.notebook.id, page.id)]
-                                            if (v != null && page.version < v) page.copy(version = v) else page
-                                        },
-                                    )
-                                }
+                                val checkpointSnapshots = NotesSyncEngine.applyOfflineOverlays(
+                                    snapshots = (cached?.snapshots ?: snapshots).map { snap ->
+                                        snap.copy(
+                                            pages = snap.pages.map { page ->
+                                                val v = partial.savedVersions[DraftKey(snap.notebook.id, page.id)]
+                                                if (v != null && page.version < v) page.copy(version = v) else page
+                                            },
+                                        )
+                                    },
+                                    pendingEdits = engine.pendingEditsSnapshot(),
+                                    rejectedEdits = engine.rejectedEditsSnapshot(),
+                                )
                                 snapshotsAfterFlush = checkpointSnapshots
                                 persistCache(checkpointSnapshots, engine, isStillCurrent)
                             }
