@@ -116,6 +116,52 @@ object PageDrafts {
         }
         return if (changed) updated else drafts
     }
+
+    /**
+     * Merges [preserved] drafts (for example, restored from disk or reconstructed from a
+     * permanently rejected offline edit) into [existing] drafts without ever overwriting a newer
+     * in-memory draft already present for the same [DraftKey].
+     */
+    fun mergePreservingExisting(
+        existing: Map<DraftKey, PageDraft>,
+        preserved: Map<DraftKey, PageDraft>,
+    ): Map<DraftKey, PageDraft> =
+        if (preserved.isEmpty()) existing else preserved + existing
+
+    data class SyncDraftReconciliation(
+        val newlyPreserved: Map<DraftKey, PageDraft>,
+        val mergedDrafts: Map<DraftKey, PageDraft>,
+    )
+
+    /**
+     * Reconciles the up-to-date [liveDrafts] after a flush/sync finishes:
+     * - Advances base versions for cleanly flushed edits via [afterFlushed].
+     * - Reconstructs drafts from unrecovered [rejectedEdits] ONLY for keys absent from
+     *   [liveDrafts] so an older rejected offline save never overwrites a newer unsaved draft.
+     */
+    fun reconcileAfterSync(
+        liveDrafts: Map<DraftKey, PageDraft>,
+        savedVersions: Map<DraftKey, Long>,
+        rejectedEdits: List<RejectedEdit>,
+    ): SyncDraftReconciliation {
+        val advanced = afterFlushed(liveDrafts, savedVersions)
+        val newlyPreserved = LinkedHashMap<DraftKey, PageDraft>()
+        for (rejected in rejectedEdits) {
+            if (rejected.recoveredPageId != null) continue
+            val key = DraftKey(rejected.edit.containerId, rejected.edit.objectId)
+            if (key in advanced) continue
+            val payload = rejected.edit.payload as? ObjectPayload.Page ?: continue
+            newlyPreserved[key] = PageDraft(
+                title = payload.title,
+                document = NoteDocument.parse(payload.body),
+                baseVersion = rejected.edit.baseVersion,
+            )
+        }
+        return SyncDraftReconciliation(
+            newlyPreserved = newlyPreserved,
+            mergedDrafts = mergePreservingExisting(advanced, newlyPreserved),
+        )
+    }
 }
 
 data class NoteBlock(

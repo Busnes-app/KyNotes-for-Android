@@ -82,7 +82,7 @@ class KyNotesApp : Application() {
         val scope = origin to userId
         _scopedDrafts.update { current ->
             val inMemory = if (current.scope == scope) current.drafts else emptyMap()
-            ScopedDrafts(scope, persisted + inMemory)
+            ScopedDrafts(scope, PageDrafts.mergePreservingExisting(inMemory, persisted))
         }
     }
 

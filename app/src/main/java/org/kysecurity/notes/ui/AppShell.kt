@@ -32,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -116,6 +117,7 @@ fun AppShell(
     var syncStatus by remember(accountKey) { mutableStateOf<String?>(null) }
     var pendingCount by remember(accountKey) { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
+    val latestDraftsState = rememberUpdatedState(drafts)
 
     val creds = remember(account) {
         SessionCredentials(
@@ -183,7 +185,7 @@ fun AppShell(
     fun triggerSync(extraDrafts: Map<DraftKey, PageDraft> = emptyMap()) {
         scope.launch {
             syncStatus = "Syncing…"
-            val initialDrafts = extraDrafts + drafts
+            val initialDrafts = PageDrafts.mergePreservingExisting(latestDraftsState.value, extraDrafts)
             var flushedVersionsAfterFlush: Map<DraftKey, Long> = emptyMap()
             var pendingAfterFlush: Int? = null
             var snapshotsAfterFlush: List<NotebookSnapshot>? = null
@@ -243,26 +245,22 @@ fun AppShell(
                 if (outcome.savedVersions.isNotEmpty()) {
                     onDraftsFlushed(sessionEpoch, outcome.savedVersions)
                 }
-                val preservedDrafts = LinkedHashMap<DraftKey, PageDraft>()
-                for (rejected in outcome.rejectedEdits) {
-                    if (rejected.recoveredPageId == null) {
-                        val payload = rejected.edit.payload as? ObjectPayload.Page ?: continue
-                        preservedDrafts[DraftKey(rejected.edit.containerId, rejected.edit.objectId)] = PageDraft(
-                            title = payload.title,
-                            document = NoteDocument.parse(payload.body),
-                            baseVersion = rejected.edit.baseVersion,
-                        )
-                    }
+                // Read the latest recomposed drafts after network work so edits typed while sync
+                // was in flight are never dropped or overwritten by older rejected queued payloads.
+                val liveDraftsAfterSync = PageDrafts.mergePreservingExisting(latestDraftsState.value, extraDrafts)
+                val reconciled = PageDrafts.reconcileAfterSync(
+                    liveDrafts = liveDraftsAfterSync,
+                    savedVersions = outcome.savedVersions,
+                    rejectedEdits = outcome.rejectedEdits,
+                )
+                if (reconciled.newlyPreserved.isNotEmpty()) {
+                    onRestoreDrafts(reconciled.newlyPreserved)
                 }
-                if (preservedDrafts.isNotEmpty()) {
-                    onRestoreDrafts(preservedDrafts)
-                }
-                val latestDrafts = PageDrafts.afterFlushed(extraDrafts + drafts, outcome.savedVersions) + preservedDrafts
                 val finalSnapshots = NotesSyncEngine.applyOfflineOverlays(
                     snapshots = outcome.snapshots,
                     pendingEdits = outcome.pendingEdits,
                     rejectedEdits = outcome.allRejectedEdits,
-                    drafts = latestDrafts,
+                    drafts = reconciled.mergedDrafts,
                 )
                 snapshots = finalSnapshots
                 pendingCount = outcome.pendingEdits.size
@@ -311,7 +309,7 @@ fun AppShell(
                 account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
             }
         }
-        val startupDrafts = persistedDrafts.orEmpty() + drafts
+        val startupDrafts = PageDrafts.mergePreservingExisting(latestDraftsState.value, persistedDrafts.orEmpty())
         if (cached != null || startupDrafts.isNotEmpty()) {
             val hydrated = NotesSyncEngine.applyOfflineOverlays(
                 snapshots = cached?.snapshots.orEmpty(),
@@ -535,7 +533,7 @@ fun AppShell(
                     onDeletePage = { containerId, pageId ->
                         scope.launch {
                             try {
-                                val currentDrafts = drafts
+                                val currentDrafts = latestDraftsState.value
                                 val dismissedDraftKeys = mutableListOf<DraftKey>()
                                 val (updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {

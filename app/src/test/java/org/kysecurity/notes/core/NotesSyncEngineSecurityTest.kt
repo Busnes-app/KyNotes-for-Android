@@ -3926,4 +3926,226 @@ class NotesSyncEngineSecurityTest {
             assertTrue(afterDismiss.none { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID })
         }
     }
+
+    @Test
+    fun rejectedOfflineEditDoesNotOverwriteNewerUnsavedDraftAndInFlightDraftSurvivesRemoteDeletion() {
+        val orgId = "org_test_live_draft_reconcile"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val rejectedPageId = Ids.mint("obj", rng)
+        val inFlightDeletedPageId = Ids.mint("obj", rng)
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val keyA = ByteArray(32).also { rng.nextBytes(it) }
+        val envA = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyA,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        val metaA = b64.encodeToString(
+            NoteCrypto.sealContent(
+                contentKey = keyA,
+                containerId = containerId,
+                boundId = containerId,
+                kind = ContentKind.CONTAINER_META,
+                plaintext = JSONObject().put("name", "Work Notebook").toString().toByteArray(StandardCharsets.UTF_8),
+                random = rng,
+            ),
+        )
+        val remoteRejectedCt = NoteCrypto.sealContent(
+            contentKey = keyA,
+            containerId = containerId,
+            boundId = rejectedPageId,
+            kind = ContentKind.OBJECT,
+            plaintext = PayloadCodec.serialize(
+                ObjectPayload.Page(
+                    title = "Server version",
+                    body = NoteDocument.fromPlainText("Read-only server text").toWireJson(),
+                    section = null,
+                    order = "a0",
+                    level = 0,
+                    legacy = null,
+                ),
+            ).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+
+        // Simulate a live state holder (equivalent to rememberUpdatedState(drafts) in AppShell)
+        // that receives a newer draft while syncAll is in flight on the network.
+        var liveDrafts: Map<DraftKey, PageDraft> = mapOf(
+            DraftKey(containerId, rejectedPageId) to PageDraft(
+                title = "Edit B (newer unsaved draft)",
+                document = NoteDocument.fromPlainText("Newer unsaved typing B"),
+                baseVersion = 1L,
+                revision = 2L,
+            ),
+        )
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            when {
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", containerId)
+                            .put("kind", "shared")
+                            .put("metaCiphertext", metaA)
+                            .put("metaVersion", 1L)
+                            .put("keyGeneration", 1L)
+                            .put("sharedGeneration", 1L)
+                            .put("changeSeq", 2L)
+                            .put("migratedV2", true),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> {
+                    val b = JSONArray()
+                        .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envA)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path == "/api/v1/objects/$rejectedPageId" -> {
+                    val b = """{"error":"forbidden"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(403, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/changes" -> {
+                    // User types a new draft while syncAll is in flight, AND the remote page is deleted.
+                    liveDrafts = liveDrafts + (
+                        DraftKey(containerId, inFlightDeletedPageId) to PageDraft(
+                            title = "In-flight draft C",
+                            document = NoteDocument.fromPlainText("Typed while sync was running"),
+                            baseVersion = 1L,
+                            revision = 1L,
+                        )
+                    )
+                    val arr = JSONArray()
+                        .put(
+                            JSONObject()
+                                .put("id", rejectedPageId)
+                                .put("kind", "object")
+                                .put("changeSeq", 1L)
+                                .put("deleted", false),
+                        )
+                        .put(
+                            JSONObject()
+                                .put("id", inFlightDeletedPageId)
+                                .put("kind", "object")
+                                .put("changeSeq", 2L)
+                                .put("deleted", true),
+                        )
+                    val b = JSONObject()
+                        .put("changes", arr)
+                        .put("nextCursor", "2")
+                        .put("hasMore", false)
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/objects/$rejectedPageId" -> {
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    ex.responseHeaders.add("X-Kynotes-Version", "1")
+                    ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
+                    ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-04T00:00:00Z")
+                    ex.sendResponseHeaders(200, remoteRejectedCt.size.toLong())
+                    ex.responseBody.use { it.write(remoteRejectedCt) }
+                }
+                else -> {
+                    val b = "[]".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+            }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        val olderQueuedEditA = PendingEdit(
+            containerId = containerId,
+            objectId = rejectedPageId,
+            payload = ObjectPayload.Page(
+                title = "Edit A (older queued save)",
+                body = NoteDocument.fromPlainText("Older queued text A").toWireJson(),
+                section = null,
+                order = "a0",
+                level = 0,
+                legacy = null,
+            ),
+            baseVersion = 1L,
+            idempotencyKey = "idem-edit-a-403",
+        )
+
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingEdits(listOf(olderQueuedEditA))
+            val flush = engine.flushPendingEditsDetailed(creds)
+            assertEquals(1, flush.rejectedEdits.size)
+            assertEquals(403, flush.rejectedEdits.single().httpStatus)
+
+            val fresh = engine.syncAll(creds)
+            // Reconcile using the LIVE drafts snapshot (not the pre-sync snapshot).
+            val reconciled = PageDrafts.reconcileAfterSync(
+                liveDrafts = liveDrafts,
+                savedVersions = flush.savedVersions,
+                rejectedEdits = flush.rejectedEdits,
+            )
+            // 1. Older 403 edit A must NOT overwrite newer unsaved draft B.
+            assertTrue(
+                "Existing newer draft B must prevent restoring older 403 edit A over it",
+                reconciled.newlyPreserved.isEmpty(),
+            )
+            assertEquals(
+                "Edit B (newer unsaved draft)",
+                reconciled.mergedDrafts[DraftKey(containerId, rejectedPageId)]?.title,
+            )
+            assertEquals(
+                "Newer unsaved typing B",
+                reconciled.mergedDrafts[DraftKey(containerId, rejectedPageId)]?.document?.toPlainText(),
+            )
+
+            // 2. Draft C typed while syncAll was in flight and its remote page disappeared must be
+            //    surfaced in LOCAL_RECOVERY_CONTAINER_ID by the final overlay.
+            val finalSnapshots = NotesSyncEngine.applyOfflineOverlays(
+                snapshots = fresh,
+                pendingEdits = engine.pendingEditsSnapshot(),
+                rejectedEdits = engine.rejectedEditsSnapshot(),
+                drafts = reconciled.mergedDrafts,
+            )
+            val recovery = finalSnapshots.firstOrNull { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID }
+            assertTrue("In-flight draft C must be preserved in local recovery notebook", recovery != null)
+            val recoveredC = recovery!!.pages.firstOrNull { it.id == inFlightDeletedPageId }
+            assertTrue("In-flight draft C must appear as a recovery page", recoveredC != null)
+            assertEquals("In-flight draft C", recoveredC!!.title)
+            assertEquals(
+                "Typed while sync was running",
+                NoteDocument.parse(recoveredC.body).toPlainText(),
+            )
+        }
+    }
 }
