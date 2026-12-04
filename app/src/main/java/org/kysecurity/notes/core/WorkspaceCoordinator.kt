@@ -18,12 +18,15 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class WorkspaceCoordinator(
     private val clearCache: () -> Unit,
+    private val clearDrafts: () -> Unit = clearCache,
     private val cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
     private val mutex = Mutex()
+    private val draftMutex = Mutex()
     private val epoch = AtomicLong(0L)
     private val pendingClearEpoch = AtomicLong(0L)
     private var clearedEpoch: Long = 0L
+    private var clearedDraftEpoch: Long = 0L
 
     fun currentEpoch(): Long = epoch.get()
 
@@ -49,12 +52,33 @@ class WorkspaceCoordinator(
     }
 
     /**
+     * Runs local draft persistence on an independent mutex so slow network sync/save operations
+     * never delay draft durability, while still fencing against sign-out clears.
+     */
+    suspend fun <T> runDraft(
+        expectedEpoch: Long,
+        block: suspend (isStillCurrent: () -> Boolean) -> T,
+    ): T? = draftMutex.withLock {
+        drainDraftClearLocked()
+        if (epoch.get() != expectedEpoch) return@withLock null
+        try {
+            val result = block { epoch.get() == expectedEpoch }
+            if (epoch.get() != expectedEpoch) null else result
+        } finally {
+            drainDraftClearLocked()
+        }
+    }
+
+    /**
      * Invalidates all outstanding workspace operations immediately and schedules serialized
-     * cache clearing after any currently executing critical section completes.
+     * cache and draft clearing after any currently executing critical sections complete.
      */
     fun invalidateAndClear(): Long {
         val next = epoch.incrementAndGet()
         pendingClearEpoch.accumulateAndGet(next, ::maxOf)
+        cleanupScope.launch {
+            drainPendingDraftClear()
+        }
         cleanupScope.launch {
             drainPendingClear()
         }
@@ -62,11 +86,20 @@ class WorkspaceCoordinator(
     }
 
     /**
-     * Suspends until any scheduled sign-out clear has completed under the workspace mutex.
+     * Suspends until any scheduled sign-out clear has completed under both mutexes.
      */
     suspend fun drainPendingClear() {
+        draftMutex.withLock {
+            drainDraftClearLocked()
+        }
         mutex.withLock {
             drainClearLocked()
+        }
+    }
+
+    private suspend fun drainPendingDraftClear() {
+        draftMutex.withLock {
+            drainDraftClearLocked()
         }
     }
 
@@ -75,6 +108,14 @@ class WorkspaceCoordinator(
         if (clearedEpoch < target) {
             clearCache()
             clearedEpoch = target
+        }
+    }
+
+    private fun drainDraftClearLocked() {
+        val target = pendingClearEpoch.get()
+        if (clearedDraftEpoch < target) {
+            clearDrafts()
+            clearedDraftEpoch = target
         }
     }
 }

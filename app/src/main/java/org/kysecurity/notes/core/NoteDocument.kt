@@ -504,7 +504,19 @@ data class NoteDocument(
                         }
                     }
                 }.takeIf { it.length() > 0 }?.toString()
-                val spans = parseBlockNoteContent(item.opt("content"), depth + 1)
+                val inlineLossless = booleanArrayOf(true)
+                val spans = parseBlockNoteContent(item.opt("content"), depth + 1, inlineLossless)
+                if (!inlineLossless[0]) {
+                    out.add(
+                        NoteBlock(
+                            type = BlockType.UNSUPPORTED,
+                            spans = spans,
+                            rawBlockJson = item.toString(),
+                            rawBlockType = rawType,
+                        ),
+                    )
+                    continue
+                }
                 val children = item.optJSONArray("children")?.let { parseBlockNoteArray(it, depth + 1) } ?: emptyList()
                 out.add(
                     NoteBlock(
@@ -523,9 +535,17 @@ data class NoteDocument(
             return out
         }
 
-        private fun parseBlockNoteContent(raw: Any?, depth: Int = 0): List<InlineSpan> {
-            if (depth > JsonDepthGuard.DEFAULT_MAX_DEPTH) return emptyList()
+        private fun parseBlockNoteContent(
+            raw: Any?,
+            depth: Int = 0,
+            lossless: BooleanArray? = null,
+        ): List<InlineSpan> {
+            if (depth > JsonDepthGuard.DEFAULT_MAX_DEPTH) {
+                lossless?.set(0, false)
+                return emptyList()
+            }
             return when (raw) {
+                null, JSONObject.NULL -> emptyList()
                 is String -> if (raw.isEmpty()) emptyList() else listOf(InlineSpan(raw))
                 is JSONArray -> {
                     val out = mutableListOf<InlineSpan>()
@@ -542,16 +562,21 @@ data class NoteDocument(
                                     }
                                     "link" -> {
                                         val href = elem.optString("href", "").ifBlank { null }
-                                        val nested = parseBlockNoteContent(elem.opt("content"), depth + 1)
+                                        val nested = parseBlockNoteContent(elem.opt("content"), depth + 1, lossless)
                                         nested.forEach { out.add(it.copy(linkHref = href)) }
                                     }
+                                    else -> lossless?.set(0, false)
                                 }
                             }
+                            else -> lossless?.set(0, false)
                         }
                     }
                     out
                 }
-                else -> emptyList()
+                else -> {
+                    lossless?.set(0, false)
+                    emptyList()
+                }
             }
         }
 
