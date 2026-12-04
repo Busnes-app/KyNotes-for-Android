@@ -106,6 +106,13 @@ data class PendingEdit(
     val idempotencyKey: String,
 )
 
+data class RejectedEdit(
+    val edit: PendingEdit,
+    val httpStatus: Int,
+    val reason: String,
+    val recoveredPageId: String? = null,
+)
+
 sealed interface PageSaveOutcome {
     data class Saved(val page: NotePage) : PageSaveOutcome
     data class RecoveredConflict(val serverPage: NotePage, val conflictCopies: List<NotePage>) : PageSaveOutcome
@@ -131,6 +138,7 @@ class NotesSyncEngine(
 ) : AutoCloseable {
     private val keyrings = LinkedHashMap<String, Map<Long, ByteArray>>()
     private val pendingEdits = mutableListOf<PendingEdit>()
+    private val rejectedEdits = mutableListOf<RejectedEdit>()
 
     override fun close() {
         for (ring in keyrings.values) {
@@ -146,6 +154,13 @@ class NotesSyncEngine(
     fun loadPendingEdits(edits: List<PendingEdit>) {
         pendingEdits.clear()
         pendingEdits.addAll(edits)
+    }
+
+    fun rejectedEditsSnapshot(): List<RejectedEdit> = rejectedEdits.toList()
+
+    fun loadRejectedEdits(edits: List<RejectedEdit>) {
+        rejectedEdits.clear()
+        rejectedEdits.addAll(edits)
     }
 
     fun discardPendingEdits(objectId: String) {
@@ -447,7 +462,14 @@ class NotesSyncEngine(
     data class FlushResult(
         val flushedCount: Int,
         val savedVersions: Map<DraftKey, Long>,
+        val rejectedEdits: List<RejectedEdit> = emptyList(),
     )
+
+    private sealed interface RecoveryAttempt {
+        data class Recovered(val pageId: String) : RecoveryAttempt
+        data object PreservedLocally : RecoveryAttempt
+        data object RetryLater : RecoveryAttempt
+    }
 
     fun flushPendingEdits(creds: SessionCredentials): Int = flushPendingEditsDetailed(creds).flushedCount
 
@@ -455,10 +477,16 @@ class NotesSyncEngine(
      * Flushes queued offline edits. Returns both total flushed count (clean saves + recovered
      * conflicts) and [FlushResult.savedVersions] containing ONLY clean saves so newer drafts
      * are never silently rebased onto remote conflict edits.
+     *
+     * Permanently rejected edits (HTTP 403/404/410, e.g., remotely deleted page or revoked write
+     * access) are handled individually so they never block subsequent queued edits or `syncAll`:
+     * deleted pages in writable notebooks are recovered as a new copy, and otherwise the edit is
+     * moved to [rejectedEdits] so its content remains preserved for recovery.
      */
     fun flushPendingEditsDetailed(creds: SessionCredentials): FlushResult {
         var flushedCount = 0
         val savedVersions = LinkedHashMap<DraftKey, Long>()
+        val newlyRejected = mutableListOf<RejectedEdit>()
         val snapshot = pendingEdits.toList()
         for (edit in snapshot) {
             val pagePayload = edit.payload as? ObjectPayload.Page ?: continue
@@ -473,7 +501,46 @@ class NotesSyncEngine(
                 savedAt = "",
                 legacy = pagePayload.legacy,
             )
-            when (val outcome = savePage(creds, edit.containerId, tempPage, idempotencyKey = edit.idempotencyKey)) {
+            val outcome = try {
+                savePage(creds, edit.containerId, tempPage, idempotencyKey = edit.idempotencyKey)
+            } catch (e: ApiException) {
+                if (e.status == 403 || e.status == 404 || e.status == 410) {
+                    val attempt = if (e.status == 404 || e.status == 410) {
+                        tryRecoverDeletedPage(creds, edit.containerId, pagePayload)
+                    } else {
+                        RecoveryAttempt.PreservedLocally
+                    }
+                    when (attempt) {
+                        is RecoveryAttempt.RetryLater -> break
+                        is RecoveryAttempt.Recovered -> {
+                            pendingEdits.removeAll { it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey }
+                            newlyRejected.add(
+                                RejectedEdit(
+                                    edit = edit,
+                                    httpStatus = e.status,
+                                    reason = e.message.ifBlank { "HTTP ${e.status}" },
+                                    recoveredPageId = attempt.pageId,
+                                ),
+                            )
+                        }
+                        is RecoveryAttempt.PreservedLocally -> {
+                            pendingEdits.removeAll { it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey }
+                            val rejected = RejectedEdit(
+                                edit = edit,
+                                httpStatus = e.status,
+                                reason = e.message.ifBlank { "HTTP ${e.status}" },
+                                recoveredPageId = null,
+                            )
+                            newlyRejected.add(rejected)
+                            rejectedEdits.removeAll { it.edit.objectId == edit.objectId }
+                            rejectedEdits.add(rejected)
+                        }
+                    }
+                    continue
+                }
+                throw e
+            }
+            when (outcome) {
                 is PageSaveOutcome.Saved -> {
                     flushedCount++
                     savedVersions[DraftKey(edit.containerId, edit.objectId)] = outcome.page.version
@@ -485,7 +552,42 @@ class NotesSyncEngine(
                 is PageSaveOutcome.QueuedOffline -> break
             }
         }
-        return FlushResult(flushedCount = flushedCount, savedVersions = savedVersions)
+        return FlushResult(
+            flushedCount = flushedCount,
+            savedVersions = savedVersions,
+            rejectedEdits = newlyRejected,
+        )
+    }
+
+    private fun tryRecoverDeletedPage(
+        creds: SessionCredentials,
+        containerId: String,
+        pagePayload: ObjectPayload.Page,
+    ): RecoveryAttempt {
+        return try {
+            val recoveredTitle = (pagePayload.title.ifBlank { "Untitled" }) + " (recovered copy)"
+            val copy = createPage(
+                creds = creds,
+                containerId = containerId,
+                sectionId = pagePayload.section,
+                title = recoveredTitle,
+                document = NoteDocument.parse(pagePayload.body),
+                explicitOrder = pagePayload.order,
+                level = pagePayload.level ?: 0,
+                legacy = pagePayload.legacy,
+            )
+            RecoveryAttempt.Recovered(copy.id)
+        } catch (e: ApiException) {
+            when {
+                e.status == 403 || e.status == 404 || e.status == 410 -> RecoveryAttempt.PreservedLocally
+                e.status in 500..599 || e.status == 429 -> RecoveryAttempt.RetryLater
+                else -> throw e
+            }
+        } catch (_: java.io.IOException) {
+            RecoveryAttempt.RetryLater
+        } catch (_: GeneralSecurityException) {
+            RecoveryAttempt.PreservedLocally
+        }
     }
 
     private fun recoverConflicts(

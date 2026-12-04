@@ -333,4 +333,46 @@ class WorkspaceCacheSecurityTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun rejectedEditsRoundTripEncryptedInWorkspaceCache() {
+        val root = Files.createTempDirectory("kynotes-rejected-cache-test").toFile()
+        val cacheDir = File(root, "kynotes_cache").apply { mkdirs() }
+        try {
+            val cache = testCache(cacheDir)
+            val origin = "https://notes.example.com"
+            val userId = "usr_01h0000000000000000000055"
+            val rejected = org.kysecurity.notes.core.RejectedEdit(
+                edit = PendingEdit(
+                    containerId = "cnt_01h0000000000000000000001",
+                    objectId = "obj_01h0000000000000000000009",
+                    payload = ObjectPayload.Page(
+                        title = "Preserved forbidden edit",
+                        body = NoteDocument.fromPlainText("Sensitive draft body").toWireJson(),
+                        section = null,
+                        order = "a0",
+                        level = 0,
+                        legacy = null,
+                    ),
+                    baseVersion = 3L,
+                    idempotencyKey = "idem-rejected-1",
+                ),
+                httpStatus = 403,
+                reason = "HTTP 403",
+                recoveredPageId = null,
+            )
+            cache.save(origin, userId, sampleWorkspace("Note").copy(rejectedEdits = listOf(rejected)))
+            val loaded = cache.load(origin, userId)
+            assertNotNull(loaded)
+            assertEquals(1, loaded!!.rejectedEdits.size)
+            assertEquals(403, loaded.rejectedEdits.single().httpStatus)
+            assertEquals(
+                "Preserved forbidden edit",
+                (loaded.rejectedEdits.single().edit.payload as ObjectPayload.Page).title,
+            )
+            assertNull(loaded.rejectedEdits.single().recoveredPageId)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }
