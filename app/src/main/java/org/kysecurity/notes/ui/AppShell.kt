@@ -196,6 +196,7 @@ fun AppShell(
                     engine.loadPendingEdits(cached.pendingEdits)
                     engine.loadRejectedEdits(cached.rejectedEdits)
                     engine.loadPendingConflictResolutions(cached.pendingConflictResolutions)
+                    engine.loadPendingCopyUploads(cached.pendingCopyUploads)
                 }
                 try {
                     block(engine)
@@ -223,6 +224,7 @@ fun AppShell(
                         pendingEdits = engine.pendingEditsSnapshot(),
                         rejectedEdits = engine.rejectedEditsSnapshot(),
                         pendingConflictResolutions = engine.pendingConflictResolutionsSnapshot(),
+                        pendingCopyUploads = engine.pendingCopyUploadsSnapshot(),
                     ),
                 )
             }

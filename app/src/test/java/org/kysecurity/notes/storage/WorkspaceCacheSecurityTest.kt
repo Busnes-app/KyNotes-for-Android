@@ -361,7 +361,21 @@ class WorkspaceCacheSecurityTest {
                 reason = "HTTP 403",
                 recoveredPageId = null,
             )
-            cache.save(origin, userId, sampleWorkspace("Note").copy(rejectedEdits = listOf(rejected)))
+            cache.save(
+                origin,
+                userId,
+                sampleWorkspace("Note").copy(
+                    rejectedEdits = listOf(rejected),
+                    pendingCopyUploads = listOf(
+                        org.kysecurity.notes.core.PendingCopyUpload(
+                            recoveryKey = "deleted:cnt_01h0000000000000000000001:obj_01h0000000000000000000009:idem-1",
+                            containerId = "cnt_01h0000000000000000000001",
+                            objectId = "obj_01h0000000000000000000010",
+                            idempotencyKey = "idem-copy-upload-1",
+                        ),
+                    ),
+                ),
+            )
             val loaded = cache.load(origin, userId)
             assertNotNull(loaded)
             assertEquals(1, loaded!!.rejectedEdits.size)
@@ -371,6 +385,9 @@ class WorkspaceCacheSecurityTest {
                 (loaded.rejectedEdits.single().edit.payload as ObjectPayload.Page).title,
             )
             assertNull(loaded.rejectedEdits.single().recoveredPageId)
+            assertEquals(1, loaded.pendingCopyUploads.size)
+            assertEquals("obj_01h0000000000000000000010", loaded.pendingCopyUploads.single().objectId)
+            assertEquals("idem-copy-upload-1", loaded.pendingCopyUploads.single().idempotencyKey)
         } finally {
             root.deleteRecursively()
         }

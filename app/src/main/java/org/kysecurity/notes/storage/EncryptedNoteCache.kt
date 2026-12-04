@@ -11,6 +11,7 @@ import org.kysecurity.notes.core.NotebookSummary
 import org.kysecurity.notes.core.ObjectPayload
 import org.kysecurity.notes.core.PageDraft
 import org.kysecurity.notes.core.PayloadCodec
+import org.kysecurity.notes.core.PendingCopyUpload
 import org.kysecurity.notes.core.PendingEdit
 import org.kysecurity.notes.core.RejectedEdit
 import org.kysecurity.notes.core.Section
@@ -27,6 +28,7 @@ data class CachedWorkspace(
     val pendingEdits: List<PendingEdit>,
     val rejectedEdits: List<RejectedEdit> = emptyList(),
     val pendingConflictResolutions: List<String> = emptyList(),
+    val pendingCopyUploads: List<PendingCopyUpload> = emptyList(),
 )
 
 /**
@@ -74,12 +76,14 @@ class EncryptedNoteCache internal constructor(
             val pendingResolutionsArr = json.optJSONArray("pendingConflictResolutions") ?: JSONArray()
             val pendingResolutions = (0 until pendingResolutionsArr.length())
                 .mapNotNull { i -> pendingResolutionsArr.optString(i, "").ifBlank { null } }
+            val pendingCopyUploads = parsePendingCopyUploads(json.optJSONArray("pendingCopyUploads") ?: JSONArray())
             CachedWorkspace(
                 snapshots = snapshots,
                 trust = trust,
                 pendingEdits = pending,
                 rejectedEdits = rejected,
                 pendingConflictResolutions = pendingResolutions,
+                pendingCopyUploads = pendingCopyUploads,
             )
         } catch (_: Exception) {
             null
@@ -99,6 +103,7 @@ class EncryptedNoteCache internal constructor(
             .put("pendingEdits", serializePending(workspace.pendingEdits))
             .put("rejectedEdits", serializeRejected(workspace.rejectedEdits))
             .put("pendingConflictResolutions", JSONArray().apply { workspace.pendingConflictResolutions.forEach { put(it) } })
+            .put("pendingCopyUploads", serializePendingCopyUploads(workspace.pendingCopyUploads))
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
@@ -443,6 +448,35 @@ class EncryptedNoteCache internal constructor(
             httpStatus = obj.optInt("httpStatus", 0),
             reason = obj.optString("reason", ""),
             recoveredPageId = if (obj.isNull("recoveredPageId")) null else obj.optString("recoveredPageId", "").ifBlank { null },
+        )
+    }
+
+    private fun serializePendingCopyUploads(uploads: List<PendingCopyUpload>): JSONArray = JSONArray().apply {
+        for (u in uploads) {
+            put(
+                JSONObject()
+                    .put("recoveryKey", u.recoveryKey)
+                    .put("containerId", u.containerId)
+                    .put("objectId", u.objectId)
+                    .put("idempotencyKey", u.idempotencyKey),
+            )
+        }
+    }
+
+    private fun parsePendingCopyUploads(arr: JSONArray): List<PendingCopyUpload> = (0 until arr.length()).mapNotNull { i ->
+        val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+        val recoveryKey = obj.optString("recoveryKey", "")
+        val containerId = obj.optString("containerId", "")
+        val objectId = obj.optString("objectId", "")
+        val idempotencyKey = obj.optString("idempotencyKey", "")
+        if (recoveryKey.isBlank() || containerId.isBlank() || objectId.isBlank() || idempotencyKey.isBlank()) {
+            return@mapNotNull null
+        }
+        PendingCopyUpload(
+            recoveryKey = recoveryKey,
+            containerId = containerId,
+            objectId = objectId,
+            idempotencyKey = idempotencyKey,
         )
     }
 
