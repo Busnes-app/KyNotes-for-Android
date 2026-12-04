@@ -1,5 +1,15 @@
 package org.kysecurity.notes.ui
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.os.PersistableBundle
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -8,12 +18,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Book
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -22,9 +39,11 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -33,9 +52,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -43,9 +64,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.kysecurity.notes.R
+import org.kysecurity.notes.core.CreatedShareLink
+import org.kysecurity.notes.core.DecryptedAttachment
 import org.kysecurity.notes.core.DraftKey
 import org.kysecurity.notes.core.NoteDocument
 import org.kysecurity.notes.core.NotePage
+import java.io.ByteArrayOutputStream
 import org.kysecurity.notes.core.NotebookHierarchy
 import org.kysecurity.notes.core.NotebookSnapshot
 import org.kysecurity.notes.core.NotesClient
@@ -60,6 +84,7 @@ import org.kysecurity.notes.core.SessionCredentials
 import org.kysecurity.notes.core.WorkspaceCoordinator
 import org.kysecurity.notes.storage.CacheLoadResult
 import org.kysecurity.notes.storage.CachedWorkspace
+import org.kysecurity.notes.storage.DocumentUriGuard
 import org.kysecurity.notes.storage.DraftsLoadResult
 import org.kysecurity.notes.storage.EncryptedNoteCache
 import org.kysecurity.notes.storage.IdentityVault
@@ -118,8 +143,40 @@ fun AppShell(
     var selectedPageId by remember(accountKey) { mutableStateOf<String?>(null) }
     var syncStatus by remember(accountKey) { mutableStateOf<String?>(null) }
     var pendingCount by remember(accountKey) { mutableStateOf(0) }
+    var createdShareLink by remember(accountKey) { mutableStateOf<CreatedShareLink?>(null) }
+    var attachmentContainerId by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
+    var attachmentPageId by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
+    var attachmentPageVersion by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf(0L)
+    }
+    var pendingSaveContainerId by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
+    var pendingSavePageId by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
+    var pendingSaveAttachmentId by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
+    var pendingSaveAttachmentName by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
+    var pendingSaveAttachmentKeyGen by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf(0L)
+    }
+    var pendingSaveAttachmentDigest by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
+    var pageAttachments by remember(accountKey) { mutableStateOf<List<DecryptedAttachment>>(emptyList()) }
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val latestDraftsState = rememberUpdatedState(drafts)
+    val latestSnapshotsState = rememberUpdatedState(snapshots)
+    val latestAttachmentPageVersionState = rememberUpdatedState(attachmentPageVersion)
 
     val creds = remember(account) {
         SessionCredentials(
@@ -356,6 +413,327 @@ fun AppShell(
         } else if (workspaceCoordinator.isCurrent(sessionEpoch)) {
             triggerSync(extraDrafts = persistedDrafts)
         }
+    }
+
+    LaunchedEffect(accountKey, sessionEpoch, attachmentContainerId, attachmentPageId) {
+        val cid = attachmentContainerId
+        val pid = attachmentPageId
+        if (cid == null || pid == null) {
+            pageAttachments = emptyList()
+            return@LaunchedEffect
+        }
+        pageAttachments = emptyList()
+        try {
+            val loaded = workspaceCoordinator.run(sessionEpoch) {
+                withContext(Dispatchers.IO) {
+                    val cached = noteCache.load(account.origin, account.userId)
+                    withEngine(cached) { engine ->
+                        engine.listAttachments(creds, cid, pid)
+                    } ?: emptyList()
+                }
+            } ?: return@LaunchedEffect
+            if (attachmentContainerId == cid && attachmentPageId == pid) {
+                pageAttachments = loaded
+            }
+        } catch (e: Exception) {
+            if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                syncStatus = e.message ?: "Could not load attachments"
+            }
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val cid = attachmentContainerId ?: return@rememberLauncherForActivityResult
+        val pid = attachmentPageId ?: return@rememberLauncherForActivityResult
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (!DocumentUriGuard.isContentUri(uri)) {
+            syncStatus = "Refused unsupported document URI"
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            syncStatus = "Encrypting and uploading attachment…"
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val contentUri = DocumentUriGuard.requireContentUri(uri)
+                    val resolver = context.contentResolver
+                    val mime = resolver.getType(contentUri) ?: "application/octet-stream"
+                    var displayName = "attachment"
+                    resolver.query(contentUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            c.getString(0)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                        }
+                    }
+                    val maxBytes = 16 * 1024 * 1024
+                    val bytes = DocumentUriGuard.openContentInputStream(resolver, contentUri)?.use { stream ->
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > maxBytes) error("Attachment exceeds 16 MiB limit")
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    } ?: error("Could not read selected file")
+                    workspaceCoordinator.run(sessionEpoch) {
+                        val cached = noteCache.load(account.origin, account.userId)
+                        val cachedVersion = cached?.snapshots
+                            ?.firstOrNull { it.notebook.id == cid }
+                            ?.pages
+                            ?.firstOrNull { it.id == pid }
+                            ?.version
+                        val liveVersion = latestSnapshotsState.value
+                            .firstOrNull { it.notebook.id == cid }
+                            ?.pages
+                            ?.firstOrNull { it.id == pid }
+                            ?.version
+                        val fallbackVersion = latestAttachmentPageVersionState.value
+                        val resolvedVersion = listOfNotNull(
+                            cachedVersion,
+                            liveVersion,
+                            fallbackVersion.takeIf { it > 0L },
+                        ).maxOrNull() ?: fallbackVersion
+                        withEngine(cached) { engine ->
+                            val added = engine.uploadAttachment(
+                                creds = creds,
+                                containerId = cid,
+                                pageId = pid,
+                                pageVersion = resolvedVersion,
+                                name = displayName,
+                                mimeType = mime,
+                                plaintextBytes = bytes,
+                            )
+                            val list = engine.listAttachments(creds, cid, pid)
+                            added to list
+                        } ?: error("Encryption identity not unlocked")
+                    }
+                } ?: return@launch
+                val (uploaded, refreshed) = result
+                if (attachmentContainerId == cid && attachmentPageId == pid) {
+                    pageAttachments = refreshed
+                }
+                syncStatus = "Attached ${uploaded.name}"
+            } catch (e: Exception) {
+                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                    syncStatus = e.message ?: "Could not upload attachment"
+                }
+            }
+        }
+    }
+
+    val saveFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val cid = pendingSaveContainerId
+        val pid = pendingSavePageId
+        val attId = pendingSaveAttachmentId
+        val attName = pendingSaveAttachmentName ?: "attachment"
+        val keyGen = pendingSaveAttachmentKeyGen
+        val digest = pendingSaveAttachmentDigest
+        pendingSaveContainerId = null
+        pendingSavePageId = null
+        pendingSaveAttachmentId = null
+        pendingSaveAttachmentName = null
+        pendingSaveAttachmentKeyGen = 0L
+        pendingSaveAttachmentDigest = null
+        if (uri == null || cid == null || pid == null || attId == null || digest == null || keyGen <= 0L) {
+            return@rememberLauncherForActivityResult
+        }
+        if (!DocumentUriGuard.isContentUri(uri)) {
+            syncStatus = "Refused unsupported save destination"
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            syncStatus = "Downloading and decrypting $attName…"
+            try {
+                val saved = workspaceCoordinator.run(sessionEpoch) {
+                    withContext(Dispatchers.IO) {
+                        val contentUri = DocumentUriGuard.requireContentUri(uri)
+                        val cached = noteCache.load(account.origin, account.userId)
+                        val plaintext = withEngine(cached) { engine ->
+                            engine.downloadAttachment(
+                                creds = creds,
+                                containerId = cid,
+                                pageId = pid,
+                                attachmentId = attId,
+                                keyGeneration = keyGen,
+                                expectedCiphertextDigest = digest,
+                            )
+                        } ?: error("Encryption identity not unlocked")
+                        DocumentUriGuard.openContentOutputStream(context.contentResolver, contentUri)?.use { out ->
+                            out.write(plaintext)
+                            out.flush()
+                        } ?: error("Could not write destination file")
+                        attName
+                    }
+                } ?: return@launch
+                syncStatus = "Saved $saved"
+            } catch (e: Exception) {
+                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                    syncStatus = e.message ?: "Could not save attachment"
+                }
+            }
+        }
+    }
+
+    createdShareLink?.let { link ->
+        val copiedMsg = stringResource(R.string.notes_share_copied)
+        AlertDialog(
+            onDismissRequest = { createdShareLink = null },
+            title = { Text(stringResource(R.string.notes_share_dialog_title)) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.notes_share_dialog_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = link.url,
+                        onValueChange = {},
+                        readOnly = true,
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        val clip = ClipData.newPlainText("Encrypted note share link", link.url)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            clip.description.extras = PersistableBundle().apply {
+                                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                            }
+                        }
+                        cm?.setPrimaryClip(clip)
+                        syncStatus = copiedMsg
+                        createdShareLink = null
+                    },
+                ) {
+                    Text(stringResource(R.string.notes_copy_link))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { createdShareLink = null }) {
+                    Text(stringResource(R.string.notes_close))
+                }
+            },
+        )
+    }
+
+    val activeAttachmentContainerId = attachmentContainerId
+    val activeAttachmentPageId = attachmentPageId
+    if (activeAttachmentContainerId != null && activeAttachmentPageId != null) {
+        AlertDialog(
+            onDismissRequest = {
+                attachmentContainerId = null
+                attachmentPageId = null
+                attachmentPageVersion = 0L
+            },
+            title = { Text(stringResource(R.string.notes_attachments)) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (pageAttachments.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.notes_attachments_empty),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        for (att in pageAttachments) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(att.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("${att.mimeType} · ${att.plaintextSize} B", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val digest = att.ciphertextDigest
+                                        if (digest.isNullOrBlank()) {
+                                            syncStatus = "Attachment is missing authenticated digest"
+                                            return@IconButton
+                                        }
+                                        val suggestedName = att.name
+                                            .replace('/', '_')
+                                            .replace('\\', '_')
+                                            .filterNot { it.isISOControl() }
+                                            .ifBlank { "attachment" }
+                                        pendingSaveContainerId = activeAttachmentContainerId
+                                        pendingSavePageId = activeAttachmentPageId
+                                        pendingSaveAttachmentId = att.id
+                                        pendingSaveAttachmentName = suggestedName
+                                        pendingSaveAttachmentKeyGen = att.keyGeneration
+                                        pendingSaveAttachmentDigest = digest
+                                        saveFilePicker.launch(suggestedName)
+                                    },
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = stringResource(R.string.notes_save_attachment))
+                                }
+                                IconButton(
+                                    onClick = {
+                                        scope.launch {
+                                            try {
+                                                val remaining = workspaceCoordinator.run(sessionEpoch) {
+                                                    withContext(Dispatchers.IO) {
+                                                        val cached = noteCache.load(account.origin, account.userId)
+                                                        withEngine(cached) { engine ->
+                                                            engine.deleteAttachment(creds, activeAttachmentPageId, att.id)
+                                                            engine.listAttachments(creds, activeAttachmentContainerId, activeAttachmentPageId)
+                                                        } ?: emptyList()
+                                                    }
+                                                } ?: return@launch
+                                                if (attachmentContainerId == activeAttachmentContainerId && attachmentPageId == activeAttachmentPageId) {
+                                                    pageAttachments = remaining
+                                                }
+                                            } catch (e: Exception) {
+                                                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                                                    syncStatus = e.message ?: "Could not delete attachment"
+                                                }
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.notes_delete_attachment))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { filePicker.launch(arrayOf("*/*")) }) {
+                    Text(stringResource(R.string.notes_attach_file))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        attachmentContainerId = null
+                        attachmentPageId = null
+                        attachmentPageVersion = 0L
+                    },
+                ) {
+                    Text(stringResource(R.string.notes_close))
+                }
+            },
+        )
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -634,6 +1012,36 @@ fun AppShell(
                                     syncStatus = e.message ?: "Could not delete page"
                                 }
                             }
+                        }
+                    },
+                    onCreateShareLink = { page ->
+                        scope.launch {
+                            syncStatus = "Sealing encrypted share link…"
+                            try {
+                                val created = workspaceCoordinator.run(sessionEpoch) {
+                                    withContext(Dispatchers.IO) {
+                                        val cached = noteCache.load(account.origin, account.userId)
+                                        withEngine(cached) { engine ->
+                                            engine.createShareLink(creds, page.title, page.body)
+                                        } ?: error("Encryption identity not unlocked")
+                                    }
+                                } ?: return@launch
+                                createdShareLink = created
+                                syncStatus = null
+                            } catch (e: Exception) {
+                                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                                    syncStatus = e.message ?: "Could not create share link"
+                                }
+                            }
+                        }
+                    },
+                    onOpenAttachments = { containerId, page ->
+                        if (containerId == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID) {
+                            syncStatus = "Attachments are unavailable for locally recovered notes"
+                        } else {
+                            attachmentContainerId = containerId
+                            attachmentPageId = page.id
+                            attachmentPageVersion = page.version
                         }
                     },
                 )

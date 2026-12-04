@@ -62,6 +62,17 @@
     <string name="notes_toggle_subpages">Toggle subpages</string>
     <string name="notes_sync">Sync notebooks</string>
     <string name="notes_save">Save page</string>
+    <string name="notes_share_link">Create encrypted share link</string>
+    <string name="notes_share_dialog_title">Encrypted share link</string>
+    <string name="notes_share_dialog_hint">The decryption key stays in the link fragment and is never sent to the server. Expires in 7 days.</string>
+    <string name="notes_copy_link">Copy link</string>
+    <string name="notes_share_copied">Encrypted share link copied to clipboard.</string>
+    <string name="notes_attachments">Attachments</string>
+    <string name="notes_attachments_empty">No encrypted attachments on this page yet.</string>
+    <string name="notes_attach_file">Attach file</string>
+    <string name="notes_save_attachment">Save attachment</string>
+    <string name="notes_delete_attachment">Remove attachment</string>
+    <string name="notes_close">Close</string>
     <string name="notes_delete_page">Delete page</string>
     <string name="notes_page_title">Page title</string>
     <string name="notes_unsaved">Unsaved changes</string>

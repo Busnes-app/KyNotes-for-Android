@@ -1411,6 +1411,181 @@ class NotesSyncEngine(
         return key to newestTrustedGen
     }
 
+    fun uploadAttachment(
+        creds: SessionCredentials,
+        containerId: String,
+        pageId: String,
+        pageVersion: Long,
+        name: String,
+        mimeType: String,
+        plaintextBytes: ByteArray,
+    ): DecryptedAttachment {
+        val (contentKey, gen) = writeKey(creds, containerId)
+        val sealedBody = NoteCrypto.sealContent(
+            contentKey = contentKey,
+            containerId = containerId,
+            boundId = pageId,
+            kind = ContentKind.ATTACHMENT,
+            plaintext = plaintextBytes,
+            random = random,
+        )
+        val expectedDigest = SharingAndAttachments.sha256Hex(sealedBody)
+        val session = client.createUpload(
+            creds = creds,
+            containerId = containerId,
+            declaredBytes = sealedBody.size.toLong(),
+            expectedDigestHex = expectedDigest,
+        )
+        val chunkSize = session.chunkBytes.coerceAtLeast(1024)
+        var offset = 0
+        var chunkIndex = 0L
+        while (offset < sealedBody.size) {
+            val end = minOf(offset + chunkSize, sealedBody.size)
+            val slice = sealedBody.copyOfRange(offset, end)
+            client.uploadChunk(creds, session.uploadId, chunkIndex, slice)
+            offset = end
+            chunkIndex++
+        }
+        val metaJson = SharingAndAttachments.buildAttachmentMetaJson(
+            name = name,
+            mimeType = mimeType,
+            size = plaintextBytes.size.toLong(),
+            ciphertextDigest = expectedDigest,
+        )
+        val sealedMeta = NoteCrypto.sealContent(
+            contentKey = contentKey,
+            containerId = containerId,
+            boundId = pageId,
+            kind = ContentKind.ATTACHMENT_META,
+            plaintext = metaJson,
+            random = random,
+        )
+        val finalized = client.finalizeUpload(
+            creds = creds,
+            uploadId = session.uploadId,
+            metadataCiphertextB64 = Base64.getEncoder().encodeToString(sealedMeta),
+            keyGeneration = gen,
+        )
+        if (finalized.digest.isNotEmpty() && !finalized.digest.equals(expectedDigest, ignoreCase = true)) {
+            throw GeneralSecurityException("Server finalized attachment digest does not match uploaded ciphertext")
+        }
+        var attachVersion = pageVersion
+        var attachAttempts = 0
+        while (true) {
+            try {
+                client.attachToObject(creds, pageId, finalized.attachmentId, attachVersion)
+                break
+            } catch (e: ApiException) {
+                if (e.status != 409 || attachAttempts >= 2) throw e
+                val latestVersion = client.readObject(creds, pageId).version
+                if (latestVersion == attachVersion) throw e
+                attachVersion = latestVersion
+                attachAttempts++
+            }
+        }
+        val meta = SharingAndAttachments.parseAttachmentMetaJson(metaJson)
+        return DecryptedAttachment(
+            id = finalized.attachmentId,
+            name = meta.name,
+            mimeType = meta.mimeType,
+            plaintextSize = meta.size,
+            ciphertextBytes = finalized.bytes,
+            keyGeneration = gen,
+            ciphertextDigest = expectedDigest,
+        )
+    }
+
+    fun listAttachments(
+        creds: SessionCredentials,
+        containerId: String,
+        pageId: String,
+    ): List<DecryptedAttachment> {
+        val ring = keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
+        val remote = client.listObjectAttachments(creds, pageId)
+        val out = mutableListOf<DecryptedAttachment>()
+        for (att in remote) {
+            val key = ring[att.keyGeneration] ?: continue
+            val metaBytes = runCatching {
+                val raw = Base64.getDecoder().decode(att.metadataCiphertextB64)
+                NoteCrypto.openContent(key, containerId, pageId, ContentKind.ATTACHMENT_META, raw, allowV1 = false).plaintext
+            }.getOrNull() ?: continue
+            val meta = runCatching {
+                SharingAndAttachments.parseAttachmentMetaJson(metaBytes)
+            }.getOrNull() ?: continue
+            out.add(
+                DecryptedAttachment(
+                    id = att.id,
+                    name = meta.name,
+                    mimeType = meta.mimeType,
+                    plaintextSize = meta.size,
+                    ciphertextBytes = att.bytes,
+                    keyGeneration = att.keyGeneration,
+                    ciphertextDigest = meta.ciphertextDigest,
+                ),
+            )
+        }
+        return out
+    }
+
+    fun downloadAttachment(
+        creds: SessionCredentials,
+        containerId: String,
+        pageId: String,
+        attachment: DecryptedAttachment,
+    ): ByteArray {
+        val expectedDigest = attachment.ciphertextDigest?.takeIf { SharingAndAttachments.isValidSha256Hex(it) }
+            ?: throw GeneralSecurityException("Attachment ${attachment.id} metadata is missing authenticated ciphertext digest")
+        return downloadAttachment(
+            creds = creds,
+            containerId = containerId,
+            pageId = pageId,
+            attachmentId = attachment.id,
+            keyGeneration = attachment.keyGeneration,
+            expectedCiphertextDigest = expectedDigest,
+        )
+    }
+
+    fun downloadAttachment(
+        creds: SessionCredentials,
+        containerId: String,
+        pageId: String,
+        attachmentId: String,
+        keyGeneration: Long,
+        expectedCiphertextDigest: String,
+    ): ByteArray {
+        if (!SharingAndAttachments.isValidSha256Hex(expectedCiphertextDigest)) {
+            throw GeneralSecurityException("Invalid expected ciphertext digest for attachment $attachmentId")
+        }
+        val ring = keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
+        val key = ring[keyGeneration]
+            ?: throw GeneralSecurityException("Missing key generation $keyGeneration for attachment $attachmentId")
+        val ciphertext = client.downloadAttachment(creds, attachmentId)
+        val actualDigest = SharingAndAttachments.sha256Hex(ciphertext)
+        if (!java.security.MessageDigest.isEqual(
+                actualDigest.toByteArray(StandardCharsets.US_ASCII),
+                expectedCiphertextDigest.lowercase().toByteArray(StandardCharsets.US_ASCII),
+            )
+        ) {
+            throw GeneralSecurityException("Downloaded ciphertext digest does not match authenticated metadata for $attachmentId")
+        }
+        return NoteCrypto.openContent(key, containerId, pageId, ContentKind.ATTACHMENT, ciphertext, allowV1 = false).plaintext
+    }
+
+    fun deleteAttachment(creds: SessionCredentials, pageId: String, attachmentId: String) {
+        client.deleteObjectAttachment(creds, pageId, attachmentId)
+    }
+
+    fun createShareLink(
+        creds: SessionCredentials,
+        title: String,
+        body: String,
+        ttlDays: Long = 7L,
+    ): CreatedShareLink = SharingAndAttachments.createShareLink(client, creds, title, body, ttlDays, random)
+
+    fun listShareLinks(creds: SessionCredentials): List<RemoteShareLink> = client.listShareLinks(creds)
+
+    fun revokeShareLink(creds: SessionCredentials, linkId: String) = client.revokeShareLink(creds, linkId)
+
     private fun queuePending(edit: PendingEdit) {
         pendingEdits.removeAll { it.containerId == edit.containerId && it.objectId == edit.objectId }
         pendingEdits.add(edit)

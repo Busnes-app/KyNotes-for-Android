@@ -729,6 +729,121 @@ class NotesSyncEngineSecurityTest {
     }
 
     @Test
+    fun downloadAttachmentRejectsSwappedCiphertextWithValidGcmTag() {
+        val orgId = "org_test_att_swap"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val pageId = Ids.mint("obj", rng)
+        val attAId = Ids.mint("att", rng)
+        val attBId = Ids.mint("att", rng)
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val keyGen1 = ByteArray(32).also { rng.nextBytes(it) }
+        val envGen1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyGen1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+
+        // Two valid attachments encrypted under the SAME (containerId, pageId, keyGeneration=1).
+        val ptA = "legitimate-contract-pdf".toByteArray(StandardCharsets.UTF_8)
+        val ptB = "malicious-swapped-payload".toByteArray(StandardCharsets.UTF_8)
+        val ctA = NoteCrypto.sealContent(keyGen1, containerId, pageId, ContentKind.ATTACHMENT, ptA, random = rng)
+        val ctB = NoteCrypto.sealContent(keyGen1, containerId, pageId, ContentKind.ATTACHMENT, ptB, random = rng)
+        val digestA = SharingAndAttachments.sha256Hex(ctA)
+        val digestB = SharingAndAttachments.sha256Hex(ctB)
+        val metaA = NoteCrypto.sealContent(
+            keyGen1,
+            containerId,
+            pageId,
+            ContentKind.ATTACHMENT_META,
+            SharingAndAttachments.buildAttachmentMetaJson("contract.pdf", "application/pdf", ptA.size.toLong(), digestA),
+            random = rng,
+        )
+        val metaB = NoteCrypto.sealContent(
+            keyGen1,
+            containerId,
+            pageId,
+            ContentKind.ATTACHMENT_META,
+            SharingAndAttachments.buildAttachmentMetaJson("other.bin", "application/octet-stream", ptB.size.toLong(), digestB),
+            random = rng,
+        )
+        val swapCiphertext = AtomicBoolean(false)
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            if (method == "GET" && path == "/api/v1/attachments/$attAId") {
+                val served = if (swapCiphertext.get()) ctB else ctA
+                ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                ex.sendResponseHeaders(200, served.size.toLong())
+                ex.responseBody.use { it.write(served) }
+                return@createContext
+            }
+            val body: ByteArray = when {
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> JSONArray()
+                    .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envGen1)),
+                    )
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/objects/$pageId/attachments" -> JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("id", attAId)
+                            .put("bytes", ctA.size.toLong())
+                            .put("metadataCiphertext", b64.encodeToString(metaA))
+                            .put("keyGeneration", 1L),
+                    )
+                    .put(
+                        JSONObject()
+                            .put("id", attBId)
+                            .put("bytes", ctB.size.toLong())
+                            .put("metadataCiphertext", b64.encodeToString(metaB))
+                            .put("keyGeneration", 1L),
+                    )
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                else -> "[]".toByteArray(StandardCharsets.UTF_8)
+            }
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            val listed = engine.listAttachments(creds, containerId, pageId)
+            assertEquals(2, listed.size)
+            val attA = listed.first { it.id == attAId }
+            assertEquals(digestA, attA.ciphertextDigest)
+
+            // Normal download succeeds and returns exact plaintext A.
+            val okBytes = engine.downloadAttachment(creds, containerId, pageId, attA)
+            assertEquals("legitimate-contract-pdf", String(okBytes, StandardCharsets.UTF_8))
+
+            // Malicious server substitutes attachment B's valid ciphertext (which passes AES-GCM
+            // under the same container/page/gen!) for attachment A -> must fail closed on digest check.
+            swapCiphertext.set(true)
+            assertThrows(GeneralSecurityException::class.java) {
+                engine.downloadAttachment(creds, containerId, pageId, attA)
+            }
+        }
+    }
+
+    @Test
     fun conflictRecoveryPreservesLegacyReferences() {
         val orgId = "org_test_conflict_legacy"
         val aliceUserId = Ids.mint("usr", rng)
@@ -5239,5 +5354,164 @@ class NotesSyncEngineSecurityTest {
             recoverySnap!!.pages.single().id,
         )
         assertEquals("Typed While Syncing", recoverySnap.pages.single().title)
+    }
+
+    @Test
+    fun uploadAttachmentRetriesAttachOnVersionConflictWithoutReuploading() {
+        val orgId = "org_test_attachment_attach_retry"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val pageId = Ids.mint("obj", rng)
+        val uploadId = "ups_00000000000000000000000001"
+        val attachmentId = Ids.mint("att", rng)
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val key1 = ByteArray(32).also { rng.nextBytes(it) }
+        val env1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = key1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        val serverPageCt = NoteCrypto.sealContent(
+            key1,
+            containerId,
+            pageId,
+            ContentKind.OBJECT,
+            PayloadCodec.serialize(
+                ObjectPayload.Page(
+                    title = "Updated Server Page",
+                    body = NoteDocument.fromPlainText("Latest").toWireJson(),
+                    section = null,
+                    order = "a0",
+                    level = 0,
+                    legacy = null,
+                ),
+            ).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+
+        var createUploads = 0
+        var chunkUploads = 0
+        var finalizeUploads = 0
+        var expectedDigestFromCreate = ""
+        var uploadedBytes = 0L
+        val attachVersions = mutableListOf<Long>()
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            when {
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> {
+                    val b = JSONArray()
+                        .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(env1)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path == "/api/v1/containers/$containerId/uploads" -> {
+                    createUploads++
+                    val body = JSONObject(String(ex.requestBody.readBytes(), StandardCharsets.UTF_8))
+                    expectedDigestFromCreate = body.getString("expectedDigest")
+                    val b = JSONObject()
+                        .put("uploadId", uploadId)
+                        .put("chunkBytes", 65536)
+                        .put("nextChunk", 0L)
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(201, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PATCH" && path == "/api/v1/uploads/$uploadId" -> {
+                    chunkUploads++
+                    uploadedBytes += ex.requestBody.readBytes().size.toLong()
+                    val b = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path == "/api/v1/uploads/$uploadId/finalize" -> {
+                    finalizeUploads++
+                    ex.requestBody.readBytes()
+                    val b = JSONObject()
+                        .put("attachmentId", attachmentId)
+                        .put("digest", expectedDigestFromCreate)
+                        .put("bytes", uploadedBytes)
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path == "/api/v1/objects/$pageId/attachments" -> {
+                    val body = JSONObject(String(ex.requestBody.readBytes(), StandardCharsets.UTF_8))
+                    val version = body.getLong("objectVersion")
+                    attachVersions.add(version)
+                    if (version < 3L) {
+                        val b = """{"error":"version_conflict","currentVersion":3}""".toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(409, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    } else {
+                        val b = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(200, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                }
+                method == "GET" && path == "/api/v1/objects/$pageId" -> {
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    ex.responseHeaders.add("X-Kynotes-Version", "3")
+                    ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
+                    ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-04T00:00:00Z")
+                    ex.sendResponseHeaders(200, serverPageCt.size.toLong())
+                    ex.responseBody.use { it.write(serverPageCt) }
+                }
+                else -> {
+                    val b = "[]".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+            }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            val attached = engine.uploadAttachment(
+                creds = creds,
+                containerId = containerId,
+                pageId = pageId,
+                pageVersion = 1L,
+                name = "report.pdf",
+                mimeType = "application/pdf",
+                plaintextBytes = "attachment payload".toByteArray(StandardCharsets.UTF_8),
+            )
+            assertEquals(attachmentId, attached.id)
+            assertEquals("report.pdf", attached.name)
+            assertEquals("Must create upload session once without re-uploading", 1, createUploads)
+            assertEquals("Must upload chunk once without re-uploading", 1, chunkUploads)
+            assertEquals("Must finalize once without re-uploading", 1, finalizeUploads)
+            assertEquals(listOf(1L, 3L), attachVersions)
+        }
     }
 }

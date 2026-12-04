@@ -7,7 +7,7 @@ import java.security.SecureRandom
 object Ids {
     const val LENGTH = 30
     private const val CROCKFORD_LOWER = "0123456789abcdefghjkmnpqrstvwxyz"
-    private val PATTERN = Regex("""^(cnt|dev|usr|lnk|obj|cmt|att)_[0-9a-hjkmnp-tv-z]{26}$""")
+    private val PATTERN = Regex("""^(cnt|dev|usr|lnk|obj|cmt|att|ups|shl|org)_[0-9a-hjkmnp-tv-z]{26}$""")
 
     fun isValid(prefix: String, value: String): Boolean =
         value.length == LENGTH && value.startsWith("${prefix}_") && PATTERN.matches(value)
