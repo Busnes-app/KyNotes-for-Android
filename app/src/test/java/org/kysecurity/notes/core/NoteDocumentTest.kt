@@ -253,4 +253,62 @@ class NoteDocumentTest {
                 .getJSONArray("cells").getJSONArray(1).getString(0),
         )
     }
+
+    @Test
+    fun supportedBlockNoteBlocksPreserveIdsUnmodeledPropsAndInlineColorsOnRoundTrip() {
+        val raw = """
+            {
+              "format": "kynotes.blocknote.v1",
+              "document": [
+                {
+                  "id": "blk-para-1",
+                  "type": "paragraph",
+                  "props": {
+                    "textAlignment": "center",
+                    "textColor": "blue",
+                    "backgroundColor": "yellow"
+                  },
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Highlighted",
+                      "styles": {"bold": true, "textColor": "red", "backgroundColor": "gray"}
+                    }
+                  ],
+                  "customMeta": "keep-me"
+                },
+                {
+                  "id": "blk-head-2",
+                  "type": "heading",
+                  "props": {"level": 2, "textAlignment": "right", "isToggleable": true},
+                  "content": "Subheading"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = NoteDocument.parse(raw)
+        val wire = org.json.JSONObject(parsed.toWireJson())
+        val docArr = wire.getJSONArray("document")
+        assertEquals(2, docArr.length())
+
+        val para = docArr.getJSONObject(0)
+        assertEquals("blk-para-1", para.getString("id"))
+        assertEquals("keep-me", para.getString("customMeta"))
+        val paraProps = para.getJSONObject("props")
+        assertEquals("center", paraProps.getString("textAlignment"))
+        assertEquals("blue", paraProps.getString("textColor"))
+        assertEquals("yellow", paraProps.getString("backgroundColor"))
+        val spanStyles = para.getJSONArray("content").getJSONObject(0).getJSONObject("styles")
+        assertEquals(true, spanStyles.getBoolean("bold"))
+        assertEquals("red", spanStyles.getString("textColor"))
+        assertEquals("gray", spanStyles.getString("backgroundColor"))
+
+        val head = docArr.getJSONObject(1)
+        assertEquals("blk-head-2", head.getString("id"))
+        val headProps = head.getJSONObject("props")
+        assertEquals(2, headProps.getInt("level"))
+        assertEquals("right", headProps.getString("textAlignment"))
+        assertEquals(true, headProps.getBoolean("isToggleable"))
+    }
 }

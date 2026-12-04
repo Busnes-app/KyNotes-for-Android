@@ -591,4 +591,140 @@ class NotesSyncEngineSecurityTest {
             assertEquals(2, putCount.get())
         }
     }
+
+    @Test
+    fun syncAllOverlaysRemainingPendingEditsWhenReadsSucceedButWritesStillFail() {
+        val orgId = "org_test_overlay"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val pageId = Ids.mint("obj", rng)
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val keyGen1 = ByteArray(32).also { rng.nextBytes(it) }
+        val envGen1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyGen1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        val metaCt = NoteCrypto.sealContent(
+            contentKey = keyGen1,
+            containerId = containerId,
+            boundId = containerId,
+            kind = ContentKind.CONTAINER_META,
+            plaintext = JSONObject().put("name", "Field Notes").put("objects", 2).toString().toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+        val serverPagePayload = ObjectPayload.Page(
+            title = "Server v1 title",
+            body = NoteDocument.fromPlainText("Server v1 body").toWireJson(),
+            section = null,
+            order = "a0",
+            level = 0,
+            legacy = null,
+        )
+        val serverPageCt = NoteCrypto.sealContent(
+            contentKey = keyGen1,
+            containerId = containerId,
+            boundId = pageId,
+            kind = ContentKind.OBJECT,
+            plaintext = PayloadCodec.serialize(serverPagePayload).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            if (method == "PUT" && path == "/api/v1/objects/$pageId") {
+                val err = """{"error":"write degraded"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(503, err.size.toLong())
+                ex.responseBody.use { it.write(err) }
+                return@createContext
+            }
+            val body: ByteArray = when {
+                method == "GET" && path == "/api/v1/containers" -> JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("id", containerId)
+                            .put("kind", "workbook")
+                            .put("keyGeneration", 1L)
+                            .put("sharedGeneration", 0L)
+                            .put("metaVersion", 1L)
+                            .put("changeSeq", 1L)
+                            .put("migratedV2", true)
+                            .put("metadataCiphertext", b64.encodeToString(metaCt)),
+                    )
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> JSONArray()
+                    .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envGen1)),
+                    )
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/containers/$containerId/changes" -> JSONObject()
+                    .put("nextCursor", "1")
+                    .put("hasMore", false)
+                    .put(
+                        "changes",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("id", pageId)
+                                .put("kind", "object")
+                                .put("changeSeq", 1L)
+                                .put("deleted", false),
+                        ),
+                    )
+                    .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/objects/$pageId" -> {
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    ex.responseHeaders.add("X-Kynotes-Version", "1")
+                    ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
+                    ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-03T00:00:00Z")
+                    ex.sendResponseHeaders(200, serverPageCt.size.toLong())
+                    ex.responseBody.use { it.write(serverPageCt) }
+                    return@createContext
+                }
+                else -> "[]".toByteArray(StandardCharsets.UTF_8)
+            }
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            val initial = engine.syncAll(creds)
+            val page = initial.single().pages.single()
+            assertEquals("Server v1 title", page.title)
+
+            // Save offline while writes return 503.
+            val edited = page.copy(
+                title = "Local offline edit",
+                body = NoteDocument.fromPlainText("Queued offline body").toWireJson(),
+            )
+            assertTrue(engine.savePage(creds, containerId, edited) is PageSaveOutcome.QueuedOffline)
+            assertEquals(1, engine.pendingEditsSnapshot().size)
+
+            // Refresh while reads succeed (200) and writes still fail (503).
+            assertEquals(0, engine.flushPendingEdits(creds))
+            val refreshed = engine.syncAll(creds)
+            val displayed = refreshed.single().pages.single()
+            assertEquals("Local offline edit", displayed.title)
+            assertEquals("Queued offline body", displayed.document().toPlainText())
+            assertEquals(1L, displayed.version)
+        }
+    }
 }

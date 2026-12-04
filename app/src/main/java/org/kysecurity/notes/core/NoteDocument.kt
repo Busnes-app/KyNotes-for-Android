@@ -10,8 +10,9 @@ data class InlineStyles(
     val underline: Boolean = false,
     val strike: Boolean = false,
     val code: Boolean = false,
+    val extraJson: String? = null,
 ) {
-    val isEmpty: Boolean get() = !bold && !italic && !underline && !strike && !code
+    val isEmpty: Boolean get() = !bold && !italic && !underline && !strike && !code && extraJson == null
 }
 
 data class InlineSpan(
@@ -103,6 +104,9 @@ data class NoteBlock(
     val children: List<NoteBlock> = emptyList(),
     val rawBlockJson: String? = null,
     val rawBlockType: String? = null,
+    val blockId: String? = null,
+    val extraPropsJson: String? = null,
+    val extraFieldsJson: String? = null,
 ) {
     val plainText: String get() = spans.joinToString("") { it.text }
 
@@ -368,12 +372,20 @@ data class NoteDocument(
             if (block.type == BlockType.UNSUPPORTED && block.rawBlockJson != null) {
                 return JSONObject(block.rawBlockJson)
             }
-            val obj = JSONObject().put("type", block.type.wire)
+            val obj = if (block.extraFieldsJson != null) JSONObject(block.extraFieldsJson) else JSONObject()
+            if (!block.blockId.isNullOrBlank()) {
+                obj.put("id", block.blockId)
+            }
+            obj.put("type", block.type.wire)
+            val propsObj = if (block.extraPropsJson != null) JSONObject(block.extraPropsJson) else JSONObject()
             when (block.type) {
-                BlockType.HEADING -> obj.put("props", JSONObject().put("level", block.headingLevel.coerceIn(1, 3)))
-                BlockType.CHECK_LIST_ITEM -> obj.put("props", JSONObject().put("checked", block.checked))
-                BlockType.CODE_BLOCK -> obj.put("props", JSONObject().put("language", block.language))
+                BlockType.HEADING -> propsObj.put("level", block.headingLevel.coerceIn(1, 3))
+                BlockType.CHECK_LIST_ITEM -> propsObj.put("checked", block.checked)
+                BlockType.CODE_BLOCK -> propsObj.put("language", block.language)
                 else -> Unit
+            }
+            if (propsObj.length() > 0) {
+                obj.put("props", propsObj)
             }
             if (block.type != BlockType.DIVIDER) {
                 if (block.type == BlockType.CODE_BLOCK) {
@@ -385,7 +397,7 @@ data class NoteDocument(
                 } else {
                     val content = JSONArray()
                     for (span in block.spans) {
-                        val stylesObj = JSONObject()
+                        val stylesObj = if (span.styles.extraJson != null) JSONObject(span.styles.extraJson) else JSONObject()
                         if (span.styles.bold) stylesObj.put("bold", true)
                         if (span.styles.italic) stylesObj.put("italic", true)
                         if (span.styles.underline) stylesObj.put("underline", true)
@@ -434,7 +446,34 @@ data class NoteDocument(
                     )
                     continue
                 }
+                val blockId = item.optString("id", "").ifBlank { null }
                 val props = item.optJSONObject("props")
+                val extraProps = if (props != null) {
+                    val modeledPropKey = when (type) {
+                        BlockType.HEADING -> "level"
+                        BlockType.CHECK_LIST_ITEM -> "checked"
+                        BlockType.CODE_BLOCK -> "language"
+                        else -> null
+                    }
+                    JSONObject().apply {
+                        val keys = props.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            if (k != modeledPropKey) put(k, props.get(k))
+                        }
+                    }.takeIf { it.length() > 0 }?.toString()
+                } else {
+                    null
+                }
+                val extraFields = JSONObject().apply {
+                    val keys = item.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        if (k != "id" && k != "type" && k != "props" && k != "content" && k != "children") {
+                            put(k, item.get(k))
+                        }
+                    }
+                }.takeIf { it.length() > 0 }?.toString()
                 val spans = parseBlockNoteContent(item.opt("content"))
                 val children = item.optJSONArray("children")?.let { parseBlockNoteArray(it) } ?: emptyList()
                 out.add(
@@ -445,6 +484,9 @@ data class NoteDocument(
                         checked = props?.optBoolean("checked", false) ?: false,
                         language = props?.optString("language", "") ?: "",
                         children = children,
+                        blockId = blockId,
+                        extraPropsJson = extraProps,
+                        extraFieldsJson = extraFields,
                     ),
                 )
             }
@@ -482,12 +524,22 @@ data class NoteDocument(
 
         private fun parseStyles(obj: JSONObject?): InlineStyles {
             if (obj == null) return InlineStyles()
+            val extra = JSONObject().apply {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k != "bold" && k != "italic" && k != "underline" && k != "strike" && k != "code") {
+                        put(k, obj.get(k))
+                    }
+                }
+            }.takeIf { it.length() > 0 }?.toString()
             return InlineStyles(
                 bold = obj.optBoolean("bold", false),
                 italic = obj.optBoolean("italic", false),
                 underline = obj.optBoolean("underline", false),
                 strike = obj.optBoolean("strike", false),
                 code = obj.optBoolean("code", false),
+                extraJson = extra,
             )
         }
 
