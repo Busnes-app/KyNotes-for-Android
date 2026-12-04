@@ -51,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -82,6 +83,7 @@ import org.kysecurity.notes.core.RejectedEdit
 import org.kysecurity.notes.core.SessionCredentials
 import org.kysecurity.notes.core.WorkspaceCoordinator
 import org.kysecurity.notes.storage.CachedWorkspace
+import org.kysecurity.notes.storage.DocumentUriGuard
 import org.kysecurity.notes.storage.EncryptedNoteCache
 import org.kysecurity.notes.storage.IdentityVault
 import org.kysecurity.notes.storage.StoredAccount
@@ -170,6 +172,7 @@ fun AppShell(
     var pageAttachments by remember(accountKey) { mutableStateOf<List<DecryptedAttachment>>(emptyList()) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val latestDraftsState = rememberUpdatedState(drafts)
 
     val creds = remember(account) {
         SessionCredentials(
@@ -237,7 +240,7 @@ fun AppShell(
     fun triggerSync(extraDrafts: Map<DraftKey, PageDraft> = emptyMap()) {
         scope.launch {
             syncStatus = "Syncing…"
-            val initialDrafts = extraDrafts + drafts
+            val initialDrafts = PageDrafts.mergePreservingExisting(latestDraftsState.value, extraDrafts)
             var flushedVersionsAfterFlush: Map<DraftKey, Long> = emptyMap()
             var pendingAfterFlush: Int? = null
             var snapshotsAfterFlush: List<NotebookSnapshot>? = null
@@ -297,26 +300,22 @@ fun AppShell(
                 if (outcome.savedVersions.isNotEmpty()) {
                     onDraftsFlushed(sessionEpoch, outcome.savedVersions)
                 }
-                val preservedDrafts = LinkedHashMap<DraftKey, PageDraft>()
-                for (rejected in outcome.rejectedEdits) {
-                    if (rejected.recoveredPageId == null) {
-                        val payload = rejected.edit.payload as? ObjectPayload.Page ?: continue
-                        preservedDrafts[DraftKey(rejected.edit.containerId, rejected.edit.objectId)] = PageDraft(
-                            title = payload.title,
-                            document = NoteDocument.parse(payload.body),
-                            baseVersion = rejected.edit.baseVersion,
-                        )
-                    }
+                // Read the latest recomposed drafts after network work so edits typed while sync
+                // was in flight are never dropped or overwritten by older rejected queued payloads.
+                val liveDraftsAfterSync = PageDrafts.mergePreservingExisting(latestDraftsState.value, extraDrafts)
+                val reconciled = PageDrafts.reconcileAfterSync(
+                    liveDrafts = liveDraftsAfterSync,
+                    savedVersions = outcome.savedVersions,
+                    rejectedEdits = outcome.rejectedEdits,
+                )
+                if (reconciled.newlyPreserved.isNotEmpty()) {
+                    onRestoreDrafts(reconciled.newlyPreserved)
                 }
-                if (preservedDrafts.isNotEmpty()) {
-                    onRestoreDrafts(preservedDrafts)
-                }
-                val latestDrafts = PageDrafts.afterFlushed(extraDrafts + drafts, outcome.savedVersions) + preservedDrafts
                 val finalSnapshots = NotesSyncEngine.applyOfflineOverlays(
                     snapshots = outcome.snapshots,
                     pendingEdits = outcome.pendingEdits,
                     rejectedEdits = outcome.allRejectedEdits,
-                    drafts = latestDrafts,
+                    drafts = reconciled.mergedDrafts,
                 )
                 snapshots = finalSnapshots
                 pendingCount = outcome.pendingEdits.size
@@ -365,7 +364,7 @@ fun AppShell(
                 account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
             }
         }
-        val startupDrafts = persistedDrafts.orEmpty() + drafts
+        val startupDrafts = PageDrafts.mergePreservingExisting(latestDraftsState.value, persistedDrafts.orEmpty())
         if (cached != null || startupDrafts.isNotEmpty()) {
             val hydrated = NotesSyncEngine.applyOfflineOverlays(
                 snapshots = cached?.snapshots.orEmpty(),
@@ -416,6 +415,10 @@ fun AppShell(
         val cid = attachmentContainerId ?: return@rememberLauncherForActivityResult
         val pid = attachmentPageId ?: return@rememberLauncherForActivityResult
         if (uri == null) return@rememberLauncherForActivityResult
+        if (!DocumentUriGuard.isContentUri(uri)) {
+            syncStatus = "Refused unsupported document URI"
+            return@rememberLauncherForActivityResult
+        }
         val liveVersion = snapshots.firstOrNull { it.notebook.id == cid }
             ?.pages
             ?.firstOrNull { it.id == pid }
@@ -424,16 +427,17 @@ fun AppShell(
             syncStatus = "Encrypting and uploading attachment…"
             try {
                 val result = withContext(Dispatchers.IO) {
+                    val contentUri = DocumentUriGuard.requireContentUri(uri)
                     val resolver = context.contentResolver
-                    val mime = resolver.getType(uri) ?: "application/octet-stream"
+                    val mime = resolver.getType(contentUri) ?: "application/octet-stream"
                     var displayName = "attachment"
-                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    resolver.query(contentUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                         if (c.moveToFirst()) {
                             c.getString(0)?.takeIf { it.isNotBlank() }?.let { displayName = it }
                         }
                     }
                     val maxBytes = 16 * 1024 * 1024
-                    val bytes = resolver.openInputStream(uri)?.use { stream ->
+                    val bytes = DocumentUriGuard.openContentInputStream(resolver, contentUri)?.use { stream ->
                         val out = ByteArrayOutputStream()
                         val buf = ByteArray(8192)
                         var total = 0
@@ -499,11 +503,16 @@ fun AppShell(
         if (uri == null || cid == null || pid == null || attId == null || digest == null || keyGen <= 0L) {
             return@rememberLauncherForActivityResult
         }
+        if (!DocumentUriGuard.isContentUri(uri)) {
+            syncStatus = "Refused unsupported save destination"
+            return@rememberLauncherForActivityResult
+        }
         scope.launch {
             syncStatus = "Downloading and decrypting $attName…"
             try {
                 val saved = workspaceCoordinator.run(sessionEpoch) {
                     withContext(Dispatchers.IO) {
+                        val contentUri = DocumentUriGuard.requireContentUri(uri)
                         val cached = noteCache.load(account.origin, account.userId)
                         val plaintext = withEngine(cached) { engine ->
                             engine.downloadAttachment(
@@ -515,7 +524,7 @@ fun AppShell(
                                 expectedCiphertextDigest = digest,
                             )
                         } ?: error("Encryption identity not unlocked")
-                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                        DocumentUriGuard.openContentOutputStream(context.contentResolver, contentUri)?.use { out ->
                             out.write(plaintext)
                             out.flush()
                         } ?: error("Could not write destination file")
@@ -895,7 +904,7 @@ fun AppShell(
                     onDeletePage = { containerId, pageId ->
                         scope.launch {
                             try {
-                                val currentDrafts = drafts
+                                val currentDrafts = latestDraftsState.value
                                 val dismissedDraftKeys = mutableListOf<DraftKey>()
                                 val (updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
