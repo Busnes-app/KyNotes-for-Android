@@ -141,6 +141,7 @@ fun AppShell(
                 if (cached != null) {
                     engine.loadPendingEdits(cached.pendingEdits)
                     engine.loadRejectedEdits(cached.rejectedEdits)
+                    engine.loadPendingConflictResolutions(cached.pendingConflictResolutions)
                 }
                 try {
                     block(engine)
@@ -167,6 +168,7 @@ fun AppShell(
                         trust = engine.trust,
                         pendingEdits = engine.pendingEditsSnapshot(),
                         rejectedEdits = engine.rejectedEditsSnapshot(),
+                        pendingConflictResolutions = engine.pendingConflictResolutionsSnapshot(),
                     ),
                 )
             }

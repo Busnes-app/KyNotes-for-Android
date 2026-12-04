@@ -139,6 +139,7 @@ class NotesSyncEngine(
     private val keyrings = LinkedHashMap<String, Map<Long, ByteArray>>()
     private val pendingEdits = mutableListOf<PendingEdit>()
     private val rejectedEdits = mutableListOf<RejectedEdit>()
+    private val pendingConflictResolutions = LinkedHashSet<String>()
 
     override fun close() {
         for (ring in keyrings.values) {
@@ -161,6 +162,13 @@ class NotesSyncEngine(
     fun loadRejectedEdits(edits: List<RejectedEdit>) {
         rejectedEdits.clear()
         rejectedEdits.addAll(edits)
+    }
+
+    fun pendingConflictResolutionsSnapshot(): List<String> = pendingConflictResolutions.toList()
+
+    fun loadPendingConflictResolutions(conflictIds: List<String>) {
+        pendingConflictResolutions.clear()
+        pendingConflictResolutions.addAll(conflictIds.filter { it.isNotBlank() })
     }
 
     fun dismissRejectedEdit(objectId: String) {
@@ -379,6 +387,7 @@ class NotesSyncEngine(
         page: NotePage,
         nextOrderAfterPage: String? = null,
         idempotencyKey: String = UUID.randomUUID().toString(),
+        onConflictCheckpoint: (() -> Unit)? = null,
     ): PageSaveOutcome {
         val payload = ObjectPayload.Page(
             title = page.title,
@@ -438,6 +447,7 @@ class NotesSyncEngine(
                     nextOrderAfterPage = nextOrderAfterPage,
                     submittedConflictId = result.conflictId,
                     submittedPayload = payload,
+                    onCheckpoint = onConflictCheckpoint,
                 )
                 pendingEdits.removeAll { it.objectId == page.id }
                 recovered
@@ -489,6 +499,20 @@ class NotesSyncEngine(
                 ),
             )
         }
+        // Resume any conflict resolutions whose recovery copy was already persisted on an earlier attempt.
+        for (cid in pendingConflictResolutions.toList()) {
+            val resolved = tryResolveConflict(creds, cid)
+            if (resolved) {
+                pendingConflictResolutions.remove(cid)
+                notifyProgress()
+            } else {
+                return FlushResult(
+                    flushedCount = flushedCount,
+                    savedVersions = savedVersions,
+                    rejectedEdits = newlyRejected,
+                )
+            }
+        }
         val snapshot = pendingEdits.toList()
         for (edit in snapshot) {
             val pagePayload = edit.payload as? ObjectPayload.Page ?: continue
@@ -504,7 +528,13 @@ class NotesSyncEngine(
                 legacy = pagePayload.legacy,
             )
             val outcome = try {
-                savePage(creds, edit.containerId, tempPage, idempotencyKey = edit.idempotencyKey)
+                savePage(
+                    creds = creds,
+                    containerId = edit.containerId,
+                    page = tempPage,
+                    idempotencyKey = edit.idempotencyKey,
+                    onConflictCheckpoint = { notifyProgress() },
+                )
             } catch (e: ApiException) {
                 if (e.status == 403 || e.status == 404 || e.status == 410) {
                     val attempt = if (e.status == 404 || e.status == 410) {
@@ -596,6 +626,22 @@ class NotesSyncEngine(
         }
     }
 
+    private fun tryResolveConflict(creds: SessionCredentials, conflictId: String): Boolean {
+        if (conflictId.isBlank()) return true
+        return try {
+            client.resolveConflict(creds, conflictId)
+            true
+        } catch (e: ApiException) {
+            when {
+                e.status == 404 || e.status == 410 -> true
+                e.status in 500..599 || e.status == 429 -> false
+                else -> throw e
+            }
+        } catch (_: java.io.IOException) {
+            false
+        }
+    }
+
     private fun recoverConflicts(
         creds: SessionCredentials,
         containerId: String,
@@ -603,6 +649,7 @@ class NotesSyncEngine(
         nextOrderAfterPage: String?,
         submittedConflictId: String,
         submittedPayload: ObjectPayload.Page,
+        onCheckpoint: (() -> Unit)? = null,
     ): PageSaveOutcome.RecoveredConflict {
         val floor = trust.containers[containerId] ?: ContainerTrustFloor()
         val ring = keyrings[containerId] ?: openContainerRing(creds, containerId)
@@ -631,6 +678,15 @@ class NotesSyncEngine(
         val rejected = mutableListOf<NotebookHierarchy.RejectedConflict>()
         val recoveredServerConflictIds = HashSet<String>()
         for (conflict in unresolved) {
+            if (conflict.id in pendingConflictResolutions) {
+                // Copy was already created and checkpointed on a prior attempt; resume resolution only.
+                recoveredServerConflictIds.add(conflict.id)
+                if (tryResolveConflict(creds, conflict.id)) {
+                    pendingConflictResolutions.remove(conflict.id)
+                    onCheckpoint?.invoke()
+                }
+                continue
+            }
             val cKey = ring[conflict.keyGeneration] ?: continue
             val cBytes = client.readConflict(creds, conflict.id)
             val opened = runCatching {
@@ -653,7 +709,13 @@ class NotesSyncEngine(
             serverLegacy = serverPage.legacy,
         )
         for (id in grouped.resolveOnlyIds) {
-            if (id.isNotBlank()) client.resolveConflict(creds, id)
+            if (id.isBlank()) continue
+            pendingConflictResolutions.add(id)
+            onCheckpoint?.invoke()
+            if (tryResolveConflict(creds, id)) {
+                pendingConflictResolutions.remove(id)
+                onCheckpoint?.invoke()
+            }
         }
         val createdCopies = mutableListOf<NotePage>()
         var cursorOrder = serverPage.order
@@ -676,8 +738,18 @@ class NotesSyncEngine(
             )
             cursorOrder = copy.order
             createdCopies.add(copy)
-            for (cid in group.conflictIds) {
-                if (cid.isNotBlank()) client.resolveConflict(creds, cid)
+            // Persist completed copy creation BEFORE resolving conflicts so a transient resolve
+            // error resumes resolution on retry instead of creating duplicate copies.
+            val nonBlankIds = group.conflictIds.filter { it.isNotBlank() }
+            if (nonBlankIds.isNotEmpty()) {
+                pendingConflictResolutions.addAll(nonBlankIds)
+                onCheckpoint?.invoke()
+                for (cid in nonBlankIds) {
+                    if (tryResolveConflict(creds, cid)) {
+                        pendingConflictResolutions.remove(cid)
+                        onCheckpoint?.invoke()
+                    }
+                }
             }
         }
         return PageSaveOutcome.RecoveredConflict(serverPage = serverPage, conflictCopies = createdCopies)

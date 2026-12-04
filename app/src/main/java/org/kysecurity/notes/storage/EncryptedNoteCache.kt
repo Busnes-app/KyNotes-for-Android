@@ -26,6 +26,7 @@ data class CachedWorkspace(
     val trust: TrustState,
     val pendingEdits: List<PendingEdit>,
     val rejectedEdits: List<RejectedEdit> = emptyList(),
+    val pendingConflictResolutions: List<String> = emptyList(),
 )
 
 /**
@@ -70,11 +71,15 @@ class EncryptedNoteCache internal constructor(
             val trust = parseTrust(json.optJSONObject("trust") ?: JSONObject(), userId)
             val pending = parsePending(json.optJSONArray("pendingEdits") ?: JSONArray())
             val rejected = parseRejected(json.optJSONArray("rejectedEdits") ?: JSONArray())
+            val pendingResolutionsArr = json.optJSONArray("pendingConflictResolutions") ?: JSONArray()
+            val pendingResolutions = (0 until pendingResolutionsArr.length())
+                .mapNotNull { i -> pendingResolutionsArr.optString(i, "").ifBlank { null } }
             CachedWorkspace(
                 snapshots = snapshots,
                 trust = trust,
                 pendingEdits = pending,
                 rejectedEdits = rejected,
+                pendingConflictResolutions = pendingResolutions,
             )
         } catch (_: Exception) {
             null
@@ -93,6 +98,7 @@ class EncryptedNoteCache internal constructor(
             .put("trust", serializeTrust(workspace.trust))
             .put("pendingEdits", serializePending(workspace.pendingEdits))
             .put("rejectedEdits", serializeRejected(workspace.rejectedEdits))
+            .put("pendingConflictResolutions", JSONArray().apply { workspace.pendingConflictResolutions.forEach { put(it) } })
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
