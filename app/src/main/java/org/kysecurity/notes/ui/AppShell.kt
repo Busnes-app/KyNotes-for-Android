@@ -266,19 +266,13 @@ fun AppShell(
                             val flush = engine.flushPendingEditsDetailed(creds) { partial ->
                                 flushedVersionsAfterFlush = partial.savedVersions
                                 pendingAfterFlush = engine.pendingEditsSnapshot().size
-                                var baseWithCopies = (cached?.snapshots ?: snapshots).map { snap ->
-                                    snap.copy(
-                                        pages = snap.pages.map { page ->
-                                            val v = partial.savedVersions[DraftKey(snap.notebook.id, page.id)]
-                                            if (v != null && page.version < v) page.copy(version = v) else page
-                                        },
-                                    )
-                                }
-                                for ((cid, copies) in partial.createdCopies) {
-                                    baseWithCopies = NotesSyncEngine.mergeRecoveredPages(baseWithCopies, cid, copies)
-                                }
+                                val baseWithFlushed = NotesSyncEngine.applyFlushedPages(
+                                    snapshots = cached?.snapshots ?: snapshots,
+                                    savedPages = partial.savedPages,
+                                    createdCopies = partial.createdCopies,
+                                )
                                 val checkpointSnapshots = NotesSyncEngine.applyOfflineOverlays(
-                                    snapshots = baseWithCopies,
+                                    snapshots = baseWithFlushed,
                                     pendingEdits = engine.pendingEditsSnapshot(),
                                     rejectedEdits = engine.rejectedEditsSnapshot(),
                                     drafts = PageDrafts.afterFlushed(initialDrafts, partial.savedVersions),
