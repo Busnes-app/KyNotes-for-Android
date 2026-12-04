@@ -17,6 +17,14 @@ data class DecryptedAttachment(
     val plaintextSize: Long,
     val ciphertextBytes: Long,
     val keyGeneration: Long,
+    val ciphertextDigest: String? = null,
+)
+
+data class AttachmentMeta(
+    val name: String,
+    val mimeType: String,
+    val size: Long,
+    val ciphertextDigest: String? = null,
 )
 
 data class CreatedShareLink(
@@ -39,8 +47,11 @@ object SharingAndAttachments {
     const val MAX_SHARE_DAYS = 30L
     private const val SHARE_TOKEN_LEN = 43
     private val SHARE_TOKEN_RE = Regex("^[A-Za-z0-9_-]{16,128}$")
+    private val SHA256_HEX_RE = Regex("^[0-9a-f]{64}$")
 
     fun isValidShareToken(token: String): Boolean = SHARE_TOKEN_RE.matches(token)
+
+    fun isValidSha256Hex(digest: String?): Boolean = digest != null && SHA256_HEX_RE.matches(digest.lowercase())
 
     fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -63,18 +74,25 @@ object SharingAndAttachments {
         return base.ifBlank { "attachment" }
     }
 
-    fun buildAttachmentMetaJson(name: String, mimeType: String, size: Long): ByteArray {
+    fun buildAttachmentMetaJson(
+        name: String,
+        mimeType: String,
+        size: Long,
+        ciphertextDigest: String? = null,
+    ): ByteArray {
         val safeName = sanitizeAttachmentName(name)
         val safeMime = mimeType.filter { ch -> ch >= ' ' && ch != '\u007F' }.trim().ifBlank { "application/octet-stream" }.take(128)
-        return JSONObject()
+        val json = JSONObject()
             .put("name", safeName)
             .put("type", safeMime)
             .put("size", size.coerceAtLeast(0L))
-            .toString()
-            .toByteArray(StandardCharsets.UTF_8)
+        if (isValidSha256Hex(ciphertextDigest)) {
+            json.put("ciphertextDigest", ciphertextDigest!!.lowercase())
+        }
+        return json.toString().toByteArray(StandardCharsets.UTF_8)
     }
 
-    fun parseAttachmentMetaJson(bytes: ByteArray): Triple<String, String, Long> {
+    fun parseAttachmentMetaJson(bytes: ByteArray): AttachmentMeta {
         val json = JSONObject(String(bytes, StandardCharsets.UTF_8))
         val name = sanitizeAttachmentName(json.optString("name", "attachment"))
         val mime = json.optString("type", "application/octet-stream")
@@ -83,7 +101,9 @@ object SharingAndAttachments {
             .ifBlank { "application/octet-stream" }
             .take(128)
         val size = json.optLong("size", 0L).coerceAtLeast(0L)
-        return Triple(name, mime, size)
+        val rawDigest = json.optString("ciphertextDigest", "").lowercase()
+        val digest = rawDigest.takeIf { SHA256_HEX_RE.matches(it) }
+        return AttachmentMeta(name = name, mimeType = mime, size = size, ciphertextDigest = digest)
     }
 
     fun createShareLink(

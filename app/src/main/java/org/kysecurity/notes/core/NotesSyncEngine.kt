@@ -779,7 +779,12 @@ class NotesSyncEngine(
             offset = end
             chunkIndex++
         }
-        val metaJson = SharingAndAttachments.buildAttachmentMetaJson(name, mimeType, plaintextBytes.size.toLong())
+        val metaJson = SharingAndAttachments.buildAttachmentMetaJson(
+            name = name,
+            mimeType = mimeType,
+            size = plaintextBytes.size.toLong(),
+            ciphertextDigest = expectedDigest,
+        )
         val sealedMeta = NoteCrypto.sealContent(
             contentKey = contentKey,
             containerId = containerId,
@@ -798,14 +803,15 @@ class NotesSyncEngine(
             throw GeneralSecurityException("Server finalized attachment digest does not match uploaded ciphertext")
         }
         client.attachToObject(creds, pageId, finalized.attachmentId, pageVersion)
-        val (safeName, safeMime, safeSize) = SharingAndAttachments.parseAttachmentMetaJson(metaJson)
+        val meta = SharingAndAttachments.parseAttachmentMetaJson(metaJson)
         return DecryptedAttachment(
             id = finalized.attachmentId,
-            name = safeName,
-            mimeType = safeMime,
-            plaintextSize = safeSize,
+            name = meta.name,
+            mimeType = meta.mimeType,
+            plaintextSize = meta.size,
             ciphertextBytes = finalized.bytes,
             keyGeneration = gen,
+            ciphertextDigest = expectedDigest,
         )
     }
 
@@ -823,17 +829,18 @@ class NotesSyncEngine(
                 val raw = Base64.getDecoder().decode(att.metadataCiphertextB64)
                 NoteCrypto.openContent(key, containerId, pageId, ContentKind.ATTACHMENT_META, raw, allowV1 = false).plaintext
             }.getOrNull() ?: continue
-            val (name, mime, size) = runCatching {
+            val meta = runCatching {
                 SharingAndAttachments.parseAttachmentMetaJson(metaBytes)
             }.getOrNull() ?: continue
             out.add(
                 DecryptedAttachment(
                     id = att.id,
-                    name = name,
-                    mimeType = mime,
-                    plaintextSize = size,
+                    name = meta.name,
+                    mimeType = meta.mimeType,
+                    plaintextSize = meta.size,
                     ciphertextBytes = att.bytes,
                     keyGeneration = att.keyGeneration,
+                    ciphertextDigest = meta.ciphertextDigest,
                 ),
             )
         }
@@ -844,13 +851,43 @@ class NotesSyncEngine(
         creds: SessionCredentials,
         containerId: String,
         pageId: String,
+        attachment: DecryptedAttachment,
+    ): ByteArray {
+        val expectedDigest = attachment.ciphertextDigest?.takeIf { SharingAndAttachments.isValidSha256Hex(it) }
+            ?: throw GeneralSecurityException("Attachment ${attachment.id} metadata is missing authenticated ciphertext digest")
+        return downloadAttachment(
+            creds = creds,
+            containerId = containerId,
+            pageId = pageId,
+            attachmentId = attachment.id,
+            keyGeneration = attachment.keyGeneration,
+            expectedCiphertextDigest = expectedDigest,
+        )
+    }
+
+    fun downloadAttachment(
+        creds: SessionCredentials,
+        containerId: String,
+        pageId: String,
         attachmentId: String,
         keyGeneration: Long,
+        expectedCiphertextDigest: String,
     ): ByteArray {
+        if (!SharingAndAttachments.isValidSha256Hex(expectedCiphertextDigest)) {
+            throw GeneralSecurityException("Invalid expected ciphertext digest for attachment $attachmentId")
+        }
         val ring = keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
         val key = ring[keyGeneration]
             ?: throw GeneralSecurityException("Missing key generation $keyGeneration for attachment $attachmentId")
         val ciphertext = client.downloadAttachment(creds, attachmentId)
+        val actualDigest = SharingAndAttachments.sha256Hex(ciphertext)
+        if (!java.security.MessageDigest.isEqual(
+                actualDigest.toByteArray(StandardCharsets.US_ASCII),
+                expectedCiphertextDigest.lowercase().toByteArray(StandardCharsets.US_ASCII),
+            )
+        ) {
+            throw GeneralSecurityException("Downloaded ciphertext digest does not match authenticated metadata for $attachmentId")
+        }
         return NoteCrypto.openContent(key, containerId, pageId, ContentKind.ATTACHMENT, ciphertext, allowV1 = false).plaintext
     }
 

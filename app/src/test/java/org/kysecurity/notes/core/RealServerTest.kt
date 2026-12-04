@@ -194,12 +194,12 @@ class RealServerTest {
                     assertEquals("itinerary.txt", listedByB[0].name)
                     assertEquals("text/plain", listedByB[0].mimeType)
                     assertEquals(sampleBytes.size.toLong(), listedByB[0].plaintextSize)
+                    assertEquals(uploaded.ciphertextDigest, listedByB[0].ciphertextDigest)
                     val downloadedByB = engineB.downloadAttachment(
                         creds = credsB,
                         containerId = nb.notebook.id,
                         pageId = recovered.serverPage.id,
-                        attachmentId = listedByB[0].id,
-                        keyGeneration = listedByB[0].keyGeneration,
+                        attachment = listedByB[0],
                     )
                     assertEquals(String(sampleBytes, StandardCharsets.UTF_8), String(downloadedByB, StandardCharsets.UTF_8))
                     engineA.deleteAttachment(credsA, recovered.serverPage.id, uploaded.id)
