@@ -1614,10 +1614,30 @@ class NotesSyncEngine(
             )
         }
 
+        private fun placeholderNotebookSnapshot(
+            containerId: String,
+            pages: List<NotePage>,
+        ): NotebookSnapshot = NotebookSnapshot(
+            notebook = NotebookSummary(
+                id = containerId,
+                kind = "personal",
+                name = "Synced Notebook",
+                keyGeneration = 0L,
+                sharedGeneration = 0L,
+                metaVersion = 0L,
+                changeSeq = 0L,
+                migratedV2 = true,
+            ),
+            groups = emptyList(),
+            sections = emptyList(),
+            pages = pages,
+        )
+
         /**
          * Applies cleanly flushed pages (full payload + version) and newly created recovery copies
          * onto [snapshots] so progress checkpoints written before [syncAll] finishes never stamp
-         * stale cached content with an advanced version.
+         * stale cached content with an advanced version and never drop flushed pages or recovery
+         * copies whose source container is not yet present in [snapshots].
          */
         fun applyFlushedPages(
             snapshots: List<NotebookSnapshot>,
@@ -1627,12 +1647,15 @@ class NotesSyncEngine(
             var updated = if (savedPages.isEmpty()) {
                 snapshots
             } else {
-                val savedByContainer = LinkedHashMap<String, MutableList<NotePage>>()
+                val savedByContainer = LinkedHashMap<String, LinkedHashMap<String, NotePage>>()
                 for ((key, page) in savedPages) {
-                    savedByContainer.getOrPut(key.containerId) { mutableListOf() }.add(page)
+                    if (key.containerId == LOCAL_RECOVERY_CONTAINER_ID) continue
+                    savedByContainer.getOrPut(key.containerId) { LinkedHashMap() }[page.id] = page
                 }
-                snapshots.map { snap ->
+                val knownContainers = HashSet<String>(snapshots.size)
+                val mapped = snapshots.map { snap ->
                     val cid = snap.notebook.id
+                    knownContainers.add(cid)
                     val seenIds = HashSet<String>(snap.pages.size)
                     val replaced = snap.pages.map { page ->
                         seenIds.add(page.id)
@@ -1643,9 +1666,13 @@ class NotesSyncEngine(
                             page
                         }
                     }
-                    val appended = savedByContainer[cid].orEmpty().filterNot { it.id in seenIds }
+                    val appended = savedByContainer[cid]?.values.orEmpty().filterNot { it.id in seenIds }
                     if (appended.isEmpty()) snap.copy(pages = replaced) else snap.copy(pages = replaced + appended)
                 }
+                val extraSnapshots = savedByContainer.entries
+                    .filter { (cid, pages) -> cid !in knownContainers && pages.isNotEmpty() }
+                    .map { (cid, pages) -> placeholderNotebookSnapshot(cid, pages.values.toList()) }
+                if (extraSnapshots.isEmpty()) mapped else mapped + extraSnapshots
             }
             for ((cid, copies) in createdCopies) {
                 updated = mergeRecoveredPages(updated, cid, copies)
@@ -1655,23 +1682,28 @@ class NotesSyncEngine(
 
         /**
          * Appends newly created recovery copies to [containerId]'s snapshot without duplicating
-         * any page ID already present, so conflict checkpoints persist uploaded copies before
-         * subsequent groups or conflict-resolve calls run.
+         * any page ID already present, creating a placeholder snapshot if [containerId] is absent
+         * so checkpoints preserve uploaded copies before [syncAll] runs.
          */
         fun mergeRecoveredPages(
             snapshots: List<NotebookSnapshot>,
             containerId: String,
             pages: List<NotePage>,
         ): List<NotebookSnapshot> {
-            if (pages.isEmpty()) return snapshots
-            return snapshots.map { snap ->
-                if (snap.notebook.id != containerId) snap
-                else {
-                    val existingIds = snap.pages.map { it.id }.toSet()
-                    val added = pages.filterNot { it.id in existingIds }
-                    if (added.isEmpty()) snap else snap.copy(pages = snap.pages + added)
+            if (pages.isEmpty() || containerId == LOCAL_RECOVERY_CONTAINER_ID) return snapshots
+            if (snapshots.any { it.notebook.id == containerId }) {
+                return snapshots.map { snap ->
+                    if (snap.notebook.id != containerId) snap
+                    else {
+                        val existingIds = snap.pages.map { it.id }.toSet()
+                        val added = pages.filterNot { it.id in existingIds }
+                        if (added.isEmpty()) snap else snap.copy(pages = snap.pages + added)
+                    }
                 }
             }
+            val uniquePages = LinkedHashMap<String, NotePage>()
+            for (p in pages) uniquePages.putIfAbsent(p.id, p)
+            return snapshots + placeholderNotebookSnapshot(containerId, uniquePages.values.toList())
         }
 
         /**
