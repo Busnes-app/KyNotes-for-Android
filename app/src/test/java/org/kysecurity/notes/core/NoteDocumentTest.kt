@@ -323,6 +323,16 @@ class NoteDocumentTest {
     }
 
     @Test
+    fun legacyTipTapWithUnsupportedMarkOpensReadOnlyAndPreservesRawJson() {
+        val raw = """{"format":"kynotes.tiptap.v1","document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Colored","marks":[{"type":"textStyle","attrs":{"color":"#c00"}}]}]}]}}"""
+        val parsed = NoteDocument.parse(raw)
+        assertTrue(parsed.isReadOnlyLegacy)
+        assertTrue(parsed.isReadOnly)
+        assertEquals(raw, parsed.toWireJson())
+        assertEquals("Colored", parsed.toPlainText())
+    }
+
+    @Test
     fun pageDraftsAfterFlushedAdvancesBaseVersionWhilePreservingNewerEdits() {
         val key = DraftKey("cnt_00000000000000000000000001", "obj_00000000000000000000000001")
         val otherKey = DraftKey("cnt_00000000000000000000000001", "obj_00000000000000000000000002")

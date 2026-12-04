@@ -682,6 +682,7 @@ data class NoteDocument(
                             "strike" -> strike = true
                             "code" -> code = true
                             "link" -> href = mark.optJSONObject("attrs")?.optString("href", "")?.ifBlank { null }
+                            else -> lossless[0] = false
                         }
                     }
                 }
