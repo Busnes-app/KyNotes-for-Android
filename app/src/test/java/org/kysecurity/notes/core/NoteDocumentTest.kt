@@ -149,7 +149,50 @@ class NoteDocumentTest {
         assertFalse(savedInShared.body.contains("TOP SECRET DRAFT"))
 
         // Saving or deleting the duplicate page in the other notebook leaves the private draft intact.
-        val afterOtherSave = PageDrafts.afterSave(drafts, sharedKey, null, null)
+        val afterOtherSave = PageDrafts.afterDelete(drafts, sharedKey)
         assertEquals(privateDraft, afterOtherSave[privateKey])
+
+        // Pressing Save on an unchanged page (submitted = null) while the user starts typing must
+        // preserve the newly typed draft and advance its baseVersion on clean save.
+        val typedDuringUnchangedSave = PageDrafts.afterSave(
+            drafts = drafts,
+            key = privateKey,
+            submitted = null,
+            savedVersion = 2L,
+        )
+        assertEquals("Private Secret", typedDuringUnchangedSave[privateKey]?.title)
+        assertEquals(2L, typedDuringUnchangedSave[privateKey]?.baseVersion)
+    }
+
+    @Test
+    fun nestedBlockChildrenAreAddressableEditableAndRemovableByPath() {
+        val doc = NoteDocument(
+            blocks = listOf(
+                NoteBlock(
+                    type = BlockType.BULLET_LIST_ITEM,
+                    spans = listOf(InlineSpan("Parent item")),
+                    children = listOf(
+                        NoteBlock(
+                            type = BlockType.BULLET_LIST_ITEM,
+                            spans = listOf(InlineSpan("Nested child")),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(2, doc.totalBlockCount())
+        assertEquals("Nested child", doc.blockAt(listOf(0, 0))?.plainText)
+
+        val edited = doc.updateAt(listOf(0, 0)) { it.applyPlainTextEdit("Nested child edited") }
+        assertEquals("Nested child edited", edited.blockAt(listOf(0, 0))?.plainText)
+        assertEquals("Parent item", edited.blockAt(listOf(0))?.plainText)
+
+        val inserted = edited.insertAfter(listOf(0, 0), listOf(NoteBlock(BlockType.PARAGRAPH, listOf(InlineSpan("Second child")))))
+        assertEquals(3, inserted.totalBlockCount())
+        assertEquals("Second child", inserted.blockAt(listOf(0, 1))?.plainText)
+
+        val removed = inserted.removeAt(listOf(0, 0))
+        assertEquals(2, removed.totalBlockCount())
+        assertEquals("Second child", removed.blockAt(listOf(0, 0))?.plainText)
     }
 }

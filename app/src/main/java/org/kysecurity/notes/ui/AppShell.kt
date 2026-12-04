@@ -80,6 +80,7 @@ fun AppShell(
     drafts: Map<DraftKey, PageDraft> = emptyMap(),
     onDraftChange: (DraftKey, PageDraft) -> Unit = { _, _ -> },
     onDraftSaved: (DraftKey, PageDraft?, Long?) -> Unit = { _, _, _ -> },
+    onDraftDeleted: (DraftKey) -> Unit = {},
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
 ) {
@@ -368,7 +369,7 @@ fun AppShell(
                                         } ?: error("Encryption identity not unlocked")
                                     }
                                 }
-                                onDraftSaved(DraftKey(containerId, pageId), null, null)
+                                onDraftDeleted(DraftKey(containerId, pageId))
                                 snapshots = updated
                                 pendingCount = nextPending
                                 if (selectedPageId == pageId) selectedPageId = null
