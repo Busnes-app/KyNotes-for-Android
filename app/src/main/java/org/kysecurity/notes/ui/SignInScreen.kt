@@ -2,30 +2,36 @@ package org.kysecurity.notes.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -38,10 +44,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -53,6 +63,38 @@ import org.kysecurity.notes.core.SignInRouteKind
 
 private enum class SignInTab { HOSTED, SELF_HOSTED, PAIR }
 
+internal data class SignInTabMetric(
+    val didOverflowWidth: Boolean = false,
+    val didOverflowHeight: Boolean = false,
+    val hasVisualOverflow: Boolean = false,
+    val boundsInWindow: Rect? = null,
+)
+
+internal object SignInTabLayoutMetrics {
+    private val metrics = ConcurrentHashMap<String, SignInTabMetric>()
+
+    fun clear() = metrics.clear()
+
+    fun recordText(label: String, overflowWidth: Boolean, overflowHeight: Boolean, visualOverflow: Boolean) {
+        metrics.compute(label) { _, prev ->
+            (prev ?: SignInTabMetric()).copy(
+                didOverflowWidth = overflowWidth,
+                didOverflowHeight = overflowHeight,
+                hasVisualOverflow = visualOverflow,
+            )
+        }
+    }
+
+    fun recordBounds(label: String, bounds: Rect) {
+        metrics.compute(label) { _, prev ->
+            (prev ?: SignInTabMetric()).copy(boundsInWindow = bounds)
+        }
+    }
+
+    fun snapshot(): Map<String, SignInTabMetric> = HashMap(metrics)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SignInScreen(
     authApi: AuthApi,
@@ -95,13 +137,16 @@ fun SignInScreen(
         onClearScannedPairUri()
     }
 
-    Scaffold(containerColor = MaterialTheme.colorScheme.background) { innerPadding ->
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets.safeDrawing,
+    ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 28.dp),
+                .padding(horizontal = 20.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Column(
@@ -119,15 +164,20 @@ fun SignInScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    val tabs = listOf(
-                        SignInTab.HOSTED to stringResource(R.string.signin_hosted_tab, BuildConfig.ACCOUNT_BRAND_NAME),
-                        SignInTab.SELF_HOSTED to stringResource(R.string.signin_selfhosted_tab),
-                        SignInTab.PAIR to stringResource(R.string.signin_pair_tab),
-                    )
-                    tabs.forEachIndexed { index, (tab, label) ->
-                        SegmentedButton(
-                            selected = selectedTab == tab,
+                val tabs = listOf(
+                    SignInTab.HOSTED to stringResource(R.string.signin_hosted_tab, BuildConfig.ACCOUNT_BRAND_NAME),
+                    SignInTab.SELF_HOSTED to stringResource(R.string.signin_selfhosted_tab),
+                    SignInTab.PAIR to stringResource(R.string.signin_pair_tab),
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    tabs.forEach { (tab, label) ->
+                        val isSelected = selectedTab == tab
+                        FilterChip(
+                            selected = isSelected,
                             enabled = !busy,
                             onClick = {
                                 selectedTab = tab
@@ -137,10 +187,37 @@ fun SignInScreen(
                                     serverUrl = AuthApi.HOSTED_ORIGIN
                                 }
                             },
-                            shape = SegmentedButtonDefaults.itemShape(index = index, count = tabs.size),
-                        ) {
-                            Text(text = label, maxLines = 1)
-                        }
+                            leadingIcon = if (isSelected) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(FilterChipDefaults.IconSize),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            label = {
+                                Text(
+                                    text = label,
+                                    softWrap = true,
+                                    onTextLayout = { layout ->
+                                        SignInTabLayoutMetrics.recordText(
+                                            label = label,
+                                            overflowWidth = layout.didOverflowWidth,
+                                            overflowHeight = layout.didOverflowHeight,
+                                            visualOverflow = layout.hasVisualOverflow,
+                                        )
+                                    },
+                                )
+                            },
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 40.dp)
+                                .onGloballyPositioned { coords ->
+                                    SignInTabLayoutMetrics.recordBounds(label, coords.boundsInWindow())
+                                },
+                        )
                     }
                 }
 
