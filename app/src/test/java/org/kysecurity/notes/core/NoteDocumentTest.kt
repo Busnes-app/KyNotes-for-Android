@@ -116,13 +116,40 @@ class NoteDocumentTest {
         assertEquals("Draft 1+", toSave.title)
 
         // While draft2 is saving, the user keeps typing -> draft3 has a newer revision.
+        val key = DraftKey("cnt_1", "obj_1")
         val draft3 = PageDrafts.edit(draft2, refreshedPageV2.version, "Draft 1++", doc2)
-        val afterSaveWithNewerTyping = PageDrafts.afterSave(mapOf("obj_1" to draft3), "obj_1", draft2, savedVersion = 3L)
-        assertEquals("Draft 1++", afterSaveWithNewerTyping["obj_1"]?.title)
-        assertEquals(3L, afterSaveWithNewerTyping["obj_1"]?.baseVersion)
+        val afterSaveWithNewerTyping = PageDrafts.afterSave(mapOf(key to draft3), key, draft2, savedVersion = 3L)
+        assertEquals("Draft 1++", afterSaveWithNewerTyping[key]?.title)
+        assertEquals(3L, afterSaveWithNewerTyping[key]?.baseVersion)
 
         // When no newer edits arrived during save, completion clears the draft.
-        val afterCleanSave = PageDrafts.afterSave(mapOf("obj_1" to draft2), "obj_1", draft2, savedVersion = 3L)
+        val afterCleanSave = PageDrafts.afterSave(mapOf(key to draft2), key, draft2, savedVersion = 3L)
         assertTrue(afterCleanSave.isEmpty())
+    }
+
+    @Test
+    fun draftsAreScopedByContainerIdSoDuplicatePageIdsNeverCrossNotebooks() {
+        val sharedPageId = "obj_01j00000000000000000000001"
+        val privateContainer = "cnt_01j00000000000000000000001"
+        val sharedContainer = "cnt_01j00000000000000000000002"
+
+        val privateDoc = NoteDocument(listOf(NoteBlock(BlockType.PARAGRAPH, listOf(InlineSpan("TOP SECRET DRAFT")))))
+        val sharedDoc = NoteDocument(listOf(NoteBlock(BlockType.PARAGRAPH, listOf(InlineSpan("Public note")))))
+        val sharedPage = NotePage(sharedPageId, "Public", sharedDoc.toWireJson(), null, "a0", 0, 1L, "", null)
+
+        val privateKey = DraftKey(privateContainer, sharedPageId)
+        val sharedKey = DraftKey(sharedContainer, sharedPageId)
+        val privateDraft = PageDrafts.edit(null, 1L, "Private Secret", privateDoc)
+        val drafts = mapOf(privateKey to privateDraft)
+
+        // Looking up the duplicate page ID in another notebook must never see the private draft.
+        assertEquals(null, drafts[sharedKey])
+        val savedInShared = PageDrafts.pageForSave(sharedPage, drafts[sharedKey])
+        assertEquals("Public", savedInShared.title)
+        assertFalse(savedInShared.body.contains("TOP SECRET DRAFT"))
+
+        // Saving or deleting the duplicate page in the other notebook leaves the private draft intact.
+        val afterOtherSave = PageDrafts.afterSave(drafts, sharedKey, null, null)
+        assertEquals(privateDraft, afterOtherSave[privateKey])
     }
 }

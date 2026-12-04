@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import org.kysecurity.notes.core.DraftKey
 import org.kysecurity.notes.core.PageDraft
 import org.kysecurity.notes.core.PageDrafts
 import org.kysecurity.notes.ui.AppShell
@@ -44,7 +45,7 @@ class MainActivity : ComponentActivity() {
         var themeSelection by mutableStateOf(app.preferencesStore.themeSelection())
         var railOnRight by mutableStateOf(app.preferencesStore.railOnRight())
         var showSettings by mutableStateOf(false)
-        var pageDrafts by mutableStateOf<Map<String, PageDraft>>(emptyMap())
+        var pageDrafts by mutableStateOf<Map<DraftKey, PageDraft>>(emptyMap())
         var draftUserId by mutableStateOf<String?>(null)
 
         setContent {
@@ -100,16 +101,19 @@ class MainActivity : ComponentActivity() {
                         notesClient = app.notesClient,
                         identityVault = app.identityVault,
                         noteCache = app.noteCache,
+                        trustStore = app.trustStore,
                         workspaceMutex = app.workspaceMutex,
                         railOnRight = railOnRight,
                         drafts = pageDrafts,
-                        onDraftChange = { pageId, draft -> pageDrafts = pageDrafts + (pageId to draft) },
-                        onDraftSaved = { pageId, submitted, savedVersion ->
-                            pageDrafts = PageDrafts.afterSave(pageDrafts, pageId, submitted, savedVersion)
+                        onDraftChange = { key, draft -> pageDrafts = pageDrafts + (key to draft) },
+                        onDraftSaved = { key, submitted, savedVersion ->
+                            pageDrafts = PageDrafts.afterSave(pageDrafts, key, submitted, savedVersion)
                         },
                         onOpenSettings = { showSettings = true },
                         onSignOut = {
                             pageDrafts = emptyMap()
+                            // Clear disposable cached note plaintext only; preserve durable TrustStore
+                            // pins, steward approvals, and generation floors across sign-out.
                             app.noteCache.clear()
                             showSettings = false
                             app.signInController.signOut()

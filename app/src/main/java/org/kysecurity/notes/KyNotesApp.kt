@@ -8,6 +8,7 @@ import org.kysecurity.notes.storage.EncryptedNoteCache
 import org.kysecurity.notes.storage.IdentityVault
 import org.kysecurity.notes.storage.PreferencesStore
 import org.kysecurity.notes.storage.SessionStore
+import org.kysecurity.notes.storage.TrustStore
 
 class KyNotesApp : Application() {
     lateinit var sessionStore: SessionStore
@@ -15,6 +16,8 @@ class KyNotesApp : Application() {
     lateinit var identityVault: IdentityVault
         private set
     lateinit var noteCache: EncryptedNoteCache
+        private set
+    lateinit var trustStore: TrustStore
         private set
     lateinit var preferencesStore: PreferencesStore
         private set
@@ -31,6 +34,7 @@ class KyNotesApp : Application() {
         sessionStore = SessionStore(this)
         identityVault = IdentityVault(this)
         noteCache = EncryptedNoteCache(this)
+        trustStore = TrustStore(this)
         preferencesStore = PreferencesStore(this)
         authApi = DeviceTls.authApi()
         notesClient = NotesClient(authApi)
