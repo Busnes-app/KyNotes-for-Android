@@ -288,17 +288,18 @@ fun AppShell(
                 }
                 snapshots = outcome.snapshots
                 pendingCount = outcome.pendingCount
-                if (selectedNotebookId == null && outcome.snapshots.isNotEmpty()) {
+                if ((selectedNotebookId == null || outcome.snapshots.none { it.notebook.id == selectedNotebookId }) && outcome.snapshots.isNotEmpty()) {
                     selectedNotebookId = outcome.snapshots.first().notebook.id
                     selectedSectionId = outcome.snapshots.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
+                    selectedPageId = null
                 }
                 val recoveredCopies = outcome.rejectedEdits.count { it.recoveredPageId != null }
                 val locallyPreserved = outcome.rejectedEdits.count { it.recoveredPageId == null }
                 syncStatus = when {
                     locallyPreserved > 0 && recoveredCopies > 0 ->
-                        "$recoveredCopies offline edit(s) recovered as copies; $locallyPreserved rejected and preserved locally"
+                        "$recoveredCopies offline edit(s) recovered as copies; $locallyPreserved preserved in Recovered Offline Edits"
                     locallyPreserved > 0 ->
-                        "$locallyPreserved offline edit(s) rejected (deleted or access revoked) and preserved locally"
+                        "$locallyPreserved offline edit(s) preserved in Recovered Offline Edits"
                     recoveredCopies > 0 ->
                         "$recoveredCopies offline edit(s) recovered as copies after remote deletion"
                     else -> null
@@ -333,11 +334,16 @@ fun AppShell(
             }
         }
         if (cached != null) {
-            snapshots = cached.snapshots
+            val hydrated = NotesSyncEngine.applyOfflineOverlays(
+                snapshots = cached.snapshots,
+                pendingEdits = cached.pendingEdits,
+                rejectedEdits = cached.rejectedEdits,
+            )
+            snapshots = hydrated
             pendingCount = cached.pendingEdits.size
-            if (selectedNotebookId == null && cached.snapshots.isNotEmpty()) {
-                selectedNotebookId = cached.snapshots.first().notebook.id
-                selectedSectionId = cached.snapshots.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
+            if (selectedNotebookId == null && hydrated.isNotEmpty()) {
+                selectedNotebookId = hydrated.first().notebook.id
+                selectedSectionId = hydrated.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
             }
         }
         if (workspaceCoordinator.isCurrent(sessionEpoch)) {
@@ -709,6 +715,10 @@ fun AppShell(
                     },
                     onCreateSection = { containerId, title ->
                         scope.launch {
+                            if (containerId == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID) {
+                                syncStatus = "Recovered notes are read-only; copy content into another notebook or delete to dismiss"
+                                return@launch
+                            }
                             try {
                                 val (sec, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
@@ -738,6 +748,10 @@ fun AppShell(
                     },
                     onCreatePage = { containerId, sectionId ->
                         scope.launch {
+                            if (containerId == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID) {
+                                syncStatus = "Recovered notes are read-only; copy content into another notebook or delete to dismiss"
+                                return@launch
+                            }
                             try {
                                 val (page, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
@@ -773,6 +787,10 @@ fun AppShell(
                     },
                     onSavePage = { containerId, edited, submittedDraft ->
                         scope.launch {
+                            if (containerId == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID) {
+                                syncStatus = "Recovered notes are read-only; copy content into another notebook or delete to dismiss"
+                                return@launch
+                            }
                             try {
                                 val (nextSnapshots, nextPending, resultPair) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
                                     withContext(Dispatchers.IO) {
@@ -837,11 +855,21 @@ fun AppShell(
                                         val cached = noteCache.load(account.origin, account.userId)
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
-                                            engine.deleteObject(creds, pageId)
-                                            engine.discardPendingEdits(pageId)
-                                            val next = base.map { s ->
-                                                if (s.notebook.id != containerId) s
-                                                else s.copy(pages = s.pages.filterNot { it.id == pageId })
+                                            val next = if (containerId == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID) {
+                                                engine.dismissRejectedEdit(pageId)
+                                                engine.discardPendingEdits(pageId)
+                                                NotesSyncEngine.applyOfflineOverlays(
+                                                    snapshots = base,
+                                                    pendingEdits = engine.pendingEditsSnapshot(),
+                                                    rejectedEdits = engine.rejectedEditsSnapshot(),
+                                                )
+                                            } else {
+                                                engine.deleteObject(creds, pageId)
+                                                engine.discardPendingEdits(pageId)
+                                                base.map { s ->
+                                                    if (s.notebook.id != containerId) s
+                                                    else s.copy(pages = s.pages.filterNot { it.id == pageId })
+                                                }
                                             }
                                             persistCache(next, engine, isStillCurrent)
                                             next to engine.pendingEditsSnapshot().size

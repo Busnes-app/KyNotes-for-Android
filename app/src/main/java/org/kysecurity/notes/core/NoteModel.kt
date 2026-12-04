@@ -465,13 +465,27 @@ object NotebookHierarchy {
         val copies: List<ConflictGroup>,
     )
 
-    /** Matches `web/src/pages.ts` `groupConflicts`: deduplicates rejected edits against server text. */
-    fun groupConflicts(serverTitle: String, serverBody: String, rejected: List<RejectedConflict>): GroupedConflicts {
-        val serverKey = serverTitle to serverBody
+    private data class ConflictKey(
+        val title: String,
+        val body: String,
+        val legacy: Map<String, String>,
+    )
+
+    /**
+     * Matches `web/src/pages.ts` `groupConflicts`: deduplicates rejected edits against server text
+     * while preserving distinct `legacy` attachment/comment reference maps.
+     */
+    fun groupConflicts(
+        serverTitle: String,
+        serverBody: String,
+        rejected: List<RejectedConflict>,
+        serverLegacy: Map<String, String>? = null,
+    ): GroupedConflicts {
+        val serverKey = ConflictKey(serverTitle, serverBody, serverLegacy.orEmpty())
         val resolveOnly = mutableListOf<String>()
-        val groups = LinkedHashMap<Pair<String, String>, MutableList<RejectedConflict>>()
+        val groups = LinkedHashMap<ConflictKey, MutableList<RejectedConflict>>()
         for (item in rejected.sortedBy { it.createdAt }) {
-            val key = item.payload.title to item.payload.body
+            val key = ConflictKey(item.payload.title, item.payload.body, item.payload.legacy.orEmpty())
             if (key == serverKey) {
                 resolveOnly.add(item.id)
             } else {

@@ -1327,11 +1327,59 @@ class NotesSyncEngineSecurityTest {
                 (engine.rejectedEditsSnapshot().single().edit.payload as ObjectPayload.Page).title,
             )
 
-            // Subsequent syncAll succeeds and includes both the recovered copy and the healthy page.
+            // Subsequent syncAll succeeds and includes both the recovered copy, the healthy page,
+            // AND the unrecovered 403 edit in the local recovery notebook so it stays accessible.
             val synced = engine.syncAll(creds)
-            val titles = synced.single().pages.map { it.title }.toSet()
+            val mainSnap = synced.first { it.notebook.id == containerId }
+            val titles = mainSnap.pages.map { it.title }.toSet()
             assertTrue(titles.contains("Deleted remotely (recovered copy)"))
             assertTrue(titles.contains("Healthy queued edit"))
+
+            val recoverySnap = synced.firstOrNull { it.notebook.id == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID }
+            assertTrue("Unrecovered rejected edits must appear in local recovery notebook", recoverySnap != null)
+            assertEquals("Revoked write", recoverySnap!!.pages.single().title)
+
+            // Even on a fresh launch where the revoked notebook is completely omitted from syncAll,
+            // cached rejected edits and pending-only edits remain accessible via applyOfflineOverlays.
+            val pendingOnlyPageId = Ids.mint("obj", rng)
+            val pendingOnlyEdit = PendingEdit(
+                containerId = containerId,
+                objectId = pendingOnlyPageId,
+                payload = ObjectPayload.Page(
+                    title = "Pending while remotely deleted",
+                    body = NoteDocument.fromPlainText("Still visible during 503").toWireJson(),
+                    section = null,
+                    order = "a9",
+                    level = 0,
+                    legacy = null,
+                ),
+                baseVersion = 1L,
+                idempotencyKey = "idem-pending-only",
+            )
+            val overlaidWithMissingPage = NotesSyncEngine.applyOfflineOverlays(
+                snapshots = listOf(mainSnap),
+                pendingEdits = listOf(pendingOnlyEdit),
+                rejectedEdits = engine.rejectedEditsSnapshot(),
+            )
+            val overlaidMain = overlaidWithMissingPage.first { it.notebook.id == containerId }
+            assertTrue(overlaidMain.pages.any { it.id == pendingOnlyPageId && it.title == "Pending while remotely deleted" })
+
+            // When even the original container is omitted (revoked notebook on next launch),
+            // cached rejected edits still show up in LOCAL_RECOVERY_CONTAINER_ID until dismissed.
+            val overlaidNoContainers = NotesSyncEngine.applyOfflineOverlays(
+                snapshots = emptyList(),
+                pendingEdits = emptyList(),
+                rejectedEdits = engine.rejectedEditsSnapshot(),
+            )
+            assertEquals(1, overlaidNoContainers.size)
+            assertEquals(NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID, overlaidNoContainers.single().notebook.id)
+            assertEquals("Revoked write", overlaidNoContainers.single().pages.single().title)
+
+            engine.dismissRejectedEdit(forbiddenPageId)
+            assertTrue(engine.rejectedEditsSnapshot().isEmpty())
+            assertTrue(
+                NotesSyncEngine.applyOfflineOverlays(emptyList(), emptyList(), engine.rejectedEditsSnapshot()).isEmpty(),
+            )
         }
     }
 }

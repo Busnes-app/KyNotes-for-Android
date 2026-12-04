@@ -163,6 +163,10 @@ class NotesSyncEngine(
         rejectedEdits.addAll(edits)
     }
 
+    fun dismissRejectedEdit(objectId: String) {
+        rejectedEdits.removeAll { it.edit.objectId == objectId }
+    }
+
     fun discardPendingEdits(objectId: String) {
         pendingEdits.removeAll { it.objectId == objectId }
     }
@@ -172,30 +176,8 @@ class NotesSyncEngine(
         return overlayPendingEdits(containers.map { syncContainer(creds, it) })
     }
 
-    fun overlayPendingEdits(snapshots: List<NotebookSnapshot>): List<NotebookSnapshot> {
-        if (pendingEdits.isEmpty()) return snapshots
-        val byKey = LinkedHashMap<Pair<String, String>, PendingEdit>()
-        for (edit in pendingEdits) {
-            byKey[edit.containerId to edit.objectId] = edit
-        }
-        return snapshots.map { snap ->
-            val cid = snap.notebook.id
-            val updatedPages = snap.pages.map { page ->
-                val pending = byKey[cid to page.id] ?: return@map page
-                val payload = pending.payload as? ObjectPayload.Page ?: return@map page
-                page.copy(
-                    title = payload.title,
-                    body = payload.body,
-                    section = payload.section,
-                    order = payload.order,
-                    level = payload.level ?: page.level,
-                    version = pending.baseVersion,
-                    legacy = payload.legacy ?: page.legacy,
-                )
-            }
-            snap.copy(pages = updatedPages)
-        }
-    }
+    fun overlayPendingEdits(snapshots: List<NotebookSnapshot>): List<NotebookSnapshot> =
+        applyOfflineOverlays(snapshots, pendingEdits, rejectedEdits)
 
     fun createNotebook(creds: SessionCredentials, name: String): NotebookSnapshot {
         val cleanName = name.trim().ifBlank { "Untitled notebook" }
@@ -631,7 +613,12 @@ class NotesSyncEngine(
             rejected.add(NotebookHierarchy.RejectedConflict(conflict.id, conflict.createdAt, parsed))
         }
 
-        val grouped = NotebookHierarchy.groupConflicts(serverPage.title, serverPage.body, rejected)
+        val grouped = NotebookHierarchy.groupConflicts(
+            serverTitle = serverPage.title,
+            serverBody = serverPage.body,
+            rejected = rejected,
+            serverLegacy = serverPage.legacy,
+        )
         for (id in grouped.resolveOnlyIds) {
             client.resolveConflict(creds, id)
         }
@@ -1033,5 +1020,121 @@ class NotesSyncEngine(
     private fun queuePending(edit: PendingEdit) {
         pendingEdits.removeAll { it.objectId == edit.objectId }
         pendingEdits.add(edit)
+    }
+
+    companion object {
+        const val LOCAL_RECOVERY_CONTAINER_ID = "local_recovery"
+
+        /**
+         * Overlays queued [pendingEdits] onto [snapshots] (including pending-only pages whose
+         * remote copy was deleted or unreadable) and appends a local recovery notebook containing
+         * any orphaned pending edits and unrecovered [rejectedEdits] so users can always retrieve
+         * their content across syncs and app restarts.
+         */
+        fun applyOfflineOverlays(
+            snapshots: List<NotebookSnapshot>,
+            pendingEdits: List<PendingEdit>,
+            rejectedEdits: List<RejectedEdit> = emptyList(),
+        ): List<NotebookSnapshot> {
+            val baseSnapshots = snapshots.filterNot { it.notebook.id == LOCAL_RECOVERY_CONTAINER_ID }
+            val unrecovered = rejectedEdits.filter { it.recoveredPageId == null }
+            if (pendingEdits.isEmpty() && unrecovered.isEmpty()) return baseSnapshots
+
+            val pendingByKey = LinkedHashMap<Pair<String, String>, PendingEdit>()
+            val pendingByContainer = LinkedHashMap<String, MutableList<PendingEdit>>()
+            for (edit in pendingEdits) {
+                pendingByKey[edit.containerId to edit.objectId] = edit
+            }
+            for (edit in pendingByKey.values) {
+                pendingByContainer.getOrPut(edit.containerId) { mutableListOf() }.add(edit)
+            }
+
+            val knownContainers = baseSnapshots.map { it.notebook.id }.toSet()
+            val overlaid = baseSnapshots.map { snap ->
+                val cid = snap.notebook.id
+                val existingIds = HashSet<String>(snap.pages.size)
+                val updatedPages = snap.pages.map { page ->
+                    existingIds.add(page.id)
+                    val pending = pendingByKey[cid to page.id] ?: return@map page
+                    val payload = pending.payload as? ObjectPayload.Page ?: return@map page
+                    page.copy(
+                        title = payload.title,
+                        body = payload.body,
+                        section = payload.section,
+                        order = payload.order,
+                        level = payload.level ?: page.level,
+                        version = pending.baseVersion,
+                        legacy = payload.legacy ?: page.legacy,
+                    )
+                }.toMutableList()
+                for (edit in pendingByContainer[cid].orEmpty()) {
+                    if (edit.objectId in existingIds) continue
+                    val payload = edit.payload as? ObjectPayload.Page ?: continue
+                    updatedPages.add(
+                        NotePage(
+                            id = edit.objectId,
+                            title = payload.title,
+                            body = payload.body,
+                            section = payload.section,
+                            order = payload.order,
+                            level = payload.level ?: 0,
+                            version = edit.baseVersion,
+                            savedAt = "",
+                            legacy = payload.legacy,
+                        ),
+                    )
+                }
+                snap.copy(pages = updatedPages)
+            }
+
+            val recoveryPages = LinkedHashMap<String, NotePage>()
+            for (edit in pendingByKey.values) {
+                if (edit.containerId in knownContainers) continue
+                val payload = edit.payload as? ObjectPayload.Page ?: continue
+                recoveryPages[edit.objectId] = NotePage(
+                    id = edit.objectId,
+                    title = payload.title.ifBlank { "Untitled" },
+                    body = payload.body,
+                    section = null,
+                    order = payload.order,
+                    level = payload.level ?: 0,
+                    version = edit.baseVersion,
+                    savedAt = "",
+                    legacy = payload.legacy,
+                )
+            }
+            for (rejected in unrecovered) {
+                val payload = rejected.edit.payload as? ObjectPayload.Page ?: continue
+                recoveryPages[rejected.edit.objectId] = NotePage(
+                    id = rejected.edit.objectId,
+                    title = payload.title.ifBlank { "Untitled" },
+                    body = payload.body,
+                    section = null,
+                    order = payload.order,
+                    level = payload.level ?: 0,
+                    version = rejected.edit.baseVersion,
+                    savedAt = "",
+                    legacy = payload.legacy,
+                )
+            }
+
+            if (recoveryPages.isEmpty()) return overlaid
+            val recoverySnapshot = NotebookSnapshot(
+                notebook = NotebookSummary(
+                    id = LOCAL_RECOVERY_CONTAINER_ID,
+                    kind = "local",
+                    name = "Recovered Offline Edits",
+                    keyGeneration = 0L,
+                    sharedGeneration = 0L,
+                    metaVersion = 0L,
+                    changeSeq = 0L,
+                    migratedV2 = true,
+                ),
+                groups = emptyList(),
+                sections = emptyList(),
+                pages = recoveryPages.values.toList(),
+            )
+            return overlaid + recoverySnapshot
+        }
     }
 }
