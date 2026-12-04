@@ -93,4 +93,7 @@
     <string name="editor_add_block">Add block</string>
     <string name="editor_remove_block">Remove block</string>
     <string name="editor_unsupported_block">Preserved %1$s block (read-only here; edit on web)</string>
+    <string name="editor_local_recovery_notice">Saved on this device only because the server rejected the edit. Select and copy what you need, then dismiss it.</string>
+    <string name="notes_local_recovery_readonly">Saved on device only · read-only</string>
+    <string name="notes_dismiss_recovered">Dismiss recovered note</string>
 </resources>
