@@ -12,6 +12,7 @@ import org.kysecurity.notes.core.ObjectPayload
 import org.kysecurity.notes.core.PageDraft
 import org.kysecurity.notes.core.PayloadCodec
 import org.kysecurity.notes.core.PendingEdit
+import org.kysecurity.notes.core.RejectedEdit
 import org.kysecurity.notes.core.Section
 import org.kysecurity.notes.core.SectionGroup
 import org.kysecurity.notes.core.TrustState
@@ -24,6 +25,7 @@ data class CachedWorkspace(
     val snapshots: List<NotebookSnapshot>,
     val trust: TrustState,
     val pendingEdits: List<PendingEdit>,
+    val rejectedEdits: List<RejectedEdit> = emptyList(),
 )
 
 /**
@@ -67,7 +69,13 @@ class EncryptedNoteCache internal constructor(
             val snapshots = parseSnapshots(json.optJSONArray("snapshots") ?: JSONArray())
             val trust = parseTrust(json.optJSONObject("trust") ?: JSONObject(), userId)
             val pending = parsePending(json.optJSONArray("pendingEdits") ?: JSONArray())
-            CachedWorkspace(snapshots = snapshots, trust = trust, pendingEdits = pending)
+            val rejected = parseRejected(json.optJSONArray("rejectedEdits") ?: JSONArray())
+            CachedWorkspace(
+                snapshots = snapshots,
+                trust = trust,
+                pendingEdits = pending,
+                rejectedEdits = rejected,
+            )
         } catch (_: Exception) {
             null
         }
@@ -84,6 +92,7 @@ class EncryptedNoteCache internal constructor(
             .put("snapshots", serializeSnapshots(workspace.snapshots))
             .put("trust", serializeTrust(workspace.trust))
             .put("pendingEdits", serializePending(workspace.pendingEdits))
+            .put("rejectedEdits", serializeRejected(workspace.rejectedEdits))
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
@@ -393,6 +402,39 @@ class EncryptedNoteCache internal constructor(
             payload = payload,
             baseVersion = obj.optLong("baseVersion", 0),
             idempotencyKey = obj.getString("idempotencyKey"),
+        )
+    }
+
+    private fun serializeRejected(edits: List<RejectedEdit>): JSONArray = JSONArray().apply {
+        for (r in edits) {
+            put(
+                JSONObject()
+                    .put("containerId", r.edit.containerId)
+                    .put("objectId", r.edit.objectId)
+                    .put("payload", PayloadCodec.serialize(r.edit.payload))
+                    .put("baseVersion", r.edit.baseVersion)
+                    .put("idempotencyKey", r.edit.idempotencyKey)
+                    .put("httpStatus", r.httpStatus)
+                    .put("reason", r.reason)
+                    .put("recoveredPageId", r.recoveredPageId ?: JSONObject.NULL),
+            )
+        }
+    }
+
+    private fun parseRejected(arr: JSONArray): List<RejectedEdit> = (0 until arr.length()).mapNotNull { i ->
+        val obj = arr.getJSONObject(i)
+        val payload = PayloadCodec.parse(obj.optString("payload", "")) as? ObjectPayload.Page ?: return@mapNotNull null
+        RejectedEdit(
+            edit = PendingEdit(
+                containerId = obj.getString("containerId"),
+                objectId = obj.getString("objectId"),
+                payload = payload,
+                baseVersion = obj.optLong("baseVersion", 0),
+                idempotencyKey = obj.getString("idempotencyKey"),
+            ),
+            httpStatus = obj.optInt("httpStatus", 0),
+            reason = obj.optString("reason", ""),
+            recoveredPageId = if (obj.isNull("recoveredPageId")) null else obj.optString("recoveredPageId", "").ifBlank { null },
         )
     }
 

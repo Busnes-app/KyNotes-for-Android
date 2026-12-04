@@ -777,5 +777,23 @@ data class NoteDocument(
             }
             return out
         }
+
+        /**
+         * Returns the 1-based list ordinal for each sibling block in [blocks], resetting to 1
+         * whenever a non-[BlockType.NUMBERED_LIST_ITEM] block intervenes (0 for non-numbered items).
+         */
+        fun numberedListOrdinals(blocks: List<NoteBlock>): IntArray {
+            val ordinals = IntArray(blocks.size)
+            var run = 0
+            for (i in blocks.indices) {
+                if (blocks[i].type == BlockType.NUMBERED_LIST_ITEM) {
+                    run += 1
+                    ordinals[i] = run
+                } else {
+                    run = 0
+                }
+            }
+            return ordinals
+        }
     }
 }

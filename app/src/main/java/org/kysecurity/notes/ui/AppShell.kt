@@ -66,13 +66,17 @@ import org.kysecurity.notes.R
 import org.kysecurity.notes.core.CreatedShareLink
 import org.kysecurity.notes.core.DecryptedAttachment
 import org.kysecurity.notes.core.DraftKey
+import org.kysecurity.notes.core.NoteDocument
+import org.kysecurity.notes.core.NotePage
 import java.io.ByteArrayOutputStream
 import org.kysecurity.notes.core.NotebookHierarchy
 import org.kysecurity.notes.core.NotebookSnapshot
 import org.kysecurity.notes.core.NotesClient
 import org.kysecurity.notes.core.NotesSyncEngine
+import org.kysecurity.notes.core.ObjectPayload
 import org.kysecurity.notes.core.PageDraft
 import org.kysecurity.notes.core.PageSaveOutcome
+import org.kysecurity.notes.core.RejectedEdit
 import org.kysecurity.notes.core.SessionCredentials
 import org.kysecurity.notes.core.WorkspaceCoordinator
 import org.kysecurity.notes.storage.CachedWorkspace
@@ -82,6 +86,13 @@ import org.kysecurity.notes.storage.StoredAccount
 import org.kysecurity.notes.storage.TrustStore
 
 private enum class TopDestination { NOTEBOOKS, SEARCH }
+
+private data class SyncOutcome(
+    val snapshots: List<NotebookSnapshot>,
+    val pendingCount: Int,
+    val savedVersions: Map<DraftKey, Long>,
+    val rejectedEdits: List<RejectedEdit>,
+)
 
 /**
  * Signed-in application shell following the Ky suite Android UI rules:
@@ -181,7 +192,10 @@ fun AppShell(
                 identity = identity.keyPair,
                 trust = durableTrust,
             ).use { engine ->
-                if (cached != null) engine.loadPendingEdits(cached.pendingEdits)
+                if (cached != null) {
+                    engine.loadPendingEdits(cached.pendingEdits)
+                    engine.loadRejectedEdits(cached.rejectedEdits)
+                }
                 try {
                     block(engine)
                 } finally {
@@ -202,7 +216,12 @@ fun AppShell(
                 noteCache.save(
                     account.origin,
                     account.userId,
-                    CachedWorkspace(nextSnapshots, engine.trust, engine.pendingEditsSnapshot()),
+                    CachedWorkspace(
+                        snapshots = nextSnapshots,
+                        trust = engine.trust,
+                        pendingEdits = engine.pendingEditsSnapshot(),
+                        rejectedEdits = engine.rejectedEditsSnapshot(),
+                    ),
                 )
             }
         }
@@ -220,7 +239,7 @@ fun AppShell(
                         val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
                         withEngine(cached) { engine ->
                             val flush = engine.flushPendingEditsDetailed(creds)
-                            if (flush.flushedCount > 0) {
+                            if (flush.flushedCount > 0 || flush.rejectedEdits.isNotEmpty()) {
                                 flushedVersionsAfterFlush = flush.savedVersions
                                 pendingAfterFlush = engine.pendingEditsSnapshot().size
                                 val checkpointSnapshots = (cached?.snapshots ?: snapshots).map { snap ->
@@ -236,21 +255,54 @@ fun AppShell(
                             }
                             val fresh = engine.syncAll(creds)
                             persistCache(fresh, engine, isStillCurrent)
-                            Triple(fresh, engine.pendingEditsSnapshot().size, flush.savedVersions)
-                        } ?: Triple(cached?.snapshots ?: emptyList(), cached?.pendingEdits?.size ?: 0, emptyMap())
+                            SyncOutcome(
+                                snapshots = fresh,
+                                pendingCount = engine.pendingEditsSnapshot().size,
+                                savedVersions = flush.savedVersions,
+                                rejectedEdits = flush.rejectedEdits,
+                            )
+                        } ?: SyncOutcome(
+                            snapshots = cached?.snapshots ?: emptyList(),
+                            pendingCount = cached?.pendingEdits?.size ?: 0,
+                            savedVersions = emptyMap(),
+                            rejectedEdits = emptyList(),
+                        )
                     }
                 } ?: return@launch
-                val (synced, pending, flushedVersions) = outcome
-                if (flushedVersions.isNotEmpty()) {
-                    onDraftsFlushed(sessionEpoch, flushedVersions)
+                if (outcome.savedVersions.isNotEmpty()) {
+                    onDraftsFlushed(sessionEpoch, outcome.savedVersions)
                 }
-                snapshots = synced
-                pendingCount = pending
-                if (selectedNotebookId == null && synced.isNotEmpty()) {
-                    selectedNotebookId = synced.first().notebook.id
-                    selectedSectionId = synced.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
+                val preservedDrafts = LinkedHashMap<DraftKey, PageDraft>()
+                for (rejected in outcome.rejectedEdits) {
+                    if (rejected.recoveredPageId == null) {
+                        val payload = rejected.edit.payload as? ObjectPayload.Page ?: continue
+                        preservedDrafts[DraftKey(rejected.edit.containerId, rejected.edit.objectId)] = PageDraft(
+                            title = payload.title,
+                            document = NoteDocument.parse(payload.body),
+                            baseVersion = rejected.edit.baseVersion,
+                        )
+                    }
                 }
-                syncStatus = null
+                if (preservedDrafts.isNotEmpty()) {
+                    onRestoreDrafts(preservedDrafts)
+                }
+                snapshots = outcome.snapshots
+                pendingCount = outcome.pendingCount
+                if (selectedNotebookId == null && outcome.snapshots.isNotEmpty()) {
+                    selectedNotebookId = outcome.snapshots.first().notebook.id
+                    selectedSectionId = outcome.snapshots.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
+                }
+                val recoveredCopies = outcome.rejectedEdits.count { it.recoveredPageId != null }
+                val locallyPreserved = outcome.rejectedEdits.count { it.recoveredPageId == null }
+                syncStatus = when {
+                    locallyPreserved > 0 && recoveredCopies > 0 ->
+                        "$recoveredCopies offline edit(s) recovered as copies; $locallyPreserved rejected and preserved locally"
+                    locallyPreserved > 0 ->
+                        "$locallyPreserved offline edit(s) rejected (deleted or access revoked) and preserved locally"
+                    recoveredCopies > 0 ->
+                        "$recoveredCopies offline edit(s) recovered as copies after remote deletion"
+                    else -> null
+                }
             } catch (e: Exception) {
                 if (workspaceCoordinator.isCurrent(sessionEpoch)) {
                     if (flushedVersionsAfterFlush.isNotEmpty()) {

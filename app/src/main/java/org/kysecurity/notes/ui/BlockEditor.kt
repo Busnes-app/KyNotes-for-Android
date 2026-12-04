@@ -239,6 +239,7 @@ private fun BlockListTree(
     onRemoveBlock: (List<Int>) -> Unit,
 ) {
     val startIndent = (minOf(depth, 6) * 20).dp
+    val numberedOrdinals = NoteDocument.numberedListOrdinals(blocks)
     blocks.forEachIndexed { idx, block ->
         val path = parentPath + idx
         if (block.type == BlockType.DIVIDER) {
@@ -279,7 +280,7 @@ private fun BlockListTree(
                         color = MaterialTheme.colorScheme.primary,
                     )
                     BlockType.NUMBERED_LIST_ITEM -> Text(
-                        text = "${idx + 1}. ",
+                        text = "${numberedOrdinals[idx]}. ",
                         style = baseStyle,
                         color = MaterialTheme.colorScheme.primary,
                     )

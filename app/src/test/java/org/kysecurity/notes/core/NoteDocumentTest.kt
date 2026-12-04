@@ -412,4 +412,22 @@ class NoteDocumentTest {
         assertEquals("mention", out.getJSONArray("content").getJSONObject(1).getString("type"))
         assertEquals("alice", out.getJSONArray("content").getJSONObject(1).getJSONObject("props").getString("user"))
     }
+
+    @Test
+    fun numberedListOrdinalsResetsAfterNonNumberedBlocks() {
+        val blocks = listOf(
+            NoteBlock(type = BlockType.HEADING, headingLevel = 1, spans = listOf(InlineSpan("Title"))),
+            NoteBlock(type = BlockType.PARAGRAPH, spans = listOf(InlineSpan("Intro"))),
+            NoteBlock(type = BlockType.NUMBERED_LIST_ITEM, spans = listOf(InlineSpan("First"))),
+            NoteBlock(type = BlockType.NUMBERED_LIST_ITEM, spans = listOf(InlineSpan("Second"))),
+            NoteBlock(type = BlockType.BULLET_LIST_ITEM, spans = listOf(InlineSpan("Aside"))),
+            NoteBlock(type = BlockType.NUMBERED_LIST_ITEM, spans = listOf(InlineSpan("Restart 1"))),
+            NoteBlock(type = BlockType.NUMBERED_LIST_ITEM, spans = listOf(InlineSpan("Restart 2"))),
+            NoteBlock(type = BlockType.NUMBERED_LIST_ITEM, spans = listOf(InlineSpan("Restart 3"))),
+        )
+        assertEquals(
+            listOf(0, 0, 1, 2, 0, 1, 2, 3),
+            NoteDocument.numberedListOrdinals(blocks).toList(),
+        )
+    }
 }
