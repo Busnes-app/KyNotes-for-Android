@@ -2100,4 +2100,204 @@ class NotesSyncEngineSecurityTest {
             createdTitles,
         )
     }
+
+    @Test
+    fun conflictRecoveryCheckpointsCreatedCopyBeforeResolveFailureAndResumesWithoutDuplicates() {
+        val orgId = "org_test_dup_recovery"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val pageId = Ids.mint("obj", rng)
+        val conflictId = "cnf_00000000000000000000000019"
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val keyGen1 = ByteArray(32).also { rng.nextBytes(it) }
+        val envGen1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = keyGen1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+        val serverPageCt = NoteCrypto.sealContent(
+            keyGen1,
+            containerId,
+            pageId,
+            ContentKind.OBJECT,
+            PayloadCodec.serialize(
+                ObjectPayload.Page(
+                    title = "Server version",
+                    body = NoteDocument.fromPlainText("Server body").toWireJson(),
+                    section = null,
+                    order = "a0",
+                    level = 0,
+                    legacy = null,
+                ),
+            ).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+        val localPayload = ObjectPayload.Page(
+            title = "Local conflict edit",
+            body = NoteDocument.fromPlainText("Should create exactly one copy").toWireJson(),
+            section = null,
+            order = "a0",
+            level = 0,
+            legacy = null,
+        )
+        val localConflictCt = NoteCrypto.sealContent(
+            keyGen1,
+            containerId,
+            pageId,
+            ContentKind.OBJECT,
+            PayloadCodec.serialize(localPayload).toByteArray(StandardCharsets.UTF_8),
+            random = rng,
+        )
+
+        var failResolve = true
+        var resolved = false
+        var createObjectCalls = 0
+
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            when {
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> {
+                    val b = JSONArray()
+                        .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(envGen1)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path == "/api/v1/objects/$pageId" -> {
+                    val b = """{"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(409, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/objects/$pageId" -> {
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    ex.responseHeaders.add("X-Kynotes-Version", "2")
+                    ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
+                    ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-03T00:00:00Z")
+                    ex.sendResponseHeaders(200, serverPageCt.size.toLong())
+                    ex.responseBody.use { it.write(serverPageCt) }
+                }
+                method == "GET" && path == "/api/v1/objects/$pageId/conflicts" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", conflictId)
+                            .put("baseVersion", 1L)
+                            .put("currentVersion", 2L)
+                            .put("keyGeneration", 1L)
+                            .put("createdAt", "2026-12-03T00:00:01Z")
+                            .put("resolved", resolved),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/conflicts/$conflictId" -> {
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    ex.sendResponseHeaders(200, localConflictCt.size.toLong())
+                    ex.responseBody.use { it.write(localConflictCt) }
+                }
+                method == "POST" && path == "/api/v1/containers/$containerId/objects" -> {
+                    createObjectCalls++
+                    val newId = "obj_${"%026d".format(100 + createObjectCalls)}"
+                    val b = JSONObject().put("id", newId).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(201, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path.startsWith("/api/v1/objects/obj_") -> {
+                    ex.requestBody.readBytes()
+                    val b = """{"version":1,"commitReceipt":"rec-copy"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path == "/api/v1/conflicts/$conflictId/resolve" -> {
+                    if (failResolve) {
+                        val b = """{"error":"503 during resolve"}""".toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(503, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    } else {
+                        resolved = true
+                        val b = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(200, b.size.toLong())
+                        ex.responseBody.use { it.write(b) }
+                    }
+                }
+                else -> {
+                    val b = "[]".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+            }
+        }
+        server.start()
+
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        var persistedQueue = listOf(
+            PendingEdit(
+                containerId = containerId,
+                objectId = pageId,
+                payload = localPayload,
+                baseVersion = 1L,
+                idempotencyKey = "idem-dup-check",
+            ),
+        )
+        var persistedResolutions = emptyList<String>()
+
+        // Pass 1: copy uploads cleanly, resolve returns 503. Copy creation is checkpointed in
+        // pendingConflictResolutions and the pending edit is retired so retries never duplicate it.
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingEdits(persistedQueue)
+            engine.loadPendingConflictResolutions(persistedResolutions)
+            val flush = engine.flushPendingEditsDetailed(creds) {
+                persistedQueue = engine.pendingEditsSnapshot()
+                persistedResolutions = engine.pendingConflictResolutionsSnapshot()
+            }
+            assertEquals(1, flush.flushedCount)
+            assertEquals(1, createObjectCalls)
+            assertTrue(persistedQueue.isEmpty())
+            assertEquals(listOf(conflictId), persistedResolutions)
+            assertTrue(!resolved)
+        }
+
+        // Pass 2 on a fresh engine loaded from persisted state: resumes resolution directly
+        // without creating any duplicate copy.
+        failResolve = false
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingEdits(persistedQueue)
+            engine.loadPendingConflictResolutions(persistedResolutions)
+            engine.flushPendingEditsDetailed(creds) {
+                persistedQueue = engine.pendingEditsSnapshot()
+                persistedResolutions = engine.pendingConflictResolutionsSnapshot()
+            }
+            assertTrue(resolved)
+            assertTrue(persistedResolutions.isEmpty())
+            assertEquals("Retry must resume resolution without creating a duplicate copy", 1, createObjectCalls)
+        }
+    }
 }
