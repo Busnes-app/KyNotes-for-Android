@@ -218,14 +218,14 @@ fun AppShell(
                     withContext(Dispatchers.IO) {
                         val cached = account.userId.takeIf { it.isNotBlank() }?.let { noteCache.load(account.origin, it) }
                         withEngine(cached) { engine ->
-                            val flushedVersions = engine.flushPendingEditsWithVersions(creds)
-                            if (flushedVersions.isNotEmpty()) {
-                                flushedVersionsAfterFlush = flushedVersions
+                            val flush = engine.flushPendingEditsDetailed(creds)
+                            if (flush.flushedCount > 0) {
+                                flushedVersionsAfterFlush = flush.savedVersions
                                 pendingAfterFlush = engine.pendingEditsSnapshot().size
                                 val checkpointSnapshots = (cached?.snapshots ?: snapshots).map { snap ->
                                     snap.copy(
                                         pages = snap.pages.map { page ->
-                                            val v = flushedVersions[DraftKey(snap.notebook.id, page.id)]
+                                            val v = flush.savedVersions[DraftKey(snap.notebook.id, page.id)]
                                             if (v != null && page.version < v) page.copy(version = v) else page
                                         },
                                     )
@@ -235,7 +235,7 @@ fun AppShell(
                             }
                             val fresh = engine.syncAll(creds)
                             persistCache(fresh, engine, isStillCurrent)
-                            Triple(fresh, engine.pendingEditsSnapshot().size, flushedVersions)
+                            Triple(fresh, engine.pendingEditsSnapshot().size, flush.savedVersions)
                         } ?: Triple(cached?.snapshots ?: emptyList(), cached?.pendingEdits?.size ?: 0, emptyMap())
                     }
                 } ?: return@launch

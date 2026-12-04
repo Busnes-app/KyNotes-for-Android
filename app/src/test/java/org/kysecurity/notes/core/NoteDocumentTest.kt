@@ -333,6 +333,16 @@ class NoteDocumentTest {
     }
 
     @Test
+    fun legacyTipTapWithHeadingLevelAboveThreeOpensReadOnlyAndPreservesRawJson() {
+        val raw = """{"format":"kynotes.tiptap.v1","document":{"type":"doc","content":[{"type":"heading","attrs":{"level":5},"content":[{"type":"text","text":"Deep Heading"}]}]}}"""
+        val parsed = NoteDocument.parse(raw)
+        assertTrue(parsed.isReadOnlyLegacy)
+        assertTrue(parsed.isReadOnly)
+        assertEquals(raw, parsed.toWireJson())
+        assertEquals("Deep Heading", parsed.toPlainText())
+    }
+
+    @Test
     fun pageDraftsAfterFlushedAdvancesBaseVersionWhilePreservingNewerEdits() {
         val key = DraftKey("cnt_00000000000000000000000001", "obj_00000000000000000000000001")
         val otherKey = DraftKey("cnt_00000000000000000000000001", "obj_00000000000000000000000002")

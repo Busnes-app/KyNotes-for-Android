@@ -444,14 +444,21 @@ class NotesSyncEngine(
         client.deleteObject(creds, objectId)
     }
 
-    fun flushPendingEdits(creds: SessionCredentials): Int = flushPendingEditsWithVersions(creds).size
+    data class FlushResult(
+        val flushedCount: Int,
+        val savedVersions: Map<DraftKey, Long>,
+    )
+
+    fun flushPendingEdits(creds: SessionCredentials): Int = flushPendingEditsDetailed(creds).flushedCount
 
     /**
-     * Flushes queued offline edits and returns the latest server version for each flushed
-     * `(containerId, pageId)` so any newer in-memory drafts advance their `baseVersion`.
+     * Flushes queued offline edits. Returns both total flushed count (clean saves + recovered
+     * conflicts) and [FlushResult.savedVersions] containing ONLY clean saves so newer drafts
+     * are never silently rebased onto remote conflict edits.
      */
-    fun flushPendingEditsWithVersions(creds: SessionCredentials): Map<DraftKey, Long> {
-        val flushed = LinkedHashMap<DraftKey, Long>()
+    fun flushPendingEditsDetailed(creds: SessionCredentials): FlushResult {
+        var flushedCount = 0
+        val savedVersions = LinkedHashMap<DraftKey, Long>()
         val snapshot = pendingEdits.toList()
         for (edit in snapshot) {
             val pagePayload = edit.payload as? ObjectPayload.Page ?: continue
@@ -468,15 +475,17 @@ class NotesSyncEngine(
             )
             when (val outcome = savePage(creds, edit.containerId, tempPage, idempotencyKey = edit.idempotencyKey)) {
                 is PageSaveOutcome.Saved -> {
-                    flushed[DraftKey(edit.containerId, edit.objectId)] = outcome.page.version
+                    flushedCount++
+                    savedVersions[DraftKey(edit.containerId, edit.objectId)] = outcome.page.version
                 }
                 is PageSaveOutcome.RecoveredConflict -> {
-                    flushed[DraftKey(edit.containerId, edit.objectId)] = outcome.serverPage.version
+                    flushedCount++
+                    // Preserve conflict boundary: do not rebase newer drafts onto remote content.
                 }
                 is PageSaveOutcome.QueuedOffline -> break
             }
         }
-        return flushed
+        return FlushResult(flushedCount = flushedCount, savedVersions = savedVersions)
     }
 
     private fun recoverConflicts(

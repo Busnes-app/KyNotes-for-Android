@@ -92,35 +92,189 @@ object JsonDepthGuard {
     const val DEFAULT_MAX_DEPTH = 64
 
     /**
-     * Linear-time, constant-stack preflight check ensuring [json] does not exceed [maxDepth]
-     * nested `{` / `[` levels before handing untrusted decrypted text to `org.json`.
+     * Iterative, constant-stack strict RFC 8259 JSON validator with a hard nesting-depth cap.
+     *
+     * Rejects every non-RFC-8259 construct accepted by Android's lenient `org.json.JSONTokener`
+     * (single-quoted strings, line/block/hash comments, unquoted keys/strings, trailing commas,
+     * trailing garbage) before `org.json` is ever invoked, eliminating parser-differential
+     * depth-bypass issues.
      */
     fun withinLimit(json: String, maxDepth: Int = DEFAULT_MAX_DEPTH): Boolean {
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for (i in 0 until json.length) {
-            val c = json[i]
-            if (inString) {
-                if (escaped) {
-                    escaped = false
-                } else if (c == '\\') {
-                    escaped = true
-                } else if (c == '"') {
-                    inString = false
-                }
-            } else {
-                when (c) {
-                    '"' -> inString = true
-                    '{', '[' -> {
-                        depth++
-                        if (depth > maxDepth) return false
-                    }
-                    '}', ']' -> if (depth > 0) depth--
+        if (maxDepth < 1) return false
+        val n = json.length
+        var i = 0
+
+        fun skipWs() {
+            while (i < n) {
+                when (json[i]) {
+                    ' ', '\t', '\r', '\n' -> i++
+                    else -> return
                 }
             }
         }
-        return true
+
+        fun readString(): Boolean {
+            if (i >= n || json[i] != '"') return false
+            i++
+            while (i < n) {
+                val c = json[i++]
+                when {
+                    c == '"' -> return true
+                    c == '\\' -> {
+                        if (i >= n) return false
+                        when (json[i++]) {
+                            '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> Unit
+                            'u' -> {
+                                if (i + 4 > n) return false
+                                repeat(4) {
+                                    val h = json[i++]
+                                    val ok = (h in '0'..'9') || (h in 'a'..'f') || (h in 'A'..'F')
+                                    if (!ok) return false
+                                }
+                            }
+                            else -> return false
+                        }
+                    }
+                    c < '\u0020' -> return false
+                }
+            }
+            return false
+        }
+
+        fun readNumber(): Boolean {
+            if (i < n && json[i] == '-') i++
+            if (i >= n) return false
+            if (json[i] == '0') {
+                i++
+            } else if (json[i] in '1'..'9') {
+                while (i < n && json[i] in '0'..'9') i++
+            } else {
+                return false
+            }
+            if (i < n && json[i] == '.') {
+                i++
+                if (i >= n || json[i] !in '0'..'9') return false
+                while (i < n && json[i] in '0'..'9') i++
+            }
+            if (i < n && (json[i] == 'e' || json[i] == 'E')) {
+                i++
+                if (i < n && (json[i] == '+' || json[i] == '-')) i++
+                if (i >= n || json[i] !in '0'..'9') return false
+                while (i < n && json[i] in '0'..'9') i++
+            }
+            return true
+        }
+
+        fun readLiteral(lit: String): Boolean {
+            if (i + lit.length > n) return false
+            for (k in 0 until lit.length) {
+                if (json[i + k] != lit[k]) return false
+            }
+            i += lit.length
+            return true
+        }
+
+        // Explicit container stack: true = object '{', false = array '['
+        val stackIsObj = BooleanArray(maxDepth)
+        var depth = 0
+        // 0 = expect value, 1 = after value, 2 = expect object key string + ':'
+        var state = 0
+
+        skipWs()
+        if (i >= n) return false
+
+        while (true) {
+            when (state) {
+                0 -> {
+                    skipWs()
+                    if (i >= n) return false
+                    when (json[i]) {
+                        '{' -> {
+                            if (depth >= maxDepth) return false
+                            stackIsObj[depth++] = true
+                            i++
+                            skipWs()
+                            if (i < n && json[i] == '}') {
+                                i++
+                                depth--
+                                state = 1
+                            } else {
+                                state = 2
+                            }
+                        }
+                        '[' -> {
+                            if (depth >= maxDepth) return false
+                            stackIsObj[depth++] = false
+                            i++
+                            skipWs()
+                            if (i < n && json[i] == ']') {
+                                i++
+                                depth--
+                                state = 1
+                            } else {
+                                state = 0
+                            }
+                        }
+                        '"' -> {
+                            if (!readString()) return false
+                            state = 1
+                        }
+                        '-', in '0'..'9' -> {
+                            if (!readNumber()) return false
+                            state = 1
+                        }
+                        't' -> {
+                            if (!readLiteral("true")) return false
+                            state = 1
+                        }
+                        'f' -> {
+                            if (!readLiteral("false")) return false
+                            state = 1
+                        }
+                        'n' -> {
+                            if (!readLiteral("null")) return false
+                            state = 1
+                        }
+                        else -> return false
+                    }
+                }
+                2 -> {
+                    skipWs()
+                    if (!readString()) return false
+                    skipWs()
+                    if (i >= n || json[i] != ':') return false
+                    i++
+                    state = 0
+                }
+                1 -> {
+                    skipWs()
+                    if (depth == 0) {
+                        return i == n
+                    }
+                    if (i >= n) return false
+                    val inObj = stackIsObj[depth - 1]
+                    when (json[i]) {
+                        ',' -> {
+                            i++
+                            state = if (inObj) 2 else 0
+                        }
+                        '}' -> {
+                            if (!inObj) return false
+                            i++
+                            depth--
+                            state = 1
+                        }
+                        ']' -> {
+                            if (inObj) return false
+                            i++
+                            depth--
+                            state = 1
+                        }
+                        else -> return false
+                    }
+                }
+            }
+        }
     }
 }
 
