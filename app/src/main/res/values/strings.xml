@@ -2,10 +2,13 @@
 <!-- brand_name, app_name and operator_line are generated per flavor in app/build.gradle.kts. -->
 <resources>
     <string name="signin_tagline">End-to-end encrypted notebooks that sync privately across your devices.</string>
-    <string name="signin_hosted_tab">%1$s</string>
-    <string name="signin_selfhosted_tab">Self-hosted</string>
-    <string name="signin_pair_tab">Pair device</string>
     <string name="signin_hosted_hint">Sign in to %1$s with your %2$s in your browser, then pair this device from Settings → Phones &amp; apps on the web.</string>
+    <string name="signin_with_account">Sign in with %1$s</string>
+    <string name="signin_enter_pair_link">Enter a pairing link</string>
+    <string name="signin_pair_instead">Pair this device with a QR code or link</string>
+    <string name="signin_back_to_signin">Back to sign in</string>
+    <string name="signin_eula">EULA</string>
+    <string name="signin_privacy_policy">Privacy Policy</string>
     <string name="signin_server_label">Server URL</string>
     <string name="signin_server_placeholder">https://notes.example.com</string>
     <string name="signin_email_label">Email or username</string>
