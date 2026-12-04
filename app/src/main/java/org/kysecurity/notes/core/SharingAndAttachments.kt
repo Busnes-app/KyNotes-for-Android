@@ -93,7 +93,11 @@ object SharingAndAttachments {
     }
 
     fun parseAttachmentMetaJson(bytes: ByteArray): AttachmentMeta {
-        val json = JSONObject(String(bytes, StandardCharsets.UTF_8))
+        val text = String(bytes, StandardCharsets.UTF_8)
+        if (!JsonDepthGuard.withinLimit(text)) {
+            throw GeneralSecurityException("Attachment metadata exceeds maximum JSON nesting depth")
+        }
+        val json = JSONObject(text)
         val name = sanitizeAttachmentName(json.optString("name", "attachment"))
         val mime = json.optString("type", "application/octet-stream")
             .filter { ch -> ch >= ' ' && ch != '\u007F' }
@@ -159,7 +163,11 @@ object SharingAndAttachments {
             ?: throw IllegalArgumentException("Share link is missing its decryption key fragment")
         val ciphertext = client.fetchSealedShareLink(origin, token, pin)
         val plaintext = NoteCrypto.openSharePayload(ciphertext, keyFragment)
-        val json = JSONObject(String(plaintext, StandardCharsets.UTF_8))
+        val text = String(plaintext, StandardCharsets.UTF_8)
+        if (!JsonDepthGuard.withinLimit(text)) {
+            throw GeneralSecurityException("Share payload exceeds maximum JSON nesting depth")
+        }
+        val json = JSONObject(text)
         return OpenedShareNote(
             title = json.optString("title", ""),
             body = json.optString("body", ""),
