@@ -120,4 +120,37 @@ class NoteModelTest {
         assertEquals("Ok", parsed?.title)
         assertEquals("[".repeat(200), parsed?.body)
     }
+
+    @Test
+    fun groupConflictsPreservesDistinctLegacyReferences() {
+        val serverLegacy = mapOf("att_1" to "a".repeat(64))
+        val otherLegacyA = mapOf("att_1" to "a".repeat(64), "cmt_2" to "b".repeat(64))
+        val otherLegacyB = mapOf("att_1" to "a".repeat(64), "cmt_3" to "c".repeat(64))
+        val grouped = NotebookHierarchy.groupConflicts(
+            serverTitle = "Same",
+            serverBody = "SameBody",
+            serverLegacy = serverLegacy,
+            rejected = listOf(
+                NotebookHierarchy.RejectedConflict(
+                    "c-match",
+                    "2026-01-01T00:00:01Z",
+                    ObjectPayload.Page("Same", "SameBody", null, null, 0, serverLegacy),
+                ),
+                NotebookHierarchy.RejectedConflict(
+                    "c-ref-a",
+                    "2026-01-01T00:00:02Z",
+                    ObjectPayload.Page("Same", "SameBody", null, null, 0, otherLegacyA),
+                ),
+                NotebookHierarchy.RejectedConflict(
+                    "c-ref-b",
+                    "2026-01-01T00:00:03Z",
+                    ObjectPayload.Page("Same", "SameBody", null, null, 0, otherLegacyB),
+                ),
+            ),
+        )
+        assertEquals(listOf("c-match"), grouped.resolveOnlyIds)
+        assertEquals(2, grouped.copies.size)
+        assertEquals(otherLegacyA, grouped.copies[0].payload.legacy)
+        assertEquals(otherLegacyB, grouped.copies[1].payload.legacy)
+    }
 }
