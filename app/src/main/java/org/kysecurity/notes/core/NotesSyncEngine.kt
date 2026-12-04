@@ -431,8 +431,9 @@ class NotesSyncEngine(
                 PageSaveOutcome.Saved(page.copy(version = result.version))
             }
             is SaveObjectResult.Conflict -> {
+                val recovered = recoverConflicts(creds, containerId, page.id, nextOrderAfterPage)
                 pendingEdits.removeAll { it.objectId == page.id }
-                recoverConflicts(creds, containerId, page.id, nextOrderAfterPage)
+                recovered
             }
         }
     }
@@ -781,15 +782,34 @@ class NotesSyncEngine(
         val floor = trust.containers[containerId]
         val stewardsEstablished = floor?.stewardsEstablished == true
         val initialAuthorized = LinkedHashSet<String>().apply { add(userId) }
+        val pendingPins = LinkedHashMap<String, String>()
 
-        val members = runCatching { client.listMembers(creds, containerId) }.getOrDefault(emptyList())
+        val members = try {
+            client.listMembers(creds, containerId)
+        } catch (e: ApiException) {
+            if (e.status == 404 || e.status == 405) {
+                emptyList()
+            } else {
+                throw e
+            }
+        }
         for (m in members) {
             if (m.userId == userId || !m.approved || m.role !in setOf("owner", "admin")) continue
             if (!Ids.isValid("usr", m.userId)) continue
             if (stewardsEstablished && m.userId !in floor.authorizedStewards) {
                 continue // refuse server-introduced stewards on an established container until approved
             }
-            val pubRecord = runCatching { client.userPublicIdentity(creds, m.userId) }.getOrNull() ?: continue
+            val pubRecord = try {
+                client.userPublicIdentity(creds, m.userId)
+            } catch (e: ApiException) {
+                if (!stewardsEstablished && (e.status in 500..599 || e.status == 429)) {
+                    throw e
+                }
+                continue
+            } catch (e: java.io.IOException) {
+                if (!stewardsEstablished) throw e
+                continue
+            } ?: continue
             // Reject device-ID collisions with our local identity or another trusted sender.
             if (pubRecord.deviceId.isBlank() ||
                 pubRecord.deviceId == identityDeviceId ||
@@ -807,13 +827,16 @@ class NotesSyncEngine(
             val pubBytes = runCatching { Base64.getDecoder().decode(pubRecord.publicKeyBase64) }.getOrNull() ?: continue
             if (runCatching { IdentityCrypto.validatePublicIdentity(pubBytes) }.isFailure) continue
             if (!stewardsEstablished) {
-                trust.pinnedStewards.putIfAbsent(m.userId, pubRecord.publicKeyBase64)
+                pendingPins.putIfAbsent(m.userId, pubRecord.publicKeyBase64)
                 initialAuthorized.add(m.userId)
             }
             trustedSenders[pubRecord.deviceId] = pubBytes
         }
 
         if (!stewardsEstablished) {
+            for ((uid, pubB64) in pendingPins) {
+                trust.pinnedStewards.putIfAbsent(uid, pubB64)
+            }
             trust.containers[containerId] = (floor ?: ContainerTrustFloor()).copy(
                 stewardsEstablished = true,
                 authorizedStewards = initialAuthorized.toSet(),
