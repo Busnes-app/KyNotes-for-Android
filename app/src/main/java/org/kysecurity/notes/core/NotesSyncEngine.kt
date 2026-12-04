@@ -769,6 +769,9 @@ class NotesSyncEngine(
             metadataCiphertextB64 = Base64.getEncoder().encodeToString(sealedMeta),
             keyGeneration = gen,
         )
+        if (finalized.digest.isNotEmpty() && !finalized.digest.equals(expectedDigest, ignoreCase = true)) {
+            throw GeneralSecurityException("Server finalized attachment digest does not match uploaded ciphertext")
+        }
         client.attachToObject(creds, pageId, finalized.attachmentId, pageVersion)
         val (safeName, safeMime, safeSize) = SharingAndAttachments.parseAttachmentMetaJson(metaJson)
         return DecryptedAttachment(

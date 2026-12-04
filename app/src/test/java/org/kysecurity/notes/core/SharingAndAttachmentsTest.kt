@@ -22,6 +22,13 @@ class SharingAndAttachmentsTest {
         assertEquals("attachment", fName)
         assertEquals("application/octet-stream", fMime)
         assertEquals(0L, fSize)
+
+        val traversal = SharingAndAttachments.buildAttachmentMetaJson("../../etc/passwd\r\n", "text/plain\n", 12L)
+        val (tName, tMime, tSize) = SharingAndAttachments.parseAttachmentMetaJson(traversal)
+        assertEquals("passwd", tName)
+        assertEquals("text/plain", tMime)
+        assertEquals(12L, tSize)
+        assertEquals("attachment", SharingAndAttachments.sanitizeAttachmentName(".."))
     }
 
     @Test

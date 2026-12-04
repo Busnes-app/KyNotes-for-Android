@@ -52,9 +52,20 @@ object SharingAndAttachments {
         return out.toString()
     }
 
+    fun sanitizeAttachmentName(raw: String): String {
+        val base = raw
+            .replace('\\', '/')
+            .substringAfterLast('/')
+            .filter { ch -> ch >= ' ' && ch != '\u007F' }
+            .trim()
+            .trimStart('.')
+            .take(255)
+        return base.ifBlank { "attachment" }
+    }
+
     fun buildAttachmentMetaJson(name: String, mimeType: String, size: Long): ByteArray {
-        val safeName = name.trim().ifBlank { "attachment" }.take(255)
-        val safeMime = mimeType.trim().ifBlank { "application/octet-stream" }.take(128)
+        val safeName = sanitizeAttachmentName(name)
+        val safeMime = mimeType.filter { ch -> ch >= ' ' && ch != '\u007F' }.trim().ifBlank { "application/octet-stream" }.take(128)
         return JSONObject()
             .put("name", safeName)
             .put("type", safeMime)
@@ -65,8 +76,12 @@ object SharingAndAttachments {
 
     fun parseAttachmentMetaJson(bytes: ByteArray): Triple<String, String, Long> {
         val json = JSONObject(String(bytes, StandardCharsets.UTF_8))
-        val name = json.optString("name", "attachment").ifBlank { "attachment" }
-        val mime = json.optString("type", "application/octet-stream").ifBlank { "application/octet-stream" }
+        val name = sanitizeAttachmentName(json.optString("name", "attachment"))
+        val mime = json.optString("type", "application/octet-stream")
+            .filter { ch -> ch >= ' ' && ch != '\u007F' }
+            .trim()
+            .ifBlank { "application/octet-stream" }
+            .take(128)
         val size = json.optLong("size", 0L).coerceAtLeast(0L)
         return Triple(name, mime, size)
     }

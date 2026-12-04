@@ -110,9 +110,9 @@ fun AppShell(
     var selectedPageId by remember(account.userId) { mutableStateOf<String?>(null) }
     var syncStatus by remember(account.userId) { mutableStateOf<String?>(null) }
     var pendingCount by remember(account.userId) { mutableStateOf(0) }
-    var createdShareLink by remember { mutableStateOf<CreatedShareLink?>(null) }
-    var attachmentTarget by remember { mutableStateOf<Pair<String, NotePage>?>(null) }
-    var pageAttachments by remember { mutableStateOf<List<DecryptedAttachment>>(emptyList()) }
+    var createdShareLink by remember(account.userId) { mutableStateOf<CreatedShareLink?>(null) }
+    var attachmentTarget by remember(account.userId) { mutableStateOf<Pair<String, NotePage>?>(null) }
+    var pageAttachments by remember(account.userId) { mutableStateOf<List<DecryptedAttachment>>(emptyList()) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -232,22 +232,26 @@ fun AppShell(
                         }
                         out.toByteArray()
                     } ?: error("Could not read selected file")
-                    val cached = noteCache.load(account.userId)
-                    withEngine(cached) { engine ->
-                        val added = engine.uploadAttachment(
-                            creds = creds,
-                            containerId = target.first,
-                            pageId = target.second.id,
-                            pageVersion = target.second.version,
-                            name = displayName,
-                            mimeType = mime,
-                            plaintextBytes = bytes,
-                        )
-                        val list = engine.listAttachments(creds, target.first, target.second.id)
-                        added to list
-                    } ?: error("Encryption identity not unlocked")
+                    workspaceMutex.withLock {
+                        val cached = noteCache.load(account.userId)
+                        withEngine(cached) { engine ->
+                            val added = engine.uploadAttachment(
+                                creds = creds,
+                                containerId = target.first,
+                                pageId = target.second.id,
+                                pageVersion = target.second.version,
+                                name = displayName,
+                                mimeType = mime,
+                                plaintextBytes = bytes,
+                            )
+                            val list = engine.listAttachments(creds, target.first, target.second.id)
+                            added to list
+                        } ?: error("Encryption identity not unlocked")
+                    }
                 }
-                pageAttachments = refreshed
+                if (attachmentTarget?.first == target.first && attachmentTarget?.second?.id == target.second.id) {
+                    pageAttachments = refreshed
+                }
                 syncStatus = "Attached ${uploaded.name}"
             } catch (e: Exception) {
                 syncStatus = e.message ?: "Could not upload attachment"
@@ -328,14 +332,18 @@ fun AppShell(
                                     onClick = {
                                         scope.launch {
                                             try {
-                                                val remaining = withContext(Dispatchers.IO) {
-                                                    val cached = noteCache.load(account.userId)
-                                                    withEngine(cached) { engine ->
-                                                        engine.deleteAttachment(creds, page.id, att.id)
-                                                        engine.listAttachments(creds, containerId, page.id)
-                                                    } ?: emptyList()
+                                                val remaining = workspaceMutex.withLock {
+                                                    withContext(Dispatchers.IO) {
+                                                        val cached = noteCache.load(account.userId)
+                                                        withEngine(cached) { engine ->
+                                                            engine.deleteAttachment(creds, page.id, att.id)
+                                                            engine.listAttachments(creds, containerId, page.id)
+                                                        } ?: emptyList()
+                                                    }
                                                 }
-                                                pageAttachments = remaining
+                                                if (attachmentTarget?.first == containerId && attachmentTarget?.second?.id == page.id) {
+                                                    pageAttachments = remaining
+                                                }
                                             } catch (e: Exception) {
                                                 syncStatus = e.message ?: "Could not delete attachment"
                                             }
@@ -564,11 +572,13 @@ fun AppShell(
                         scope.launch {
                             syncStatus = "Sealing encrypted share link…"
                             try {
-                                val created = withContext(Dispatchers.IO) {
-                                    val cached = noteCache.load(account.userId)
-                                    withEngine(cached) { engine ->
-                                        engine.createShareLink(creds, page.title, page.body)
-                                    } ?: error("Encryption identity not unlocked")
+                                val created = workspaceMutex.withLock {
+                                    withContext(Dispatchers.IO) {
+                                        val cached = noteCache.load(account.userId)
+                                        withEngine(cached) { engine ->
+                                            engine.createShareLink(creds, page.title, page.body)
+                                        } ?: error("Encryption identity not unlocked")
+                                    }
                                 }
                                 createdShareLink = created
                                 syncStatus = null
@@ -582,13 +592,17 @@ fun AppShell(
                         pageAttachments = emptyList()
                         scope.launch {
                             try {
-                                val loaded = withContext(Dispatchers.IO) {
-                                    val cached = noteCache.load(account.userId)
-                                    withEngine(cached) { engine ->
-                                        engine.listAttachments(creds, containerId, page.id)
-                                    } ?: emptyList()
+                                val loaded = workspaceMutex.withLock {
+                                    withContext(Dispatchers.IO) {
+                                        val cached = noteCache.load(account.userId)
+                                        withEngine(cached) { engine ->
+                                            engine.listAttachments(creds, containerId, page.id)
+                                        } ?: emptyList()
+                                    }
                                 }
-                                pageAttachments = loaded
+                                if (attachmentTarget?.first == containerId && attachmentTarget?.second?.id == page.id) {
+                                    pageAttachments = loaded
+                                }
                             } catch (e: Exception) {
                                 syncStatus = e.message ?: "Could not load attachments"
                             }
