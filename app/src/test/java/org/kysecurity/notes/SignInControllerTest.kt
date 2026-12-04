@@ -49,7 +49,7 @@ class SignInControllerTest {
         }
         server.start()
 
-        val api = AuthApi(tls = { _, _ -> }, allowLoopbackHttp = true)
+        val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
         val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val controller = SignInController(
             authApi = api,

@@ -46,6 +46,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             KyNotesTheme(selection = themeSelection) {
                 val active = app.signInController.account.collectAsState().value
+                val scopedDrafts by app.scopedDrafts.collectAsState()
+                val draftPersistenceError by app.draftPersistenceError.collectAsState()
+                val activeScope = active?.let { it.origin to it.userId }
+                val pageDrafts = if (scopedDrafts.scope == activeScope) scopedDrafts.drafts else emptyMap()
                 val signInBusy by app.signInController.busy.collectAsState()
                 val signInError by app.signInController.error.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
@@ -89,9 +93,36 @@ class MainActivity : ComponentActivity() {
 
                     else -> AppShell(
                         account = active,
+                        notesClient = app.notesClient,
+                        identityVault = app.identityVault,
+                        noteCache = app.noteCache,
+                        trustStore = app.trustStore,
+                        workspaceCoordinator = app.workspaceCoordinator,
                         railOnRight = railOnRight,
+                        drafts = pageDrafts,
+                        draftPersistenceError = draftPersistenceError,
+                        onRestoreDrafts = { restored ->
+                            app.restorePersistedDrafts(active.origin, active.userId, restored)
+                        },
+                        onDraftChange = { epoch, key, draft ->
+                            app.updateDraft(active.origin, active.userId, epoch, key, draft)
+                        },
+                        onDraftSaved = { epoch, key, submitted, savedVersion ->
+                            app.afterDraftSaved(active.origin, active.userId, epoch, key, submitted, savedVersion)
+                        },
+                        onDraftDeleted = { epoch, key ->
+                            app.afterDraftDeleted(active.origin, active.userId, epoch, key)
+                        },
+                        onDraftsFlushed = { epoch, flushedVersions ->
+                            app.afterDraftsFlushed(active.origin, active.userId, epoch, flushedVersions)
+                        },
                         onOpenSettings = { showSettings = true },
                         onSignOut = {
+                            app.clearDraftsOnSignOut()
+                            // Invalidate any in-flight workspace save/sync/draft write and serialize
+                            // disposable cache clearing under the workspace lock; preserve durable
+                            // TrustStore pins, steward approvals, and generation floors across sign-out.
+                            app.workspaceCoordinator.invalidateAndClear()
                             showSettings = false
                             app.signInController.signOut()
                         },

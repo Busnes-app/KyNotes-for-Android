@@ -4,10 +4,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -23,9 +24,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -51,8 +49,6 @@ import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.PairUri
 import org.kysecurity.notes.core.SignInRouteKind
 
-private enum class SignInTab { HOSTED, SELF_HOSTED, PAIR }
-
 @Composable
 fun SignInScreen(
     authApi: AuthApi,
@@ -68,11 +64,9 @@ fun SignInScreen(
     onPasswordSignIn: (origin: String, username: String, password: CharArray) -> Unit,
     onPairDevice: (PairUri) -> Unit,
 ) {
-    val defaultTab = if (BuildConfig.DEFAULT_HOSTED) SignInTab.HOSTED else SignInTab.SELF_HOSTED
-    var selectedTab by rememberSaveable { mutableStateOf(defaultTab) }
-    var serverUrl by rememberSaveable {
-        mutableStateOf(if (BuildConfig.DEFAULT_HOSTED) AuthApi.HOSTED_ORIGIN else "")
-    }
+    val isHostedKrotri = BuildConfig.DEFAULT_HOSTED
+    var showPairStep by rememberSaveable { mutableStateOf(false) }
+    var serverUrl by rememberSaveable { mutableStateOf("") }
     var email by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var detectedRoute by remember { mutableStateOf<SignInRouteKind?>(null) }
@@ -82,6 +76,7 @@ fun SignInScreen(
     val busy = localBusy || signInBusy
     val errorMessage = localError ?: signInError
     val noBrowserError = stringResource(R.string.signin_no_browser)
+    val noBrowserForPage = stringResource(R.string.legal_no_browser)
     val scope = rememberCoroutineScope()
 
     fun clearErrors() {
@@ -91,17 +86,27 @@ fun SignInScreen(
 
     if (pendingScannedPairUri != null) {
         pairUriText = pendingScannedPairUri
-        selectedTab = SignInTab.PAIR
+        showPairStep = true
         onClearScannedPairUri()
     }
 
-    Scaffold(containerColor = MaterialTheme.colorScheme.background) { innerPadding ->
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets.safeDrawing,
+        bottomBar = {
+            LegalFooter { url ->
+                if (!onOpenBrowserUrl(url)) {
+                    localError = noBrowserForPage
+                }
+            }
+        },
+    ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 28.dp),
+                .padding(horizontal = 20.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Column(
@@ -119,31 +124,6 @@ fun SignInScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    val tabs = listOf(
-                        SignInTab.HOSTED to stringResource(R.string.signin_hosted_tab, BuildConfig.ACCOUNT_BRAND_NAME),
-                        SignInTab.SELF_HOSTED to stringResource(R.string.signin_selfhosted_tab),
-                        SignInTab.PAIR to stringResource(R.string.signin_pair_tab),
-                    )
-                    tabs.forEachIndexed { index, (tab, label) ->
-                        SegmentedButton(
-                            selected = selectedTab == tab,
-                            enabled = !busy,
-                            onClick = {
-                                selectedTab = tab
-                                clearErrors()
-                                detectedRoute = null
-                                if (tab == SignInTab.HOSTED && serverUrl.isBlank()) {
-                                    serverUrl = AuthApi.HOSTED_ORIGIN
-                                }
-                            },
-                            shape = SegmentedButtonDefaults.itemShape(index = index, count = tabs.size),
-                        ) {
-                            Text(text = label, maxLines = 1)
-                        }
-                    }
-                }
-
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -152,8 +132,72 @@ fun SignInScreen(
                         modifier = Modifier.fillMaxWidth().padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        when (selectedTab) {
-                            SignInTab.HOSTED -> {
+                        when {
+                            showPairStep -> {
+                                if (awaitingSsoPair) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        shape = MaterialTheme.shapes.small,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.signin_sso_pair_step),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.padding(12.dp),
+                                        )
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onRequestScanQr,
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
+                                    Spacer(Modifier.padding(horizontal = 4.dp))
+                                    Text(stringResource(R.string.signin_scan_qr))
+                                }
+                                OutlinedTextField(
+                                    value = pairUriText,
+                                    onValueChange = { pairUriText = it; clearErrors() },
+                                    label = { Text(stringResource(R.string.signin_pair_uri_label)) },
+                                    placeholder = { Text(stringResource(R.string.signin_pair_uri_placeholder)) },
+                                    singleLine = false,
+                                    maxLines = 3,
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Button(
+                                    onClick = {
+                                        clearErrors()
+                                        val parsed = PairUri.parse(pairUriText)
+                                        if (parsed == null) {
+                                            localError = "Enter or scan a valid HTTPS kynotes://pair link."
+                                            return@Button
+                                        }
+                                        onPairDevice(parsed)
+                                    },
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.signin_pair_button))
+                                }
+                                TextButton(
+                                    onClick = {
+                                        showPairStep = false
+                                        clearErrors()
+                                    },
+                                    enabled = !busy,
+                                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                                ) {
+                                    Text(stringResource(R.string.signin_back_to_signin))
+                                }
+                            }
+
+                            isHostedKrotri -> {
+                                // Krotri (Play) flavour builds in https://notes.krotri.app and goes
+                                // straight to Krotri Account sign-in (https://id.krotri.app) with
+                                // no server address field and no decorative pills.
                                 Text(
                                     text = stringResource(
                                         R.string.signin_hosted_hint,
@@ -163,34 +207,12 @@ fun SignInScreen(
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                OutlinedTextField(
-                                    value = serverUrl,
-                                    onValueChange = { serverUrl = it; clearErrors() },
-                                    label = { Text(stringResource(R.string.signin_server_label)) },
-                                    singleLine = true,
-                                    enabled = !busy,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                OutlinedTextField(
-                                    value = email,
-                                    onValueChange = { email = it; clearErrors() },
-                                    label = { Text(stringResource(R.string.signin_email_label)) },
-                                    singleLine = true,
-                                    enabled = !busy,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
                                 Button(
                                     onClick = {
                                         clearErrors()
-                                        val origin = PairUri.parseOrigin(serverUrl)
-                                        if (origin == null) {
-                                            localError = "Enter a valid HTTPS server URL."
-                                            return@Button
-                                        }
-                                        if (onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
+                                        if (onOpenBrowserUrl(authApi.oidcLoginUrl(AuthApi.HOSTED_ORIGIN))) {
                                             onBrowserSsoOpened()
-                                            selectedTab = SignInTab.PAIR
+                                            showPairStep = true
                                         } else {
                                             localError = noBrowserError
                                         }
@@ -198,11 +220,11 @@ fun SignInScreen(
                                     enabled = !busy,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(stringResource(R.string.signin_open_sso))
+                                    Text(stringResource(R.string.signin_with_account, BuildConfig.ACCOUNT_BRAND_NAME))
                                 }
                                 OutlinedButton(
                                     onClick = {
-                                        selectedTab = SignInTab.PAIR
+                                        showPairStep = true
                                         onRequestScanQr()
                                     },
                                     enabled = !busy,
@@ -212,9 +234,20 @@ fun SignInScreen(
                                     Spacer(Modifier.padding(horizontal = 4.dp))
                                     Text(stringResource(R.string.signin_scan_qr))
                                 }
+                                TextButton(
+                                    onClick = {
+                                        showPairStep = true
+                                        clearErrors()
+                                    },
+                                    enabled = !busy,
+                                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                                ) {
+                                    Text(stringResource(R.string.signin_enter_pair_link))
+                                }
                             }
 
-                            SignInTab.SELF_HOSTED -> {
+                            else -> {
+                                // Ky (F-Droid / GitHub) flavour keeps self-hosted server address entry.
                                 OutlinedTextField(
                                     value = serverUrl,
                                     onValueChange = {
@@ -268,14 +301,14 @@ fun SignInScreen(
                                                                 SignInRouteKind.PASSWORD
                                                             }
                                                         }
-                                                        if (selectedTab == SignInTab.SELF_HOSTED &&
+                                                        if (!showPairStep &&
                                                             PairUri.parseOrigin(serverUrl) == origin &&
                                                             email == reqEmail
                                                         ) {
                                                             detectedRoute = route
                                                         }
                                                     } catch (e: Exception) {
-                                                        if (selectedTab == SignInTab.SELF_HOSTED &&
+                                                        if (!showPairStep &&
                                                             PairUri.parseOrigin(serverUrl) == origin &&
                                                             email == reqEmail
                                                         ) {
@@ -336,7 +369,7 @@ fun SignInScreen(
                                                 val origin = PairUri.parseOrigin(serverUrl) ?: return@Button
                                                 if (onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
                                                     onBrowserSsoOpened()
-                                                    selectedTab = SignInTab.PAIR
+                                                    showPairStep = true
                                                 } else {
                                                     localError = noBrowserError
                                                 }
@@ -348,7 +381,7 @@ fun SignInScreen(
                                         }
                                         OutlinedButton(
                                             onClick = {
-                                                selectedTab = SignInTab.PAIR
+                                                showPairStep = true
                                                 onRequestScanQr()
                                             },
                                             enabled = !busy,
@@ -358,56 +391,16 @@ fun SignInScreen(
                                         }
                                     }
                                 }
-                            }
 
-                            SignInTab.PAIR -> {
-                                if (awaitingSsoPair) {
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                        shape = MaterialTheme.shapes.small,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Text(
-                                            text = stringResource(R.string.signin_sso_pair_step),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.padding(12.dp),
-                                        )
-                                    }
-                                }
-                                OutlinedButton(
-                                    onClick = onRequestScanQr,
-                                    enabled = !busy,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
-                                    Spacer(Modifier.padding(horizontal = 4.dp))
-                                    Text(stringResource(R.string.signin_scan_qr))
-                                }
-                                OutlinedTextField(
-                                    value = pairUriText,
-                                    onValueChange = { pairUriText = it; clearErrors() },
-                                    label = { Text(stringResource(R.string.signin_pair_uri_label)) },
-                                    placeholder = { Text(stringResource(R.string.signin_pair_uri_placeholder)) },
-                                    singleLine = false,
-                                    maxLines = 3,
-                                    enabled = !busy,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                Button(
+                                TextButton(
                                     onClick = {
+                                        showPairStep = true
                                         clearErrors()
-                                        val parsed = PairUri.parse(pairUriText)
-                                        if (parsed == null) {
-                                            localError = "Enter or scan a valid HTTPS kynotes://pair link."
-                                            return@Button
-                                        }
-                                        onPairDevice(parsed)
                                     },
                                     enabled = !busy,
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.align(Alignment.CenterHorizontally),
                                 ) {
-                                    Text(stringResource(R.string.signin_pair_button))
+                                    Text(stringResource(R.string.signin_pair_instead))
                                 }
                             }
                         }
@@ -430,13 +423,6 @@ fun SignInScreen(
                         }
                     }
                 }
-
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = BuildConfig.OPERATOR_LINE,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
     }

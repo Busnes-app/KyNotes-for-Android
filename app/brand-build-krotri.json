@@ -2,8 +2,8 @@
   "suite": "Krotri",
   "defaultTheme": "heather-pair",
   "strings": {
-    "operatorLine": "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
-    "technologyLine": "Built on Ky Technologies.",
+    "operatorLine": "Krotri is operated by busnes.app\u00A0LLC. Built on Ky\u00A0Technologies.",
+    "technologyLine": "Built on Ky\u00A0Technologies.",
     "encryptedMailSubject": "[Encrypted] Email sent by Krotri Mail"
   },
   "products": {
