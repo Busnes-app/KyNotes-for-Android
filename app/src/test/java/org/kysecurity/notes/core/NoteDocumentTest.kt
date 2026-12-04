@@ -357,4 +357,11 @@ class NoteDocumentTest {
         assertEquals("Post-offline body", updated[key]?.document?.toPlainText())
         assertEquals(5L, updated[otherKey]?.baseVersion)
     }
+
+    @Test
+    fun deeplyNestedDocumentFallsBackToPlainTextWithoutStackOverflow() {
+        val deepJson = "[".repeat(10_000) + "]".repeat(10_000)
+        val parsed = NoteDocument.parse(deepJson)
+        assertEquals(deepJson, parsed.toPlainText())
+    }
 }
