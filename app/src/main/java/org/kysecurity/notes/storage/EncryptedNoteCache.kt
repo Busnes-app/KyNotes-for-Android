@@ -394,7 +394,8 @@ class EncryptedNoteCache internal constructor(
                     .put("objectId", e.objectId)
                     .put("payload", PayloadCodec.serialize(e.payload))
                     .put("baseVersion", e.baseVersion)
-                    .put("idempotencyKey", e.idempotencyKey),
+                    .put("idempotencyKey", e.idempotencyKey)
+                    .put("submittedCopyCreated", e.submittedCopyCreated),
             )
         }
     }
@@ -408,6 +409,7 @@ class EncryptedNoteCache internal constructor(
             payload = payload,
             baseVersion = obj.optLong("baseVersion", 0),
             idempotencyKey = obj.getString("idempotencyKey"),
+            submittedCopyCreated = obj.optBoolean("submittedCopyCreated", false),
         )
     }
 
