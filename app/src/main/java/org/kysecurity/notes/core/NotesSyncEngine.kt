@@ -538,6 +538,7 @@ class NotesSyncEngine(
     data class FlushResult(
         val flushedCount: Int,
         val savedVersions: Map<DraftKey, Long>,
+        val savedPages: Map<DraftKey, NotePage> = emptyMap(),
         val rejectedEdits: List<RejectedEdit> = emptyList(),
         val createdCopies: Map<String, List<NotePage>> = emptyMap(),
     )
@@ -566,6 +567,7 @@ class NotesSyncEngine(
     ): FlushResult {
         var flushedCount = 0
         val savedVersions = LinkedHashMap<DraftKey, Long>()
+        val savedPages = LinkedHashMap<DraftKey, NotePage>()
         val newlyRejected = mutableListOf<RejectedEdit>()
         val createdCopiesByContainer = LinkedHashMap<String, LinkedHashMap<String, NotePage>>()
         fun recordCreatedCopies(containerId: String, copies: List<NotePage>) {
@@ -582,20 +584,20 @@ class NotesSyncEngine(
                 FlushResult(
                     flushedCount = flushedCount,
                     savedVersions = LinkedHashMap(savedVersions),
+                    savedPages = LinkedHashMap(savedPages),
                     rejectedEdits = newlyRejected.toList(),
                     createdCopies = snapshotCreatedCopies(),
                 ),
             )
         }
         // Resume any conflict resolutions whose recovery copy was already persisted on an earlier attempt.
-        // Retain failed resolution IDs for retry, but never block independent pending edits.
+        // Retain failed resolution IDs for retry without starving subsequent independent resolutions
+        // or pending edits.
         for (cid in pendingConflictResolutions.toList()) {
             val resolved = tryResolveConflict(creds, cid)
             if (resolved) {
                 pendingConflictResolutions.remove(cid)
                 notifyProgress()
-            } else {
-                break
             }
         }
         val snapshot = pendingEdits.toList()
@@ -715,11 +717,15 @@ class NotesSyncEngine(
             when (outcome) {
                 is PageSaveOutcome.Saved -> {
                     flushedCount++
-                    savedVersions[DraftKey(edit.containerId, edit.objectId)] = outcome.page.version
+                    val key = DraftKey(edit.containerId, edit.objectId)
+                    savedVersions[key] = outcome.page.version
+                    savedPages[key] = outcome.page
                     notifyProgress()
                 }
                 is PageSaveOutcome.RecoveredConflict -> {
                     flushedCount++
+                    val key = DraftKey(edit.containerId, edit.objectId)
+                    savedPages[key] = outcome.serverPage
                     recordCreatedCopies(edit.containerId, outcome.conflictCopies)
                     // Preserve conflict boundary: do not rebase newer drafts onto remote content.
                     notifyProgress()
@@ -730,6 +736,7 @@ class NotesSyncEngine(
         return FlushResult(
             flushedCount = flushedCount,
             savedVersions = savedVersions,
+            savedPages = savedPages,
             rejectedEdits = newlyRejected,
             createdCopies = snapshotCreatedCopies(),
         )
@@ -1428,6 +1435,45 @@ class NotesSyncEngine(
                 containerId = pageId.substring(0, slash),
                 pageId = pageId.substring(slash + 1),
             )
+        }
+
+        /**
+         * Applies cleanly flushed pages (full payload + version) and newly created recovery copies
+         * onto [snapshots] so progress checkpoints written before [syncAll] finishes never stamp
+         * stale cached content with an advanced version.
+         */
+        fun applyFlushedPages(
+            snapshots: List<NotebookSnapshot>,
+            savedPages: Map<DraftKey, NotePage>,
+            createdCopies: Map<String, List<NotePage>> = emptyMap(),
+        ): List<NotebookSnapshot> {
+            var updated = if (savedPages.isEmpty()) {
+                snapshots
+            } else {
+                val savedByContainer = LinkedHashMap<String, MutableList<NotePage>>()
+                for ((key, page) in savedPages) {
+                    savedByContainer.getOrPut(key.containerId) { mutableListOf() }.add(page)
+                }
+                snapshots.map { snap ->
+                    val cid = snap.notebook.id
+                    val seenIds = HashSet<String>(snap.pages.size)
+                    val replaced = snap.pages.map { page ->
+                        seenIds.add(page.id)
+                        val flushed = savedPages[DraftKey(cid, page.id)]
+                        if (flushed != null && flushed.version >= page.version) {
+                            flushed.copy(savedAt = flushed.savedAt.ifBlank { page.savedAt })
+                        } else {
+                            page
+                        }
+                    }
+                    val appended = savedByContainer[cid].orEmpty().filterNot { it.id in seenIds }
+                    if (appended.isEmpty()) snap.copy(pages = replaced) else snap.copy(pages = replaced + appended)
+                }
+            }
+            for ((cid, copies) in createdCopies) {
+                updated = mergeRecoveredPages(updated, cid, copies)
+            }
+            return updated
         }
 
         /**

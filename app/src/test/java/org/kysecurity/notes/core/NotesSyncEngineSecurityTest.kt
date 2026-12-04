@@ -4774,4 +4774,195 @@ class NotesSyncEngineSecurityTest {
             assertTrue("createSectionGroup must reject initial Conflict instead of returning false success", groupConflict)
         }
     }
+
+    @Test
+    fun flushCheckpointAppliesFlushedPayloadAndDoesNotStarveLaterConflictResolutions() {
+        val orgId = "org_test_flush_checkpoint_and_resolve"
+        val aliceUserId = Ids.mint("usr", rng)
+        val aliceDeviceId = Ids.mint("dev", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val pageId = Ids.mint("obj", rng)
+        val missingPageId = Ids.mint("obj", rng)
+        val failingConflictId = "cnf_00000000000000000000000101"
+        val healthyConflictId = "cnf_00000000000000000000000102"
+
+        val aliceIdentity = IdentityCrypto.generatePqIdentity(random = rng)
+        val key1 = ByteArray(32).also { rng.nextBytes(it) }
+        val env1 = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = key1,
+            recipientPublicKey = aliceIdentity.publicKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = 1L,
+            recipientDeviceId = aliceDeviceId,
+            senderPrivateKey = aliceIdentity.privateKey,
+            senderDeviceId = aliceDeviceId,
+        )
+
+        val resolvedIds = mutableListOf<String>()
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            when {
+                method == "GET" && path == "/api/v1/containers/$containerId/members" -> {
+                    val b = JSONArray()
+                        .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
+                        .toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers/$containerId/envelopes" -> {
+                    val b = JSONArray().put(
+                        JSONObject()
+                            .put("id", "env_1")
+                            .put("deviceId", aliceDeviceId)
+                            .put("keyGeneration", 1L)
+                            .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG)
+                            .put("envelope", b64.encodeToString(env1)),
+                    ).toString().toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path == "/api/v1/conflicts/$failingConflictId/resolve" -> {
+                    val b = """{"error":"temporary outage"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(503, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "POST" && path == "/api/v1/conflicts/$healthyConflictId/resolve" -> {
+                    resolvedIds.add(healthyConflictId)
+                    val b = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path == "/api/v1/objects/$pageId" -> {
+                    ex.requestBody.readBytes()
+                    val b = """{"version":2,"commitReceipt":"rec-page-2"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "PUT" && path == "/api/v1/objects/$missingPageId" -> {
+                    ex.requestBody.readBytes()
+                    val b = """{"version":3,"commitReceipt":"rec-missing-3"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                else -> {
+                    val b = "[]".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+            }
+        }
+        server.start()
+
+        val staleSnapshots = listOf(
+            NotebookSnapshot(
+                notebook = NotebookSummary(
+                    id = containerId,
+                    kind = "personal",
+                    name = "Personal",
+                    keyGeneration = 1L,
+                    sharedGeneration = 0L,
+                    metaVersion = 1L,
+                    changeSeq = 1L,
+                    migratedV2 = true,
+                ),
+                groups = emptyList(),
+                sections = emptyList(),
+                pages = listOf(
+                    NotePage(
+                        id = pageId,
+                        title = "Stale Cached Title",
+                        body = NoteDocument.fromPlainText("Stale cached body").toWireJson(),
+                        section = null,
+                        order = "a0",
+                        level = 0,
+                        version = 1L,
+                        savedAt = "2026-12-03T00:00:00Z",
+                        legacy = null,
+                    ),
+                ),
+            ),
+        )
+        val flushedBody = NoteDocument.fromPlainText("Flushed offline body").toWireJson()
+        val missingBody = NoteDocument.fromPlainText("Missing snapshot page body").toWireJson()
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+
+        NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
+            engine.loadPendingConflictResolutions(listOf(failingConflictId, healthyConflictId))
+            engine.loadPendingEdits(
+                listOf(
+                    PendingEdit(
+                        containerId = containerId,
+                        objectId = pageId,
+                        payload = ObjectPayload.Page(
+                            title = "Flushed Title",
+                            body = flushedBody,
+                            section = null,
+                            order = "a0",
+                            level = 0,
+                            legacy = null,
+                        ),
+                        baseVersion = 1L,
+                        idempotencyKey = "idem-flush-payload",
+                    ),
+                    PendingEdit(
+                        containerId = containerId,
+                        objectId = missingPageId,
+                        payload = ObjectPayload.Page(
+                            title = "Appended Page",
+                            body = missingBody,
+                            section = null,
+                            order = "a1",
+                            level = 0,
+                            legacy = null,
+                        ),
+                        baseVersion = 2L,
+                        idempotencyKey = "idem-flush-missing",
+                    ),
+                ),
+            )
+
+            var checkpointedSnapshots = staleSnapshots
+            val flush = engine.flushPendingEditsDetailed(creds) { partial ->
+                val baseWithFlushed = NotesSyncEngine.applyFlushedPages(
+                    snapshots = staleSnapshots,
+                    savedPages = partial.savedPages,
+                    createdCopies = partial.createdCopies,
+                )
+                checkpointedSnapshots = NotesSyncEngine.applyOfflineOverlays(
+                    snapshots = baseWithFlushed,
+                    pendingEdits = engine.pendingEditsSnapshot(),
+                    rejectedEdits = engine.rejectedEditsSnapshot(),
+                )
+            }
+
+            // 1. Failing conflict resolution (503) must stay queued without starving healthyConflictId.
+            assertEquals(listOf(healthyConflictId), resolvedIds)
+            assertEquals(listOf(failingConflictId), engine.pendingConflictResolutionsSnapshot())
+
+            // 2. Progress checkpoint must persist BOTH the flushed payload and the advanced version,
+            //    even before syncAll runs (or if syncAll subsequently fails).
+            assertEquals(2, flush.flushedCount)
+            assertTrue(engine.pendingEditsSnapshot().isEmpty())
+            val pagesById = checkpointedSnapshots.single().pages.associateBy { it.id }
+            val updatedPage = pagesById[pageId]!!
+            assertEquals("Flushed Title", updatedPage.title)
+            assertEquals(flushedBody, updatedPage.body)
+            assertEquals(2L, updatedPage.version)
+            assertEquals("2026-12-03T00:00:00Z", updatedPage.savedAt)
+
+            val appendedPage = pagesById[missingPageId]!!
+            assertEquals("Appended Page", appendedPage.title)
+            assertEquals(missingBody, appendedPage.body)
+            assertEquals(3L, appendedPage.version)
+        }
+    }
 }
