@@ -70,6 +70,7 @@
     <string name="notes_attachments">Attachments</string>
     <string name="notes_attachments_empty">No encrypted attachments on this page yet.</string>
     <string name="notes_attach_file">Attach file</string>
+    <string name="notes_save_attachment">Save attachment</string>
     <string name="notes_delete_attachment">Remove attachment</string>
     <string name="notes_close">Close</string>
     <string name="notes_delete_page">Delete page</string>

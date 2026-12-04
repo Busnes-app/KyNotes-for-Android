@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
@@ -50,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,7 +66,6 @@ import org.kysecurity.notes.R
 import org.kysecurity.notes.core.CreatedShareLink
 import org.kysecurity.notes.core.DecryptedAttachment
 import org.kysecurity.notes.core.DraftKey
-import org.kysecurity.notes.core.NotePage
 import java.io.ByteArrayOutputStream
 import org.kysecurity.notes.core.NotebookHierarchy
 import org.kysecurity.notes.core.NotebookSnapshot
@@ -120,7 +121,33 @@ fun AppShell(
     var syncStatus by remember(accountKey) { mutableStateOf<String?>(null) }
     var pendingCount by remember(accountKey) { mutableStateOf(0) }
     var createdShareLink by remember(accountKey) { mutableStateOf<CreatedShareLink?>(null) }
-    var attachmentTarget by remember(accountKey) { mutableStateOf<Pair<String, NotePage>?>(null) }
+    var attachmentContainerId by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
+    var attachmentPageId by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
+    var attachmentPageVersion by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf(0L)
+    }
+    var pendingSaveContainerId by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
+    var pendingSavePageId by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
+    var pendingSaveAttachmentId by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
+    var pendingSaveAttachmentName by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
+    var pendingSaveAttachmentKeyGen by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf(0L)
+    }
+    var pendingSaveAttachmentDigest by rememberSaveable(accountKey.first, accountKey.second, accountKey.third) {
+        mutableStateOf<String?>(null)
+    }
     var pageAttachments by remember(accountKey) { mutableStateOf<List<DecryptedAttachment>>(emptyList()) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -236,9 +263,41 @@ fun AppShell(
         }
     }
 
+    LaunchedEffect(accountKey, sessionEpoch, attachmentContainerId, attachmentPageId) {
+        val cid = attachmentContainerId
+        val pid = attachmentPageId
+        if (cid == null || pid == null) {
+            pageAttachments = emptyList()
+            return@LaunchedEffect
+        }
+        pageAttachments = emptyList()
+        try {
+            val loaded = workspaceCoordinator.run(sessionEpoch) {
+                withContext(Dispatchers.IO) {
+                    val cached = noteCache.load(account.origin, account.userId)
+                    withEngine(cached) { engine ->
+                        engine.listAttachments(creds, cid, pid)
+                    } ?: emptyList()
+                }
+            } ?: return@LaunchedEffect
+            if (attachmentContainerId == cid && attachmentPageId == pid) {
+                pageAttachments = loaded
+            }
+        } catch (e: Exception) {
+            if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                syncStatus = e.message ?: "Could not load attachments"
+            }
+        }
+    }
+
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val target = attachmentTarget ?: return@rememberLauncherForActivityResult
+        val cid = attachmentContainerId ?: return@rememberLauncherForActivityResult
+        val pid = attachmentPageId ?: return@rememberLauncherForActivityResult
         if (uri == null) return@rememberLauncherForActivityResult
+        val liveVersion = snapshots.firstOrNull { it.notebook.id == cid }
+            ?.pages
+            ?.firstOrNull { it.id == pid }
+            ?.version
         scope.launch {
             syncStatus = "Encrypting and uploading attachment…"
             try {
@@ -267,29 +326,84 @@ fun AppShell(
                     } ?: error("Could not read selected file")
                     workspaceCoordinator.run(sessionEpoch) {
                         val cached = noteCache.load(account.origin, account.userId)
+                        val resolvedVersion = liveVersion
+                            ?: cached?.snapshots
+                                ?.firstOrNull { it.notebook.id == cid }
+                                ?.pages
+                                ?.firstOrNull { it.id == pid }
+                                ?.version
+                            ?: attachmentPageVersion
                         withEngine(cached) { engine ->
                             val added = engine.uploadAttachment(
                                 creds = creds,
-                                containerId = target.first,
-                                pageId = target.second.id,
-                                pageVersion = target.second.version,
+                                containerId = cid,
+                                pageId = pid,
+                                pageVersion = resolvedVersion,
                                 name = displayName,
                                 mimeType = mime,
                                 plaintextBytes = bytes,
                             )
-                            val list = engine.listAttachments(creds, target.first, target.second.id)
+                            val list = engine.listAttachments(creds, cid, pid)
                             added to list
                         } ?: error("Encryption identity not unlocked")
                     }
                 } ?: return@launch
                 val (uploaded, refreshed) = result
-                if (attachmentTarget?.first == target.first && attachmentTarget?.second?.id == target.second.id) {
+                if (attachmentContainerId == cid && attachmentPageId == pid) {
                     pageAttachments = refreshed
                 }
                 syncStatus = "Attached ${uploaded.name}"
             } catch (e: Exception) {
                 if (workspaceCoordinator.isCurrent(sessionEpoch)) {
                     syncStatus = e.message ?: "Could not upload attachment"
+                }
+            }
+        }
+    }
+
+    val saveFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val cid = pendingSaveContainerId
+        val pid = pendingSavePageId
+        val attId = pendingSaveAttachmentId
+        val attName = pendingSaveAttachmentName ?: "attachment"
+        val keyGen = pendingSaveAttachmentKeyGen
+        val digest = pendingSaveAttachmentDigest
+        pendingSaveContainerId = null
+        pendingSavePageId = null
+        pendingSaveAttachmentId = null
+        pendingSaveAttachmentName = null
+        pendingSaveAttachmentKeyGen = 0L
+        pendingSaveAttachmentDigest = null
+        if (uri == null || cid == null || pid == null || attId == null || digest == null || keyGen <= 0L) {
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            syncStatus = "Downloading and decrypting $attName…"
+            try {
+                val saved = workspaceCoordinator.run(sessionEpoch) {
+                    withContext(Dispatchers.IO) {
+                        val cached = noteCache.load(account.origin, account.userId)
+                        val plaintext = withEngine(cached) { engine ->
+                            engine.downloadAttachment(
+                                creds = creds,
+                                containerId = cid,
+                                pageId = pid,
+                                attachmentId = attId,
+                                keyGeneration = keyGen,
+                                expectedCiphertextDigest = digest,
+                            )
+                        } ?: error("Encryption identity not unlocked")
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(plaintext)
+                            out.flush()
+                        } ?: error("Could not write destination file")
+                        attName
+                    }
+                } ?: return@launch
+                syncStatus = "Saved $saved"
+            } catch (e: Exception) {
+                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                    syncStatus = e.message ?: "Could not save attachment"
                 }
             }
         }
@@ -348,9 +462,15 @@ fun AppShell(
         )
     }
 
-    attachmentTarget?.let { (containerId, page) ->
+    val activeAttachmentContainerId = attachmentContainerId
+    val activeAttachmentPageId = attachmentPageId
+    if (activeAttachmentContainerId != null && activeAttachmentPageId != null) {
         AlertDialog(
-            onDismissRequest = { attachmentTarget = null },
+            onDismissRequest = {
+                attachmentContainerId = null
+                attachmentPageId = null
+                attachmentPageVersion = 0L
+            },
             title = { Text(stringResource(R.string.notes_attachments)) },
             text = {
                 Column(
@@ -378,18 +498,41 @@ fun AppShell(
                                 }
                                 IconButton(
                                     onClick = {
+                                        val digest = att.ciphertextDigest
+                                        if (digest.isNullOrBlank()) {
+                                            syncStatus = "Attachment is missing authenticated digest"
+                                            return@IconButton
+                                        }
+                                        val suggestedName = att.name
+                                            .replace('/', '_')
+                                            .replace('\\', '_')
+                                            .filterNot { it.isISOControl() }
+                                            .ifBlank { "attachment" }
+                                        pendingSaveContainerId = activeAttachmentContainerId
+                                        pendingSavePageId = activeAttachmentPageId
+                                        pendingSaveAttachmentId = att.id
+                                        pendingSaveAttachmentName = suggestedName
+                                        pendingSaveAttachmentKeyGen = att.keyGeneration
+                                        pendingSaveAttachmentDigest = digest
+                                        saveFilePicker.launch(suggestedName)
+                                    },
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = stringResource(R.string.notes_save_attachment))
+                                }
+                                IconButton(
+                                    onClick = {
                                         scope.launch {
                                             try {
                                                 val remaining = workspaceCoordinator.run(sessionEpoch) {
                                                     withContext(Dispatchers.IO) {
                                                         val cached = noteCache.load(account.origin, account.userId)
                                                         withEngine(cached) { engine ->
-                                                            engine.deleteAttachment(creds, page.id, att.id)
-                                                            engine.listAttachments(creds, containerId, page.id)
+                                                            engine.deleteAttachment(creds, activeAttachmentPageId, att.id)
+                                                            engine.listAttachments(creds, activeAttachmentContainerId, activeAttachmentPageId)
                                                         } ?: emptyList()
                                                     }
                                                 } ?: return@launch
-                                                if (attachmentTarget?.first == containerId && attachmentTarget?.second?.id == page.id) {
+                                                if (attachmentContainerId == activeAttachmentContainerId && attachmentPageId == activeAttachmentPageId) {
                                                     pageAttachments = remaining
                                                 }
                                             } catch (e: Exception) {
@@ -413,7 +556,13 @@ fun AppShell(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { attachmentTarget = null }) {
+                TextButton(
+                    onClick = {
+                        attachmentContainerId = null
+                        attachmentPageId = null
+                        attachmentPageVersion = 0L
+                    },
+                ) {
                     Text(stringResource(R.string.notes_close))
                 }
             },
@@ -650,27 +799,9 @@ fun AppShell(
                         }
                     },
                     onOpenAttachments = { containerId, page ->
-                        attachmentTarget = containerId to page
-                        pageAttachments = emptyList()
-                        scope.launch {
-                            try {
-                                val loaded = workspaceCoordinator.run(sessionEpoch) {
-                                    withContext(Dispatchers.IO) {
-                                        val cached = noteCache.load(account.origin, account.userId)
-                                        withEngine(cached) { engine ->
-                                            engine.listAttachments(creds, containerId, page.id)
-                                        } ?: emptyList()
-                                    }
-                                } ?: return@launch
-                                if (attachmentTarget?.first == containerId && attachmentTarget?.second?.id == page.id) {
-                                    pageAttachments = loaded
-                                }
-                            } catch (e: Exception) {
-                                if (workspaceCoordinator.isCurrent(sessionEpoch)) {
-                                    syncStatus = e.message ?: "Could not load attachments"
-                                }
-                            }
-                        }
+                        attachmentContainerId = containerId
+                        attachmentPageId = page.id
+                        attachmentPageVersion = page.version
                     },
                 )
 
