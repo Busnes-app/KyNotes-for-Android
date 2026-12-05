@@ -19,6 +19,10 @@ data class ContainerTrustFloor(
 data class TrustState(
     val containers: MutableMap<String, ContainerTrustFloor> = LinkedHashMap(),
     val pinnedStewards: MutableMap<String, String> = LinkedHashMap(),
+    /** userId → the pinned key the user marked verified after comparing safety numbers. */
+    val verifiedStewards: MutableMap<String, String> = LinkedHashMap(),
+    /** userId → a valid key the server showed that differs from the pin; never trusted until confirmed. */
+    val keyChanges: MutableMap<String, String> = LinkedHashMap(),
 )
 
 /**
@@ -46,6 +50,8 @@ object TrustStateCodec {
         return JSONObject()
             .put("containers", containers)
             .put("pinnedStewards", pins)
+            .put("verifiedStewards", JSONObject(trust.verifiedStewards.toMap()))
+            .put("keyChanges", JSONObject(trust.keyChanges.toMap()))
             .toString()
     }
 
@@ -85,16 +91,21 @@ object TrustStateCodec {
                 )
             }
         }
-        val pins = LinkedHashMap<String, String>()
-        val pObj = obj.optJSONObject("pinnedStewards")
-        if (pObj != null) {
-            val keys = pObj.keys()
-            while (keys.hasNext()) {
-                val uid = keys.next()
-                pins[uid] = pObj.optString(uid, "")
-            }
+        fun stringMap(name: String): LinkedHashMap<String, String> {
+            val out = LinkedHashMap<String, String>()
+            val o = obj.optJSONObject(name) ?: return out
+            for (uid in o.keys()) out[uid] = o.optString(uid, "")
+            return out
         }
-        return TrustState(containers = containers, pinnedStewards = pins)
+        val pins = stringMap("pinnedStewards")
+        // A verified mark counts only for the exact key still pinned.
+        val verified = stringMap("verifiedStewards").filter { (uid, key) -> pins[uid] == key }
+        return TrustState(
+            containers = containers,
+            pinnedStewards = pins,
+            verifiedStewards = LinkedHashMap(verified),
+            keyChanges = stringMap("keyChanges"),
+        )
     }
 }
 
@@ -417,6 +428,46 @@ class NotesSyncEngine(
             authorizedStewards = prev.authorizedStewards + userId + stewardUserId,
         )
         keyrings.remove(containerId)
+    }
+
+    /** Colleague keys for Settings: the safety number and verified mark are for the pinned key only. */
+    fun colleagueKeys(): List<ColleagueKey> = ColleagueKey.rows(trust, identity.publicKey)
+
+    /** Marks the pinned key verified, only while the server still shows exactly that key. */
+    fun markVerified(creds: SessionCredentials, stewardUserId: String, shownKey: String): Boolean {
+        val pinned = trust.pinnedStewards[stewardUserId] ?: return false
+        if (pinned != shownKey || stewardUserId in trust.keyChanges) return false
+        if (!serverShows(creds, stewardUserId, shownKey)) return false
+        trust.verifiedStewards[stewardUserId] = pinned
+        return true
+    }
+
+    /**
+     * Pins the changed key the user confirmed, only while the server still shows exactly that key.
+     * The new pin starts unverified: the user compares safety numbers again.
+     */
+    fun trustNewKey(creds: SessionCredentials, stewardUserId: String, shownKey: String): Boolean {
+        if (trust.keyChanges[stewardUserId] != shownKey) return false
+        if (!serverShows(creds, stewardUserId, shownKey)) return false
+        trust.pinnedStewards[stewardUserId] = shownKey
+        trust.keyChanges.remove(stewardUserId)
+        trust.verifiedStewards.remove(stewardUserId)
+        keyrings.clear()
+        return true
+    }
+
+    private fun serverShows(creds: SessionCredentials, stewardUserId: String, key: String): Boolean {
+        if (stewardUserId == userId) return false
+        val fresh = client.userPublicIdentity(creds, stewardUserId) ?: return false
+        if (fresh.orgId.isNotEmpty() && fresh.orgId != orgId) return false
+        if (fresh.deviceId.isBlank() || fresh.deviceId == identityDeviceId) return false
+        val freshBytes = validKey(fresh.publicKeyBase64) ?: return false
+        return freshBytes.contentEquals(validKey(key))
+    }
+
+    private fun validKey(b64: String): ByteArray? {
+        val bytes = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: return null
+        return bytes.takeIf { runCatching { IdentityCrypto.validatePublicIdentity(it) }.isSuccess }
     }
 
     fun savePage(
@@ -1335,14 +1386,16 @@ class NotesSyncEngine(
                 continue
             }
             if (pubRecord.orgId.isNotEmpty() && pubRecord.orgId != orgId) continue
+            val pubBytes = validKey(pubRecord.publicKeyBase64) ?: continue
             val pinned = trust.pinnedStewards[m.userId]
-            if (stewardsEstablished) {
-                if (pinned == null || pinned != pubRecord.publicKeyBase64) continue
-            } else if (pinned != null && pinned != pubRecord.publicKeyBase64) {
-                continue // refuse unapproved colleague key change
+            if (pinned != null && !pubBytes.contentEquals(validKey(pinned))) {
+                // Key change: shown to the user and never trusted until they confirm it (trustNewKey).
+                trust.keyChanges[m.userId] = Base64.getEncoder().encodeToString(pubBytes)
+                trust.verifiedStewards.remove(m.userId)
+                continue
             }
-            val pubBytes = runCatching { Base64.getDecoder().decode(pubRecord.publicKeyBase64) }.getOrNull() ?: continue
-            if (runCatching { IdentityCrypto.validatePublicIdentity(pubBytes) }.isFailure) continue
+            if (pinned != null) trust.keyChanges.remove(m.userId)
+            if (stewardsEstablished && pinned == null) continue
             if (!stewardsEstablished) {
                 pendingPins.putIfAbsent(m.userId, pubRecord.publicKeyBase64)
                 initialAuthorized.add(m.userId)

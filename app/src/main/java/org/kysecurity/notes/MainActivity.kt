@@ -12,11 +12,15 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import org.kysecurity.notes.core.DemoColleagueKeys
+import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.ui.AppShell
 import org.kysecurity.notes.ui.KyNotesTheme
+import org.kysecurity.notes.ui.LiveColleagueKeys
 import org.kysecurity.notes.ui.SettingsScreen
 import org.kysecurity.notes.ui.SignInScreen
 
@@ -84,6 +88,13 @@ class MainActivity : ComponentActivity() {
 
                     showSettings -> SettingsScreen(
                         account = active,
+                        colleagueKeys = remember(active) {
+                            if (active.authMode == AuthMode.DEMO) {
+                                DemoColleagueKeys()
+                            } else {
+                                LiveColleagueKeys(active, app.notesClient, app.identityVault, app.trustStore, app.workspaceCoordinator)
+                            }
+                        },
                         themeSelection = themeSelection,
                         railOnRight = railOnRight,
                         onSelectTheme = { next ->

@@ -31,6 +31,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import org.kysecurity.notes.BuildConfig
 import org.kysecurity.notes.R
+import org.kysecurity.notes.core.ColleagueKeySource
 import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.StoredAccount
 
@@ -42,6 +43,7 @@ fun SettingsScreen(
     railOnRight: Boolean,
     onSelectTheme: (ThemeSelection) -> Unit,
     onSelectRailOnRight: (Boolean) -> Unit,
+    colleagueKeys: ColleagueKeySource? = null,
     onExitDemo: () -> Unit = {},
     onBack: () -> Unit,
 ) {
@@ -169,6 +171,12 @@ fun SettingsScreen(
                         onClick = { onSelectRailOnRight(false) },
                         label = { Text(stringResource(R.string.settings_rail_left)) },
                     )
+                }
+            }
+
+            if (colleagueKeys != null) {
+                SettingsCard(title = stringResource(R.string.settings_colleague_keys)) {
+                    ColleagueKeysSection(colleagueKeys)
                 }
             }
 
