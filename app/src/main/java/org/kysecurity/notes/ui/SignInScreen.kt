@@ -62,7 +62,8 @@ fun SignInScreen(
     onOpenBrowserUrl: (String) -> Boolean,
     onBrowserSsoOpened: () -> Unit,
     onPasswordSignIn: (origin: String, username: String, password: CharArray) -> Unit,
-    onPairDevice: (PairUri) -> Unit,
+    onSubmitManualPairing: (String) -> Unit,
+    onEnterDemo: () -> Unit,
 ) {
     val isHostedKrotri = BuildConfig.DEFAULT_HOSTED
     var showPairStep by rememberSaveable { mutableStateOf(false) }
@@ -160,7 +161,7 @@ fun SignInScreen(
                                 OutlinedTextField(
                                     value = pairUriText,
                                     onValueChange = { pairUriText = it; clearErrors() },
-                                    label = { Text(stringResource(R.string.signin_pair_uri_label)) },
+                                    label = { Text(stringResource(if (isHostedKrotri) R.string.signin_enter_pair_link else R.string.signin_pair_uri_label)) },
                                     placeholder = { Text(stringResource(R.string.signin_pair_uri_placeholder)) },
                                     singleLine = false,
                                     maxLines = 3,
@@ -170,12 +171,7 @@ fun SignInScreen(
                                 Button(
                                     onClick = {
                                         clearErrors()
-                                        val parsed = PairUri.parse(pairUriText)
-                                        if (parsed == null) {
-                                            localError = "Enter or scan a valid HTTPS kynotes://pair link."
-                                            return@Button
-                                        }
-                                        onPairDevice(parsed)
+                                        onSubmitManualPairing(pairUriText)
                                     },
                                     enabled = !busy,
                                     modifier = Modifier.fillMaxWidth(),
@@ -225,6 +221,16 @@ fun SignInScreen(
                                 OutlinedButton(
                                     onClick = {
                                         showPairStep = true
+                                        clearErrors()
+                                    },
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.signin_enter_pair_link))
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        showPairStep = true
                                         onRequestScanQr()
                                     },
                                     enabled = !busy,
@@ -234,15 +240,15 @@ fun SignInScreen(
                                     Spacer(Modifier.padding(horizontal = 4.dp))
                                     Text(stringResource(R.string.signin_scan_qr))
                                 }
-                                TextButton(
+                                OutlinedButton(
                                     onClick = {
-                                        showPairStep = true
                                         clearErrors()
+                                        onEnterDemo()
                                     },
                                     enabled = !busy,
-                                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                                    modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(stringResource(R.string.signin_enter_pair_link))
+                                    Text(stringResource(R.string.signin_try_demo))
                                 }
                             }
 

@@ -20,6 +20,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -41,6 +42,7 @@ fun SettingsScreen(
     railOnRight: Boolean,
     onSelectTheme: (ThemeSelection) -> Unit,
     onSelectRailOnRight: (Boolean) -> Unit,
+    onExitDemo: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     val availablePairs = Themes.pairsForBrand(BuildConfig.BRAND_PROFILE)
@@ -81,15 +83,21 @@ fun SettingsScreen(
                 )
                 KeyValueRow(
                     label = stringResource(R.string.settings_server),
-                    value = account.origin,
+                    value = if (account.authMode == AuthMode.DEMO) stringResource(R.string.demo_mode_label) else account.origin,
                 )
                 KeyValueRow(
                     label = stringResource(R.string.settings_auth_mode),
                     value = when (account.authMode) {
                         AuthMode.SESSION -> "Account session (${account.role})"
                         AuthMode.PAIRED_DEVICE -> "Paired device"
+                        AuthMode.DEMO -> stringResource(R.string.demo_mode_device)
                     },
                 )
+                if (account.authMode == AuthMode.DEMO) {
+                    OutlinedButton(onClick = onExitDemo) {
+                        Text(stringResource(R.string.demo_exit))
+                    }
+                }
             }
 
             SettingsCard(title = stringResource(R.string.settings_devices)) {

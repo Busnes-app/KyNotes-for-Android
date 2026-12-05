@@ -141,6 +141,7 @@ class KyNotesApp : Application() {
     }
 
     private fun persistDraftsAsync(origin: String, userId: String, epoch: Long) {
+        if (origin == org.kysecurity.notes.core.DemoNotes.DEMO_ORIGIN) return
         val scope = origin to userId
         appScope.launch {
             try {

@@ -229,6 +229,23 @@ class AuthApi(
         )
     }
 
+    /** Exchanges a store-reviewer code at the compiled-in demo review helper with no device credentials. */
+    fun exchangeReviewCode(
+        endpointOrigin: String,
+        path: String,
+        code: String,
+        app: String = "kynotes",
+    ): JSONObject {
+        val origin = requireOrigin(endpointOrigin)
+        val payload = JSONObject()
+            .put("code", code)
+            .put("app", app)
+            .toString()
+        val res = send(origin, "POST", path, body = payload)
+        if (res.status !in 200..299) throw toApiException(res)
+        return parseJson(res.body)
+    }
+
     fun fetchSession(rawOrigin: String, sessionCookie: String, pin: String? = null): Pair<UserProfile, String> {
         val origin = requireOrigin(rawOrigin)
         val res = send(

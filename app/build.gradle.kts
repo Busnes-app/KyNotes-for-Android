@@ -59,9 +59,12 @@ fun com.android.build.api.dsl.ApplicationProductFlavor.applyBrand(profile: Strin
     buildConfigField("String", "ACCOUNT_BRAND_NAME", "\"$accountName\"")
     buildConfigField("String", "OPERATOR_LINE", "\"$operatorLineEscaped\"")
     buildConfigField("String", "DEFAULT_THEME_PAIR", "\"$defaultThemePair\"")
-    // Krotri's legal pages, linked above the operator line; Ky builds have none.
-    buildConfigField("String", "EULA_URL", if (profile == "krotri") "\"https://krotri.com/eula.html\"" else "\"\"")
-    buildConfigField("String", "PRIVACY_URL", if (profile == "krotri") "\"https://krotri.com/privacy.html\"" else "\"\"")
+    // Krotri's legal pages and store-review pairing endpoint; Ky builds have none.
+    val krotri = profile == "krotri"
+    buildConfigField("String", "REVIEW_PAIR_URL", if (krotri) "\"https://id.demo.krotri.app/review/pair\"" else "\"\"")
+    buildConfigField("String", "REVIEW_APP_ORIGIN", if (krotri) "\"https://notes.demo.krotri.app\"" else "\"\"")
+    buildConfigField("String", "EULA_URL", if (krotri) "\"https://krotri.com/eula.html\"" else "\"\"")
+    buildConfigField("String", "PRIVACY_URL", if (krotri) "\"https://krotri.com/privacy.html\"" else "\"\"")
     resValue("string", "brand_name", productName)
     // Under the phone icon: launcherLabel (Notes on Play/Krotri, KyNotes on Ky).
     resValue("string", "app_name", launcherLabel)

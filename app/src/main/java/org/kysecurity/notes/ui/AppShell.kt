@@ -63,13 +63,19 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.kysecurity.notes.BuildConfig
 import org.kysecurity.notes.R
 import org.kysecurity.notes.core.CreatedShareLink
 import org.kysecurity.notes.core.DecryptedAttachment
+import org.kysecurity.notes.core.DemoNotes
 import org.kysecurity.notes.core.DraftKey
+import org.kysecurity.notes.core.NoteBlock
 import org.kysecurity.notes.core.NoteDocument
 import org.kysecurity.notes.core.NotePage
+import org.kysecurity.notes.core.NotebookSummary
+import org.kysecurity.notes.core.Section
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicInteger
 import org.kysecurity.notes.core.NotebookHierarchy
 import org.kysecurity.notes.core.NotebookSnapshot
 import org.kysecurity.notes.core.NotesClient
@@ -82,6 +88,7 @@ import org.kysecurity.notes.core.PendingEdit
 import org.kysecurity.notes.core.RejectedEdit
 import org.kysecurity.notes.core.SessionCredentials
 import org.kysecurity.notes.core.WorkspaceCoordinator
+import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.CacheLoadResult
 import org.kysecurity.notes.storage.CachedWorkspace
 import org.kysecurity.notes.storage.DocumentUriGuard
@@ -132,9 +139,11 @@ fun AppShell(
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
 ) {
-    val accountKey = remember(account.origin, account.userId, account.sessionCookie, account.deviceId) {
-        Triple(account.origin, account.userId, account.sessionCookie.ifBlank { account.deviceId })
+    val isDemo = account.authMode == AuthMode.DEMO
+    val accountKey = remember(account.origin, account.userId, account.sessionCookie, account.deviceId, account.authMode) {
+        Triple(account.origin, account.userId, account.sessionCookie.ifBlank { account.deviceId.ifBlank { account.authMode.name } })
     }
+    val demoIdGen = remember(accountKey) { AtomicInteger(100) }
     val sessionEpoch = remember(accountKey, workspaceCoordinator) { workspaceCoordinator.currentEpoch() }
     var destination by remember(accountKey) { mutableStateOf(TopDestination.NOTEBOOKS) }
     var snapshots by remember(accountKey) { mutableStateOf<List<NotebookSnapshot>>(emptyList()) }
@@ -254,6 +263,10 @@ fun AppShell(
     }
 
     fun triggerSync(extraDrafts: Map<DraftKey, PageDraft> = emptyMap()) {
+        if (isDemo) {
+            syncStatus = null
+            return
+        }
         scope.launch {
             syncStatus = "Syncing…"
             val initialDrafts = PageDrafts.mergePreservingExisting(latestDraftsState.value, extraDrafts)
@@ -368,6 +381,16 @@ fun AppShell(
     }
 
     LaunchedEffect(accountKey, sessionEpoch) {
+        if (isDemo) {
+            val seeded = DemoNotes.initialSnapshots(BuildConfig.BRAND_NAME)
+            snapshots = seeded
+            pendingCount = 0
+            syncStatus = null
+            selectedNotebookId = seeded.firstOrNull()?.notebook?.id
+            selectedSectionId = seeded.firstOrNull()?.sections?.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
+            selectedPageId = null
+            return@LaunchedEffect
+        }
         val draftsLoad = workspaceCoordinator.runDraft(sessionEpoch) {
             withContext(Dispatchers.IO) {
                 account.userId.takeIf { it.isNotBlank() }
@@ -422,6 +445,10 @@ fun AppShell(
             pageAttachments = emptyList()
             return@LaunchedEffect
         }
+        if (isDemo) {
+            pageAttachments = emptyList()
+            return@LaunchedEffect
+        }
         pageAttachments = emptyList()
         try {
             val loaded = workspaceCoordinator.run(sessionEpoch) {
@@ -443,6 +470,10 @@ fun AppShell(
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (isDemo) {
+            syncStatus = "Attachments are disabled in offline demo mode"
+            return@rememberLauncherForActivityResult
+        }
         val cid = attachmentContainerId ?: return@rememberLauncherForActivityResult
         val pid = attachmentPageId ?: return@rememberLauncherForActivityResult
         if (uri == null) return@rememberLauncherForActivityResult
@@ -764,6 +795,20 @@ fun AppShell(
                     onSelectPage = { pageId -> selectedPageId = pageId },
                     onRefresh = { triggerSync() },
                     onCreateNotebook = { name ->
+                        if (isDemo) {
+                            val id = "demo-nb-${demoIdGen.incrementAndGet()}"
+                            val nb = NotebookSnapshot(
+                                notebook = NotebookSummary(id, "personal", name.trim().ifBlank { "Untitled" }, 1L, 1L, 1L, 1L, true),
+                                groups = emptyList(),
+                                sections = emptyList(),
+                                pages = emptyList(),
+                            )
+                            snapshots = snapshots + nb
+                            selectedNotebookId = id
+                            selectedSectionId = NotebookHierarchy.QUICK_NOTES
+                            selectedPageId = null
+                            return@NotesWorkspace
+                        }
                         scope.launch {
                             syncStatus = "Creating notebook…"
                             try {
@@ -793,6 +838,13 @@ fun AppShell(
                         }
                     },
                     onCreateSection = { containerId, title ->
+                        if (isDemo) {
+                            val id = "demo-sec-${demoIdGen.incrementAndGet()}"
+                            val created = Section(id, title.trim().ifBlank { "New section" }, "blue", "z${demoIdGen.get()}", null, 1L)
+                            snapshots = snapshots.map { if (it.notebook.id == containerId) it.copy(sections = it.sections + created) else it }
+                            selectedSectionId = id
+                            return@NotesWorkspace
+                        }
                         scope.launch {
                             if (containerId == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID) {
                                 syncStatus = "Recovered notes are read-only; copy content into another notebook or delete to dismiss"
@@ -826,6 +878,14 @@ fun AppShell(
                         }
                     },
                     onCreatePage = { containerId, sectionId ->
+                        if (isDemo) {
+                            val id = "demo-page-${demoIdGen.incrementAndGet()}"
+                            val sec = sectionId.takeIf { it != NotebookHierarchy.QUICK_NOTES }
+                            val created = NotePage(id, "", NoteDocument(blocks = listOf(NoteBlock())).toWireJson(), sec, "z${demoIdGen.get()}", 0, 1L, "2026-12-04T12:00:00Z", null)
+                            snapshots = snapshots.map { if (it.notebook.id == containerId) it.copy(pages = it.pages + created) else it }
+                            selectedPageId = id
+                            return@NotesWorkspace
+                        }
                         scope.launch {
                             if (containerId == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID) {
                                 syncStatus = "Recovered notes are read-only; copy content into another notebook or delete to dismiss"
@@ -865,6 +925,15 @@ fun AppShell(
                         }
                     },
                     onSavePage = { containerId, edited, submittedDraft ->
+                        if (isDemo) {
+                            val saved = edited.copy(version = edited.version + 1L)
+                            snapshots = snapshots.map { s ->
+                                if (s.notebook.id != containerId) s
+                                else s.copy(pages = s.pages.map { if (it.id == edited.id) saved else it })
+                            }
+                            onDraftSaved(sessionEpoch, DraftKey(containerId, edited.id), submittedDraft, saved.version)
+                            return@NotesWorkspace
+                        }
                         scope.launch {
                             if (containerId == NotesSyncEngine.LOCAL_RECOVERY_CONTAINER_ID) {
                                 syncStatus = "Recovered notes are read-only; copy content into another notebook or delete to dismiss"
@@ -949,6 +1018,15 @@ fun AppShell(
                         }
                     },
                     onDeletePage = { containerId, pageId ->
+                        if (isDemo) {
+                            onDraftDeleted(sessionEpoch, DraftKey(containerId, pageId))
+                            snapshots = snapshots.map { s ->
+                                if (s.notebook.id != containerId) s
+                                else s.copy(pages = s.pages.filterNot { it.id == pageId })
+                            }
+                            if (selectedPageId == pageId) selectedPageId = null
+                            return@NotesWorkspace
+                        }
                         scope.launch {
                             try {
                                 val currentDrafts = latestDraftsState.value
@@ -1015,6 +1093,15 @@ fun AppShell(
                         }
                     },
                     onCreateShareLink = { page ->
+                        if (isDemo) {
+                            createdShareLink = CreatedShareLink(
+                                id = "demo-share",
+                                token = "demo-preview-token",
+                                url = "${DemoNotes.DEMO_ORIGIN}/share/demo-preview-token#demo-offline-key",
+                                expiresAt = "2026-12-11T00:00:00Z",
+                            )
+                            return@NotesWorkspace
+                        }
                         scope.launch {
                             syncStatus = "Sealing encrypted share link…"
                             try {
