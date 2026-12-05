@@ -143,6 +143,40 @@ class ReviewPairingTest {
     }
 
     @Test
+    fun exchangeMapsOnlyInvalidCodeStatusesToInvalidCode() {
+        var nextStatus = 404
+        server.createContext("/review/pair-status") { ex: HttpExchange ->
+            val bytes = """{"error":"nope"}""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(nextStatus, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        val api = AuthApi(tls = NoOpTls, allowLoopbackHttp = true)
+        val route = ManualPairRoute.Review(
+            code = validReviewCode,
+            endpoint = "$localOrigin/review/pair-status",
+            expectedOrigin = localOrigin,
+        )
+
+        for (code in listOf(400, 404, 410, 422)) {
+            nextStatus = code
+            assertEquals(
+                "HTTP $code should report INVALID_CODE",
+                ReviewExchangeResult.Failed(ReviewFailure.INVALID_CODE),
+                ReviewPairing.exchange(route, api, allowLoopbackHttp = true),
+            )
+        }
+        for (code in listOf(401, 403, 408, 429, 500, 503)) {
+            nextStatus = code
+            assertEquals(
+                "HTTP $code should report UNREACHABLE",
+                ReviewExchangeResult.Failed(ReviewFailure.UNREACHABLE),
+                ReviewPairing.exchange(route, api, allowLoopbackHttp = true),
+            )
+        }
+    }
+
+    @Test
     fun demoNotesProducesSearchableNotebooksAndNeverPersistsSession() {
         val snaps = DemoNotes.initialSnapshots("Krotri Notes")
         assertTrue(snaps.size >= 2)

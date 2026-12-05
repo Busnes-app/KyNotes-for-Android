@@ -125,10 +125,9 @@ object ReviewPairing {
         val json = try {
             authApi.exchangeReviewCode(endpointOrigin, path, route.code, APP_ID)
         } catch (e: ApiException) {
-            return if (e.status in 400..499) {
-                ReviewExchangeResult.Failed(ReviewFailure.INVALID_CODE)
-            } else {
-                ReviewExchangeResult.Failed(ReviewFailure.UNREACHABLE)
+            return when (e.status) {
+                400, 404, 410, 422 -> ReviewExchangeResult.Failed(ReviewFailure.INVALID_CODE)
+                else -> ReviewExchangeResult.Failed(ReviewFailure.UNREACHABLE)
             }
         } catch (_: Exception) {
             return ReviewExchangeResult.Failed(ReviewFailure.UNREACHABLE)
