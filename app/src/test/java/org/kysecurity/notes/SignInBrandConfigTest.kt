@@ -16,7 +16,7 @@ class SignInBrandConfigTest {
             assertEquals("https://notes.demo.krotri.app", BuildConfig.REVIEW_APP_ORIGIN)
             assertEquals("https://krotri.com/eula.html", BuildConfig.EULA_URL)
             assertEquals("https://krotri.com/privacy.html", BuildConfig.PRIVACY_URL)
-            assertEquals("Krotri is operated by busnes.app\u00A0LLC. Built on Ky\u00A0Technologies.", BuildConfig.OPERATOR_LINE)
+            assertEquals("Krotri, built on Ky\u00A0Technologies.", BuildConfig.OPERATOR_LINE)
         } else {
             assertEquals(false, BuildConfig.DEFAULT_HOSTED)
             assertEquals("", BuildConfig.REVIEW_PAIR_URL)

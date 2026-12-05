@@ -24,7 +24,7 @@ Root owns the Gradle build, channel brand flavors, security policy, CI workflows
 
 - **Package ID:** `org.kysecurity.notes` (never change).
 - **Channel flavors (`dimension = "channel"`):**
-  - `play`: Krotri brand from `app/brand-build-krotri.json` (`Krotri Notes`, launcher label `Notes`, `Krotri Account`, Heather Light/Dark and Krotri adaptive/monochrome/mipmap launcher icons in `app/src/play/res/`, round icon override in `app/src/play/AndroidManifest.xml`, Play Store 512×512 icon and 1024×500 feature graphic in `store/play/en-US/images/`, operator line `"Krotri is operated by busnes.app LLC. Built on Ky Technologies."`).
+  - `play`: Krotri brand from `app/brand-build-krotri.json` (`Krotri Notes`, launcher label `Notes`, `Krotri Account`, Heather Light/Dark and Krotri adaptive/monochrome/mipmap launcher icons in `app/src/play/res/`, round icon override in `app/src/play/AndroidManifest.xml`, Play Store 512×512 icon and 1024×500 feature graphic in `store/play/en-US/images/`, operator line `"Krotri, built on Ky Technologies."`).
   - `github` and `fdroid`: Ky brand from `app/brand-build.json` (`KyNotes`, launcher label `KyNotes`, `KyIdentity`, Busnes Light/Dark and Ky launcher icons in `app/src/main/res/`, operator line `"Built on Ky Technologies."`).
   - `fastlane/metadata/android/en-US/` uses Ky branding.
   - Refresh brand JSONs from `ky-ui`: `node <ky-ui>/scripts/brand.mjs <ky-ui>/src/brand.json > app/brand-build.json` and `node <ky-ui>/scripts/brand.mjs <ky-ui>/src/brand-krotri.json > app/brand-build-krotri.json`.

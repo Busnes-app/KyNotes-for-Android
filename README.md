@@ -8,7 +8,7 @@ Branding is fixed at build time from `ky-ui`'s brand profiles (`app/brand-build.
 
 | Flavor | Brand | Launcher Label | Default Theme | Operator Line |
 | --- | --- | --- | --- | --- |
-| `play` | Krotri Notes | Notes | Heather (Light / Dark) | Krotri is operated by busnes.app LLC. Built on Ky Technologies. |
+| `play` | Krotri Notes | Notes | Heather (Light / Dark) | Krotri, built on Ky Technologies. |
 | `github` | KyNotes | KyNotes | Busnes (Light / Dark) | Built on Ky Technologies. |
 | `fdroid` | KyNotes | KyNotes | Busnes (Light / Dark) | Built on Ky Technologies. |
 
