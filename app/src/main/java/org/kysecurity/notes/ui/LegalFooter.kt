@@ -42,7 +42,7 @@ internal object LegalFooterMetrics {
             layout.didOverflowWidth || layout.didOverflowHeight || layout.hasVisualOverflow,
         )
         val text = BuildConfig.OPERATOR_LINE
-        val split = listOf("busnes.app\u00A0LLC", "Ky\u00A0Technologies").any { phrase ->
+        val split = listOf("Ky\u00A0Technologies").any { phrase ->
             val start = text.indexOf(phrase)
             start >= 0 && layout.getLineForOffset(start) != layout.getLineForOffset(start + phrase.length - 1)
         }

@@ -35,7 +35,7 @@ class SourceRulesTest {
         assertEquals("Krotri Notes", krotriNotes.getString("name"))
         assertEquals("Notes", krotriNotes.getString("launcherLabel"))
         assertEquals(
-            "Krotri is operated by busnes.app\u00A0LLC. Built on Ky\u00A0Technologies.",
+            "Krotri, built on Ky\u00A0Technologies.",
             krotriJson.getJSONObject("strings").getString("operatorLine"),
         )
         assertEquals("heather-pair", krotriJson.getString("defaultTheme"))
@@ -49,7 +49,7 @@ class SourceRulesTest {
             assertEquals("Krotri Account", BuildConfig.ACCOUNT_BRAND_NAME)
             assertEquals("heather-pair", BuildConfig.DEFAULT_THEME_PAIR)
             assertEquals(
-                "Krotri is operated by busnes.app\u00A0LLC. Built on Ky\u00A0Technologies.",
+                "Krotri, built on Ky\u00A0Technologies.",
                 BuildConfig.OPERATOR_LINE,
             )
         } else {

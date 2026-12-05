@@ -42,7 +42,7 @@ class SignInFooterTest {
             val density = instrumentation.targetContext.resources.displayMetrics.density
             val row = bounds(line)
             assertFalse("operator line must not overflow or clip", LegalFooterMetrics.lastOperatorOverflowed.get())
-            assertFalse("busnes.app LLC and Ky Technologies must stay on one line", LegalFooterMetrics.lastOperatorSplitProtectedPhrase.get())
+            assertFalse("Ky Technologies must stay on one line", LegalFooterMetrics.lastOperatorSplitProtectedPhrase.get())
             assertTrue("operator line should stay on one line at default font", LegalFooterMetrics.lastOperatorLineCount.get() == 1)
             assertTrue("operator line is taller than one 20dp row: $row", row.height() <= 20 * density + 1)
             assertTrue("operator line is wider than the screen: $row", row.left >= screen.left && row.right <= screen.right)
@@ -93,7 +93,7 @@ class SignInFooterTest {
                 )
                 assertFalse("operator line clipped or overflowed at font_scale=2.0", LegalFooterMetrics.lastOperatorOverflowed.get())
                 assertFalse(
-                    "busnes.app LLC or Ky Technologies split across lines at font_scale=2.0",
+                    "Ky Technologies split across lines at font_scale=2.0",
                     LegalFooterMetrics.lastOperatorSplitProtectedPhrase.get(),
                 )
                 assertTrue("operator line did not render any lines at font_scale=2.0", LegalFooterMetrics.lastOperatorLineCount.get() >= 1)
