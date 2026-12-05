@@ -53,6 +53,24 @@ if b:
   "$adb" -s "$serial" shell input tap "$x" "$y"
 }
 
+swipe_up() {
+  local w h
+  read -r w h <<< "$("$adb" -s "$serial" shell wm size | awk -F'[ x]' '/Physical/{print $3, $4}' | tr -d '\r')"
+  "$adb" -s "$serial" shell input swipe $((w / 2)) $((h * 3 / 4)) $((w / 2)) $((h / 4)) 400
+}
+
+# Scrolls until a node with this exact text is on screen.
+reveal() {
+  for _ in $(seq 6); do
+    "$adb" -s "$serial" shell uiautomator dump /sdcard/ui.xml > /dev/null
+    "$adb" -s "$serial" exec-out cat /sdcard/ui.xml | grep -qF "text=\"$1\"" && return
+    swipe_up
+    sleep 1
+  done
+  echo "never found '$1' ($form, $mode)" >&2
+  exit 1
+}
+
 shot() {
   local name="$1"
   local expected="$2"
@@ -148,6 +166,15 @@ for form in phone tablet; do
     shot 05-search "Search titles and notes"
     tap "Settings"
     shot 06-settings "Appearance"
+    reveal "Trust new key"
+    shot 07-colleague-keys "Safety number"
+    tap "Trust new key"
+    shot 08-key-changed "Encryption key changed"
+    tap "Not now"
+    reveal "Mark as verified"
+    tap "Mark as verified"
+    shot 09-mark-verified "Only if"
+    tap "Not now"
   done
 
   "$adb" -s "$serial" emu kill > /dev/null || true

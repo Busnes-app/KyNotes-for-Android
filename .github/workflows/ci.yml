@@ -50,6 +50,25 @@ jobs:
           path: app/build/reports/tests/
           if-no-files-found: ignore
 
+  safety-vectors:
+    name: safety-number vectors match ky-primitives
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The default branch on purpose: a vector change upstream must fail here until copied.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Busnes-app/ky-primitives
+          path: _ky-primitives
+          sparse-checkout: kt/testdata
+          persist-credentials: false
+      - name: copy equals ky-primitives kt/testdata/safety-number.json
+        run: cmp app/src/test/resources/kt/safety-number.json _ky-primitives/kt/testdata/safety-number.json
+
   fuzz:
     name: fuzz PairUri.parse
     if: github.event.pull_request.draft != true

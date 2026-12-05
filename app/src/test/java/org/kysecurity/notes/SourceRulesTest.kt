@@ -61,6 +61,22 @@ class SourceRulesTest {
         }
     }
 
+    /**
+     * The app seals container keys only to this device's own identity. Sealing to a colleague would
+     * need the pin, key-change and confirmation checks first (NotesSyncEngine.trustNewKey), so it must
+     * be added deliberately.
+     */
+    @Test
+    fun envelopesAreSealedOnlyToOwnIdentity() {
+        val calls = sources.filter { it.name != "EnvelopeCrypto.kt" }.flatMap { f ->
+            Regex("""sealPqEnvelope\((.*?)\n\s*\)""", RegexOption.DOT_MATCHES_ALL).findAll(f.readText()).map { it.groupValues[1] }.toList()
+        }
+        assertTrue(calls.isNotEmpty())
+        for (call in calls) {
+            assertTrue(call, Regex("""recipientPublicKey = identity\.publicKey,""").containsMatchIn(call))
+        }
+    }
+
     @Test
     fun coreHasNoAndroidImports() {
         val core = sources.filter { it.path.contains("/core/") }

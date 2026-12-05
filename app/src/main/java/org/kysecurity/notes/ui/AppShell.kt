@@ -65,6 +65,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.kysecurity.notes.BuildConfig
 import org.kysecurity.notes.R
+import org.kysecurity.notes.core.ColleagueKey
 import org.kysecurity.notes.core.CreatedShareLink
 import org.kysecurity.notes.core.DecryptedAttachment
 import org.kysecurity.notes.core.DemoNotes
@@ -106,6 +107,7 @@ private data class SyncOutcome(
     val allRejectedEdits: List<RejectedEdit>,
     val savedVersions: Map<DraftKey, Long>,
     val rejectedEdits: List<RejectedEdit>,
+    val keyChanges: List<ColleagueKey> = emptyList(),
 )
 
 /**
@@ -181,6 +183,9 @@ fun AppShell(
         mutableStateOf<String?>(null)
     }
     var pageAttachments by remember(accountKey) { mutableStateOf<List<DecryptedAttachment>>(emptyList()) }
+    // Changed colleague keys from the last sync; each is prompted once per session until trusted.
+    var keyChangePrompts by remember(accountKey) { mutableStateOf<List<ColleagueKey>>(emptyList()) }
+    val dismissedKeyChanges = remember(accountKey) { mutableSetOf<Pair<String, String?>>() }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val latestDraftsState = rememberUpdatedState(drafts)
@@ -339,6 +344,7 @@ fun AppShell(
                                 allRejectedEdits = engine.rejectedEditsSnapshot(),
                                 savedVersions = flush.savedVersions,
                                 rejectedEdits = flush.rejectedEdits,
+                                keyChanges = engine.colleagueKeys().filter { it.changedTo != null },
                             )
                         } ?: SyncOutcome(
                             snapshots = NotesSyncEngine.applyOfflineOverlays(
@@ -355,6 +361,7 @@ fun AppShell(
                     }
                 } ?: return@launch
                 val finalSnapshots = publishOutcome(outcome)
+                keyChangePrompts = outcome.keyChanges
                 if ((selectedNotebookId == null || finalSnapshots.none { it.notebook.id == selectedNotebookId }) && finalSnapshots.isNotEmpty()) {
                     selectedNotebookId = finalSnapshots.first().notebook.id
                     selectedSectionId = finalSnapshots.first().sections.firstOrNull()?.id ?: NotebookHierarchy.QUICK_NOTES
@@ -605,6 +612,25 @@ fun AppShell(
                 }
             }
         }
+    }
+
+    keyChangePrompts.firstOrNull { (it.userId to it.changedTo) !in dismissedKeyChanges }?.let { row ->
+        val notSaved = stringResource(R.string.keys_changed_again)
+        fun dismiss() {
+            dismissedKeyChanges += row.userId to row.changedTo
+            keyChangePrompts = keyChangePrompts.toList()
+        }
+        KeyChangeDialog(
+            row = row,
+            onTrust = {
+                dismiss()
+                scope.launch {
+                    val keys = LiveColleagueKeys(account, notesClient, identityVault, trustStore, workspaceCoordinator)
+                    if (runCatching { keys.trustNewKey(row) }.getOrDefault(false)) triggerSync() else syncStatus = notSaved
+                }
+            },
+            onDismiss = { dismiss() },
+        )
     }
 
     createdShareLink?.let { link ->

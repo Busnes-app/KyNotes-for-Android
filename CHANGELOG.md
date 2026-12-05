@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Settings → Colleague keys shows each colleague's fingerprint, the suite's shared v1 safety number (ky-primitives `kt.SafetyNumber`, `kynotes`) and a verified mark, with Mark as verified. A changed colleague key is now shown in a prompt instead of being ignored silently: nothing is opened from it or saved under a notebook key it sealed until you trust it, and the change clears the verified mark.
+
 - Link the private vulnerability reporting form from the security policy.
 
 - Initial Android scaffold (`org.kysecurity.notes`) with `play` (Krotri Notes / Heather), `github`, and `fdroid` (KyNotes / Busnes) channel flavors.
