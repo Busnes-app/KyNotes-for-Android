@@ -39,6 +39,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val app = application as KyNotesApp
+        if (BuildConfig.ALLOW_SCREENSHOTS && savedInstanceState == null && intent.getBooleanExtra("demo_mode", false)) {
+            app.signInController.enterDemo()
+        }
         var themeSelection by mutableStateOf(app.preferencesStore.themeSelection())
         var railOnRight by mutableStateOf(app.preferencesStore.railOnRight())
         var showSettings by mutableStateOf(false)
@@ -71,8 +74,11 @@ class MainActivity : ComponentActivity() {
                         onPasswordSignIn = { origin, username, pw ->
                             app.signInController.signInWithPassword(origin, username, pw)
                         },
-                        onPairDevice = { pairUri ->
-                            app.signInController.pairDevice(pairUri)
+                        onSubmitManualPairing = { raw ->
+                            app.signInController.submitManualPairing(raw)
+                        },
+                        onEnterDemo = {
+                            app.signInController.enterDemo()
                         },
                     )
 
@@ -87,6 +93,11 @@ class MainActivity : ComponentActivity() {
                         onSelectRailOnRight = { onRight ->
                             app.preferencesStore.setRailOnRight(onRight)
                             railOnRight = onRight
+                        },
+                        onExitDemo = {
+                            app.clearDraftsOnSignOut()
+                            showSettings = false
+                            app.signInController.signOut()
                         },
                         onBack = { showSettings = false },
                     )

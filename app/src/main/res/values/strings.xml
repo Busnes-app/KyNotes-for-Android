@@ -4,9 +4,13 @@
     <string name="signin_tagline">End-to-end encrypted notebooks that sync privately across your devices.</string>
     <string name="signin_hosted_hint">Sign in to %1$s with your %2$s in your browser, then pair this device from Settings → Phones &amp; apps on the web.</string>
     <string name="signin_with_account">Sign in with %1$s</string>
-    <string name="signin_enter_pair_link">Enter a pairing link</string>
+    <string name="signin_enter_pair_link">Enter pairing code</string>
+    <string name="signin_try_demo">Try demo</string>
     <string name="signin_pair_instead">Pair this device with a QR code or link</string>
     <string name="signin_back_to_signin">Back to sign in</string>
+    <string name="demo_mode_label">Demo mode</string>
+    <string name="demo_mode_device">Offline sample data on this device</string>
+    <string name="demo_exit">Exit demo</string>
     <string name="legal_eula">EULA</string>
     <string name="legal_privacy">Privacy Policy</string>
     <string name="legal_no_browser">No browser is installed to open that page.</string>
