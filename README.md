@@ -1,5 +1,8 @@
 # KyNotes for Android
 
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17535/badge)](https://www.bestpractices.dev/projects/17535)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Busnes-app/KyNotes-for-Android/badge)](https://scorecard.dev/viewer/?uri=github.com/Busnes-app/KyNotes-for-Android)
+
 Native Android client (`org.kysecurity.notes`) for end-to-end encrypted `KyNotes-server` notebooks, built with Material 3 and Jetpack Compose.
 
 ## Build Flavors
