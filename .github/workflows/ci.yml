@@ -31,6 +31,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-provider: basic
+      - name: tune Gradle memory and parallelism for CI
+        run: mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}" && printf 'org.gradle.parallel=true\norg.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8\n' > "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
       # Never add --write-verification-metadata here: CI must fail on an unrecorded artifact.
       - name: unit tests, lint, exported-component gate
         run: >-
@@ -43,7 +45,7 @@ jobs:
       - name: dependency verification metadata is unchanged
         run: git diff --exit-code -- gradle/verification-metadata.xml
       - name: unit test report
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unit-test-reports
@@ -85,6 +87,8 @@ jobs:
         with:
           cache-provider: basic
           cache-read-only: true
+      - name: tune Gradle memory and parallelism for CI
+        run: mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}" && printf 'org.gradle.parallel=true\norg.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8\n' > "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
       - name: fuzz PairUri.parse
         env:
           JAZZER_FUZZ: '1'
@@ -113,8 +117,13 @@ jobs:
         with:
           cache-provider: basic
           cache-read-only: true
+      - name: tune Gradle memory and parallelism for CI
+        run: mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}" && printf 'org.gradle.parallel=true\norg.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8\n' > "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
+      # Full lint runs in `unit tests and lint`; skip redundant lintVital*Release passes here.
       - name: assemble release
-        run: ./gradlew :app:assembleRelease
+        run: >-
+          ./gradlew :app:assembleRelease
+          -x lintVitalPlayRelease -x lintVitalGithubRelease -x lintVitalFdroidRelease
       - name: no Google Play Services or Firebase code
         run: |
           set -euo pipefail
@@ -156,9 +165,10 @@ jobs:
           ref: b47749fa16fb8e72cf3bc02de1d3bb7729b5da1d
           path: _kynotes-server
           persist-credentials: false
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: _kynotes-server/go.mod
+          cache-dependency-path: _kynotes-server/go.sum
       - name: build kynotes-server
         working-directory: _kynotes-server
         run: go build -o "${{ runner.temp }}/kynotes-server" ./cmd/kynotes-server
@@ -171,6 +181,8 @@ jobs:
         with:
           cache-provider: basic
           cache-read-only: true
+      - name: tune Gradle memory and parallelism for CI
+        run: mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}" && printf 'org.gradle.parallel=true\norg.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8\n' > "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
       - name: client against the real server
         env:
           KYNOTES_SERVER_BIN: ${{ runner.temp }}/kynotes-server

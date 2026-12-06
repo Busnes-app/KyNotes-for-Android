@@ -140,6 +140,9 @@ android {
 
     lint {
         abortOnError = true
+        // Every fatal check targets production code, manifests, and layouts; skipping test sources
+        // avoids redundant lintAnalyze*Test tasks across flavors in CI.
+        ignoreTestSources = true
         fatal += listOf(
             "UnknownIssueId",
             "ExportedService",
