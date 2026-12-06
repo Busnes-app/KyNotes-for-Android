@@ -34,23 +34,14 @@ jobs:
       - name: tune Gradle memory and parallelism for CI
         run: mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}" && printf 'org.gradle.parallel=true\norg.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8\n' > "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
       # Never add --write-verification-metadata here: CI must fail on an unrecorded artifact.
-      # Play runs the full JVM suite (core/ and storage/ are brand-independent); github and fdroid
-      # share identical Ky sources and verify all BuildConfig/brand unit tests plus all six
-      # exported-component gates.
       - name: unit tests, lint, exported-component gate
-        run: |
-          set -euo pipefail
-          ./gradlew \
-            testPlayDebugUnitTest \
-            lintPlayDebug lintFdroidDebug \
-            compilePlayDebugAndroidTestKotlin compileGithubDebugAndroidTestKotlin \
-            checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug \
-            checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
-          ./gradlew \
-            testGithubDebugUnitTest testFdroidDebugUnitTest \
-            --tests 'org.kysecurity.notes.SignInBrandConfigTest' \
-            --tests 'org.kysecurity.notes.SourceRulesTest' \
-            --tests 'org.kysecurity.notes.core.ReviewPairingTest'
+        run: >-
+          ./gradlew
+          testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest
+          lintPlayDebug lintGithubDebug lintFdroidDebug
+          compilePlayDebugAndroidTestKotlin compileGithubDebugAndroidTestKotlin
+          checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug
+          checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
       - name: dependency verification metadata is unchanged
         run: git diff --exit-code -- gradle/verification-metadata.xml
       - name: unit test report
