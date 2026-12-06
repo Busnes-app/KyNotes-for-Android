@@ -1,8 +1,19 @@
 # Security Policy
 
+KyNotes for Android is pre-release software (`0.1.0`, `versionCode = 1`). There are no supported production releases yet; security fixes target current `main`. No independent external security audit is claimed.
+
 ## Reporting a Vulnerability
 
-Please report security issues privately through [GitHub’s private vulnerability reporting form](https://github.com/Busnes-app/KyNotes-for-Android/security/advisories/new) rather than opening a public issue. Include reproduction steps, affected build flavor (`play`, `github`, or `fdroid`), and Android version.
+Please report security issues privately through [GitHub’s private vulnerability reporting form](https://github.com/Busnes-app/KyNotes-for-Android/security/advisories/new) rather than opening a public issue. If GitHub is unavailable, email `hello@busnes.app` with `"Security: KyNotes Android"` in the subject. Include the affected commit or version, build flavor (`play`, `github`, or `fdroid`), Android version, impact, and reproduction steps, omitting real account tokens, recovery keys, or private notebook content. Keep the report private until a fix and coordinated disclosure are ready.
+
+We acknowledge reports within two business days, then provide severity and timeline. Target disclosure is 30 days for critical, 60 days for high, and 90 days for moderate issues; fixes precede disclosure. These match the [suite reporting commitments](https://github.com/Busnes-app/.github/blob/main/SECURITY.md).
+
+## Development and Release Practices
+
+- Primary development follows secure-design principles (fail-safe defaults, complete mediation, least privilege, separation of privilege, small mechanisms, open design, limited attack surface, and strict input allowlists) and common Android vulnerability mitigations.
+- Major new functionality requires automated tests. Valid compiler and linter warnings are fixed; documented false positives are explained in source or `app/lint.xml`.
+- Full CI (unit tests, Android lint with fatal security checks, exported-component gates, safety-number vector verification, Jazzer fuzzing, CodeQL `security-and-quality`, and real `kynotes-server` integration tests) runs on every pull request and `main` push. Confirmed medium-or-higher exploitable static or dynamic findings are resolved before release, and critical vulnerabilities are addressed promptly.
+- Every user release requires a unique version name, increasing Android `versionCode`, recorded source commit, human-readable release notes, and explicit identification of any fixed publicly known CVE or security advisory. See [docs/src/releases.md](docs/src/releases.md).
 
 ## Security Model & Trust Boundary
 

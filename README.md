@@ -5,6 +5,8 @@
 
 Native Android client (`org.kysecurity.notes`) for end-to-end encrypted `KyNotes-server` notebooks, built with Material 3 and Jetpack Compose.
 
+This is pre-release software. Read the [documentation manual](docs/src/introduction.md) for setup, pairing, encrypted notebooks, colleague key verification, troubleshooting, and API reference. Report bugs or request features in [Issues](https://github.com/Busnes-app/KyNotes-for-Android/issues).
+
 ## Build Flavors
 
 Branding is fixed at build time from `ky-ui`'s brand profiles (`app/brand-build.json` and `app/brand-build-krotri.json`):
@@ -41,9 +43,17 @@ Requires JDK 25 and Android SDK API 36 (`compileSdk = 36.1`, `minSdk = 31`, `tar
 ./gradlew :app:assembleRelease
 ```
 
+## Versions and Release Notes
+
+Current development version: `0.1.0` (`versionCode = 1`, pre-release). See [CHANGELOG.md](CHANGELOG.md) and [docs/src/releases.md](docs/src/releases.md) for current changes and release requirements.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for issue reporting, pull-request requirements, automated test expectations, and warning policy.
+
 ## Security
 
-See [SECURITY.md](SECURITY.md) for the security policy, threat model, and vulnerability reporting.
+See [SECURITY.md](SECURITY.md) for the security policy, threat model, and private vulnerability reporting.
 
 ## License
 

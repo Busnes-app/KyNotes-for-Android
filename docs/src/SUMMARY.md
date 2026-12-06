@@ -1,0 +1,15 @@
+# Summary
+
+- [Introduction](introduction.md)
+- [Getting started](getting-started.md)
+  - [Device pairing](pairing.md)
+- [Notebooks, pages and offline sync](notebooks.md)
+- [Attachments, sharing and colleague keys](sharing.md)
+- [Settings and sign-out](settings.md)
+- [Troubleshooting](troubleshooting.md)
+- [Privacy and security](security.md)
+- [Architecture and API reference](architecture.md)
+- [Development and testing](development.md)
+- [Versions and releases](releases.md)
+- [Contributing](contributing.md)
+- [Licences](licences.md)

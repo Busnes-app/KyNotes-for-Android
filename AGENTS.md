@@ -64,6 +64,7 @@ Root owns the Gradle build, channel brand flavors, security policy, CI workflows
   ```
 - Jazzer fuzz test: `JAZZER_FUZZ=1 ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.notes.core.PairUriFuzzTest'`
 - Unsigned release assembly & Play-Services / cert-fixture checks: `./gradlew :app:assembleRelease`
+- Documentation manual build and local link/fragment check: `mdbook build docs && python3 scripts/check-docs.py`
 
 ## Child DOX Index
 
