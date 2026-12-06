@@ -1,0 +1,21 @@
+# Getting started
+
+## Requirements
+
+- Android 12 (API 31) or later.
+- Either a hosted Krotri account (`play` flavor) or an account on a `KyNotes-server` instance reachable over HTTPS (`github` and `fdroid` flavors).
+
+## Sign in on the `play` (Krotri Notes) flavor
+
+The `play` flavor targets `https://notes.krotri.app` automatically and hides server address entry.
+
+1. **Sign in with Krotri Account:** opens the system browser against `https://id.krotri.app` for OIDC sign-in (never an embedded WebView).
+2. **Enter pairing code / Scan QR:** link a device from an existing signed-in session or enter a Krotri review code. See [Device pairing](pairing.md).
+3. **Try demo:** opens an offline, in-memory sample workspace (`DemoNotes`) with sample notebooks and sample colleagues (including Colleague keys and key-change flows). Demo mode writes nothing to network, disk, or Android Keystore. Exit it from **Settings → Account → Exit demo**.
+
+## Sign in on the `github` and `fdroid` (KyNotes) flavors
+
+1. Enter your self-hosted server's HTTPS origin (for example `https://notes.example.com`).
+2. The app queries `POST /api/v1/auth/sign-in-route` with your email to determine whether to use OIDC in the system browser or password-derived sign-in.
+3. For password sign-in, the app fetches salt and iteration parameters from `POST /api/v1/auth/login-params` and derives `authSecret` on the device using PBKDF2-HMAC-SHA256 (`>= 600,000` iterations) + HKDF-SHA256 (`kynotes/auth/v1`) before calling `POST /api/v1/auth/login` — your raw password never leaves the device.
+4. Production builds refuse plaintext `http://` origins, embedded credentials, paths/queries/fragments on origins, and HTTP redirects.
