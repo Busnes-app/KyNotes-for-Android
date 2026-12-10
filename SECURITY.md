@@ -4,7 +4,7 @@ KyNotes for Android is pre-release software (`0.1.0`, `versionCode = 1`). There 
 
 ## Reporting a Vulnerability
 
-Please report security issues privately through [GitHub’s private vulnerability reporting form](https://github.com/Busnes-app/KyNotes-for-Android/security/advisories/new) rather than opening a public issue. If GitHub is unavailable, email `hello@busnes.app` with `"Security: KyNotes Android"` in the subject. Include the affected commit or version, build flavor (`play`, `github`, or `fdroid`), Android version, impact, and reproduction steps, omitting real account tokens, recovery keys, or private notebook content. Keep the report private until a fix and coordinated disclosure are ready.
+Please report security issues privately through [GitHub’s private vulnerability reporting form](https://github.com/Busnes-app/KyNotes-for-Android/security/advisories/new) rather than opening a public issue. If GitHub is unavailable, email `hello@busnes.app` with `"Security: KyNotes Android"` in the subject. Include the affected commit or version, build variant (`krotriPlay`, `krotriGithub`, `krotriFdroid`, or `kyFdroid`), Android version, impact, and reproduction steps, omitting real account tokens, recovery keys, or private notebook content. Keep the report private until a fix and coordinated disclosure are ready.
 
 We acknowledge reports within two business days, then provide severity and timeline. Target disclosure is 30 days for critical, 60 days for high, and 90 days for moderate issues; fixes precede disclosure. These match the [suite reporting commitments](https://github.com/Busnes-app/.github/blob/main/SECURITY.md).
 

@@ -18,15 +18,20 @@
 
 ## Ownership
 
-Root owns the Gradle build, channel brand flavors, security policy, CI workflows, and fastlane metadata. Wire formats and crypto specifications belong to `Busnes-app/KyNotes-server`; this repository implements the Android client and verifies against the server's protocol vectors and real server binary.
+Root owns the Gradle build, brand × channel flavors, security policy, CI workflows, and fastlane metadata. Wire formats and crypto specifications belong to `Busnes-app/KyNotes-server`; this repository implements the Android client and verifies against the server's protocol vectors and real server binary.
 
 ## Local Contracts
 
-- **Package ID:** `org.kysecurity.notes` (never change).
-- **Channel flavors (`dimension = "channel"`):**
-  - `play`: Krotri brand from `app/brand-build-krotri.json` (`Krotri Notes`, launcher label `Notes`, `Krotri Account`, Heather Light/Dark and Krotri adaptive/monochrome/mipmap launcher icons in `app/src/play/res/`, round icon override in `app/src/play/AndroidManifest.xml`, Play Store 512×512 icon and 1024×500 feature graphic in `store/play/en-US/images/`, operator line `"Krotri, built on Ky Technologies."`).
-  - `github` and `fdroid`: Ky brand from `app/brand-build.json` (`KyNotes`, launcher label `KyNotes`, `KyIdentity`, Busnes Light/Dark and Ky launcher icons in `app/src/main/res/`, operator line `"Built on Ky Technologies."`).
-  - `fastlane/metadata/android/en-US/` uses Ky branding.
+- **Package ID:** `org.kysecurity.notes` (never change; shared by all four variants).
+- **Flavor dimensions (`brand` × `channel`):**
+  - `brand`: `krotri` (default; from `app/brand-build-krotri.json`: `Krotri Notes`, launcher label `Notes`, `Krotri Account`, Heather Light/Dark and Krotri adaptive/monochrome/mipmap launcher icons in `app/src/krotri/res/`, round icon override in `app/src/krotri/AndroidManifest.xml`, Play Store 512×512 icon and 1024×500 feature graphic in `store/play/en-US/images/`, operator line `"Krotri, built on Ky Technologies."`) and `ky` (from `app/brand-build.json`: `KyNotes`, launcher label `KyNotes`, `KyIdentity`, Busnes Light/Dark and Ky launcher icons in `app/src/main/res/`, operator line `"Built on Ky Technologies."`).
+  - `channel`: `play` (default), `github`, `fdroid`.
+  - Valid variants (`androidComponents.beforeVariants` filters out `kyPlay` and `kyGithub`):
+    - `krotriPlay` (Google Play, signed by us)
+    - `krotriGithub` (GitHub releases, signed by us, Google-free)
+    - `krotriFdroid` (our own F-Droid repo, signed by us, Google-free)
+    - `kyFdroid` (main F-Droid repo, built and signed by F-Droid, Google-free)
+  - `fastlane/metadata/android/en-US/` uses Ky branding (`kyFdroid`).
   - Refresh brand JSONs from `ky-ui`: `node <ky-ui>/scripts/brand.mjs <ky-ui>/src/brand.json > app/brand-build.json` and `node <ky-ui>/scripts/brand.mjs <ky-ui>/src/brand-krotri.json > app/brand-build-krotri.json`.
 - **UI contracts:**
   - Account footer shows username and role on the left, Settings and Sign out as icon buttons on the right (never the visible text `"Sign out"`).
@@ -38,7 +43,7 @@ Root owns the Gradle build, channel brand flavors, security policy, CI workflows
   - `FLAG_SECURE` and `setHideOverlayWindows(true)` on every activity (screenshots permitted only in debug builds compiled with `-PallowScreenshots=true`).
   - All production HTTP traffic passes through `DeviceTls.authApi()` (`OkHttpClient` inside `core/AuthApi.kt` with `CertFloor`: RSA >= 2048, EC >= 256, SHA-2+ signatures; optional leaf-cert SHA-256 pin; redirects disabled).
   - Passwords never leave the device: self-hosted password sign-in derives `authSecret` via PBKDF2-HMAC-SHA256 (`>= 600_000` iterations) + HKDF-SHA256 (`kynotes/auth/v1`), matching `kynotes-server`.
-  - `play` (Krotri) has `https://notes.krotri.app` built in and never shows server address entry or decorative mode pills: Krotri Account in the browser (`https://id.krotri.app`), **Enter pairing code** (`core/ReviewPairing.kt` + `AuthApi.exchangeReviewCode`, routing `KR-` 100+-bit Crockford review codes exclusively to compiled-in `https://id.demo.krotri.app/review/pair`, requiring returned `origin` and `kynotes://pair` payload to match `https://notes.demo.krotri.app`, failing closed on malformed `KR-` codes, refusing normal links for the demo origin), QR scan, and offline in-memory **Try demo** (`core/DemoNotes.kt`, `AuthMode.DEMO`, zero network/disk/Keystore writes, **Exit demo** in Settings). `github` and `fdroid` keep self-hosted server address entry with `REVIEW_PAIR_URL` / `REVIEW_APP_ORIGIN` empty. The signed-out screen ends with the footer every Ky app shares (`ui/LegalFooter.kt`): EULA and Privacy Policy on `play` only, then the operator line on one line (`12sp` auto-sizing down to `8sp`) pinned above the navigation bar. `SignInBrandConfigTest` (JVM) and `SignInFooterTest` (device; CI compiles it) cover both. `.github/workflows/screenshots.yml` (`scripts/capture-screenshots.sh`) captures both `Play` (Krotri) and `Fdroid` (Ky) 4-profile screen galleries (including Colleague keys, the key-change prompt and Mark as verified, from Try demo's sample colleagues) (`phone-light`, `phone-dark`, `tablet-light`, `tablet-dark`) with offline `index.html`.
+  - `krotri` brand builds (`krotriPlay`, `krotriGithub`, `krotriFdroid`) have `https://notes.krotri.app` built in and never show server address entry or decorative mode pills: Krotri Account in the browser (`https://id.krotri.app`), **Enter pairing code** (`core/ReviewPairing.kt` + `AuthApi.exchangeReviewCode`, routing `KR-` 100+-bit Crockford review codes exclusively to compiled-in `https://id.demo.krotri.app/review/pair`, requiring returned `origin` and `kynotes://pair` payload to match `https://notes.demo.krotri.app`, failing closed on malformed `KR-` codes, refusing normal links for the demo origin), QR scan, and offline in-memory **Try demo** (`core/DemoNotes.kt`, `AuthMode.DEMO`, zero network/disk/Keystore writes, **Exit demo** in Settings). `kyFdroid` keeps self-hosted server address entry with `REVIEW_PAIR_URL` / `REVIEW_APP_ORIGIN` empty. The signed-out screen ends with the footer every Ky app shares (`ui/LegalFooter.kt`): EULA and Privacy Policy on `krotri` builds only, then the operator line on one line (`12sp` auto-sizing down to `8sp`) pinned above the navigation bar. `SignInBrandConfigTest` (JVM) and `SignInFooterTest` (device; CI compiles it) cover both. `.github/workflows/screenshots.yml` (`scripts/capture-screenshots.sh`) captures both `KrotriPlay` (Krotri) and `KyFdroid` (Ky) 4-profile screen galleries (including Colleague keys, the key-change prompt and Mark as verified, from Try demo's sample colleagues) (`phone-light`, `phone-dark`, `tablet-light`, `tablet-dark`) with offline `index.html`.
   - End-to-end cryptography (`core/PqCrypto.kt`, `core/IdentityCrypto.kt`, `core/EnvelopeCrypto.kt`, `core/LinkCrypto.kt`, `core/NoteCrypto.kt`) implements `KyNotes-server`'s exact wire formats (X-Wing KEM 0x647A + HybridSig ML-DSA-65/Ed25519, AES-256-GCM content v2 with bound AAD, Crockford 128-bit recovery codes, v3 PQ device linking, read-only v2/v3 envelope and v1 content support) and is verified against the server's frozen protocol test vectors in `app/src/test/resources/protocol/`.
   - Note sync (`core/NotesClient.kt`, `core/NotesSyncEngine.kt`, `core/SharingAndAttachments.kt`, `core/NoteDocument.kt`, `core/NoteModel.kt`, `core/LocalSearch.kt`) uses OneNote-style notebooks, section groups, sections, `kynotes.blocknote.v1` rich-text pages (with legacy TipTap v1 read support, read-only canvas preservation, verbatim unsupported-block preservation, and span-preserving plain-text edits), container-scoped steward authorization (rejecting unapproved server-introduced stewards and local device-ID collisions), HTTP 409 conflict-copy recovery, chunked encrypted attachments (`ContentKind.ATTACHMENT` / `ATTACHMENT_META`), sealed share links (`${origin}/share/${token}#${key}`), offline pending-edit queuing, and on-device search.
   - Session credentials, unwrapped identity keys, and per-`(origin, userId)` disposable offline note snapshots/pending edits are sealed on disk via Android Keystore `AES/GCM/NoPadding` (`storage/SessionStore.kt`, `storage/IdentityVault.kt`, `storage/EncryptedNoteCache.kt`, StrongBox when available) and cleared on sign-out under `core/WorkspaceCoordinator.kt` so in-flight saves cannot restore the cache. Durable per-`(origin, userId)` container trust floors, steward identity pins, and authorized steward sets live in a separate Keystore-sealed `storage/TrustStore.kt` and are preserved across ordinary sign-out.
@@ -49,20 +54,22 @@ Root owns the Gradle build, channel brand flavors, security policy, CI workflows
 
 ## Verification
 
-- Unit tests, lint, and exported-component gate across all three flavors:
+- Unit tests, lint, and exported-component gate across all four valid variants:
   ```bash
   ./gradlew \
-    testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest \
-    lintPlayDebug lintGithubDebug lintFdroidDebug \
-    checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug \
-    checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
+    testKrotriPlayDebugUnitTest testKrotriGithubDebugUnitTest testKrotriFdroidDebugUnitTest testKyFdroidDebugUnitTest \
+    lintKrotriPlayDebug lintKrotriGithubDebug lintKrotriFdroidDebug lintKyFdroidDebug \
+    checkExportedComponentsKrotriPlayDebug checkExportedComponentsKrotriGithubDebug \
+    checkExportedComponentsKrotriFdroidDebug checkExportedComponentsKyFdroidDebug \
+    checkExportedComponentsKrotriPlayRelease checkExportedComponentsKrotriGithubRelease \
+    checkExportedComponentsKrotriFdroidRelease checkExportedComponentsKyFdroidRelease
   ```
 - End-to-end client test against a real `kynotes-server` binary (with production push relays disabled):
   ```bash
   KYNOTES_SERVER_BIN=/path/to/kynotes-server PUSH_RELAY_URL= APNS_RELAY_URL= \
-    ./gradlew testPlayDebugUnitTest --tests '*RealServerTest'
+    ./gradlew testKrotriPlayDebugUnitTest --tests '*RealServerTest'
   ```
-- Jazzer fuzz test: `JAZZER_FUZZ=1 ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.notes.core.PairUriFuzzTest'`
+- Jazzer fuzz test: `JAZZER_FUZZ=1 ./gradlew testKrotriPlayDebugUnitTest --tests 'org.kysecurity.notes.core.PairUriFuzzTest'`
 - Unsigned release assembly & Play-Services / cert-fixture checks: `./gradlew :app:assembleRelease`
 - Documentation manual build and local link/fragment check: `mdbook build docs && python3 scripts/check-docs.py`
 

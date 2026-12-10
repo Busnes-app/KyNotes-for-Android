@@ -9,15 +9,16 @@ This is pre-release software. Read the [documentation manual](docs/src/introduct
 
 ## Build Flavors
 
-Branding is fixed at build time from `ky-ui`'s brand profiles (`app/brand-build.json` and `app/brand-build-krotri.json`):
+Branding (`brand`: `krotri` / `ky`) is separated from distribution channel (`channel`: `play` / `github` / `fdroid`), fixed at build time from `ky-ui`'s brand profiles (`app/brand-build.json` and `app/brand-build-krotri.json`):
 
-| Flavor | Brand | Launcher Label | Default Theme | Operator Line |
-| --- | --- | --- | --- | --- |
-| `play` | Krotri Notes | Notes | Heather (Light / Dark) | Krotri, built on Ky Technologies. |
-| `github` | KyNotes | KyNotes | Busnes (Light / Dark) | Built on Ky Technologies. |
-| `fdroid` | KyNotes | KyNotes | Busnes (Light / Dark) | Built on Ky Technologies. |
+| Variant | Brand | Channel | Launcher Label | Default Theme | Operator Line |
+| --- | --- | --- | --- | --- | --- |
+| `krotriPlay` | Krotri Notes | Google Play | Notes | Heather (Light / Dark) | Krotri, built on Ky Technologies. |
+| `krotriGithub` | Krotri Notes | GitHub Releases | Notes | Heather (Light / Dark) | Krotri, built on Ky Technologies. |
+| `krotriFdroid` | Krotri Notes | Krotri F-Droid repo | Notes | Heather (Light / Dark) | Krotri, built on Ky Technologies. |
+| `kyFdroid` | KyNotes | Main F-Droid repo | KyNotes | Busnes (Light / Dark) | Built on Ky Technologies. |
 
-None of the flavors ship Google Play Services, Firebase, ads, or analytics.
+All four variants share the application ID `org.kysecurity.notes`. None of the variants ship Google Play Services, Firebase, ads, or analytics.
 
 ## Features
 
@@ -37,9 +38,9 @@ None of the flavors ship Google Play Services, Firebase, ads, or analytics.
 Requires JDK 25 and Android SDK API 36 (`compileSdk = 36.1`, `minSdk = 31`, `targetSdk = 36`).
 
 ```bash
-./gradlew testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest
-./gradlew lintPlayDebug lintGithubDebug lintFdroidDebug
-./gradlew checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug
+./gradlew testKrotriPlayDebugUnitTest testKrotriGithubDebugUnitTest testKrotriFdroidDebugUnitTest testKyFdroidDebugUnitTest
+./gradlew lintKrotriPlayDebug lintKrotriGithubDebug lintKrotriFdroidDebug lintKyFdroidDebug
+./gradlew checkExportedComponentsKrotriPlayDebug checkExportedComponentsKrotriGithubDebug checkExportedComponentsKrotriFdroidDebug checkExportedComponentsKyFdroidDebug
 ./gradlew :app:assembleRelease
 ```
 

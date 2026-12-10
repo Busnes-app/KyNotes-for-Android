@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Captures every screen in light and dark, on a phone and a tablet, into build/screenshots/<brand>/.
-# Uses offline Try demo data so no server is needed. Pass Play or Fdroid as $1.
+# Captures every screen in light and dark, on a phone and a tablet, into build/screenshots/<variant>/.
+# Uses offline Try demo data so no server is needed. Pass KrotriPlay, KrotriGithub, KrotriFdroid, or KyFdroid as $1.
 set -euo pipefail
 
 sdk=${ANDROID_HOME:?set ANDROID_HOME}
@@ -9,20 +9,22 @@ export ANDROID_AVD_HOME=${ANDROID_AVD_HOME:-$HOME/.android/avd}
 mkdir -p "$ANDROID_AVD_HOME"
 image="system-images;android-36;google_apis;x86_64"
 
-channel=${1:-Play}
-case $channel in
-  Play)          brand_profile=krotri; brand_file=app/brand-build-krotri.json ;;
-  Github|Fdroid) brand_profile=ky;     brand_file=app/brand-build.json ;;
-  *) echo "Channel must be Play, Github or Fdroid." >&2; exit 1 ;;
+variant=${1:-KrotriPlay}
+case $variant in
+  KrotriPlay)   brand_profile=krotri; brand_file=app/brand-build-krotri.json; apk_dir=krotriPlay;   apk_file=app-krotri-play-debug.apk ;;
+  KrotriGithub) brand_profile=krotri; brand_file=app/brand-build-krotri.json; apk_dir=krotriGithub; apk_file=app-krotri-github-debug.apk ;;
+  KrotriFdroid) brand_profile=krotri; brand_file=app/brand-build-krotri.json; apk_dir=krotriFdroid; apk_file=app-krotri-fdroid-debug.apk ;;
+  KyFdroid)     brand_profile=ky;     brand_file=app/brand-build.json;        apk_dir=kyFdroid;     apk_file=app-ky-fdroid-debug.apk ;;
+  *) echo "Variant must be KrotriPlay, KrotriGithub, KrotriFdroid, or KyFdroid." >&2; exit 1 ;;
 esac
 
-out="build/screenshots/$brand_profile"
+out="build/screenshots/$apk_dir"
 brand=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["products"]["kynotes"]["native"]["name"])' "$brand_file")
 rm -rf "$out"
 mkdir -p "$out"
 
-./gradlew -q ":app:assemble${channel}Debug" -PallowScreenshots=true
-apk="app/build/outputs/apk/${channel,,}/debug/app-${channel,,}-debug.apk"
+./gradlew -q ":app:assemble${variant}Debug" -PallowScreenshots=true
+apk="app/build/outputs/apk/${apk_dir}/debug/${apk_file}"
 
 tap() {
   local needle="$1"
@@ -182,7 +184,7 @@ for form in phone tablet; do
   trap - EXIT
 done
 
-python3 -I - "$out" "$brand" "$channel" <<'PY'
+python3 -I - "$out" "$brand" "$variant" <<'PY'
 import html
 import sys
 from pathlib import Path

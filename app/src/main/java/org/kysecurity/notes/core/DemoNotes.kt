@@ -90,7 +90,7 @@ object DemoNotes {
             blocks = listOf(
                 NoteBlock(type = BlockType.HEADING, headingLevel = 1, spans = listOf(InlineSpan("Launch Readiness Notes"))),
                 NoteBlock(type = BlockType.PARAGRAPH, spans = listOf(InlineSpan("Key milestones for the upcoming release across mobile and web."))),
-                NoteBlock(type = BlockType.CODE_BLOCK, language = "sh", spans = listOf(InlineSpan("./gradlew testPlayDebugUnitTest lintPlayDebug"))),
+                NoteBlock(type = BlockType.CODE_BLOCK, language = "sh", spans = listOf(InlineSpan("./gradlew testKrotriPlayDebugUnitTest lintKrotriPlayDebug"))),
                 NoteBlock(type = BlockType.CHECK_LIST_ITEM, checked = true, spans = listOf(InlineSpan("Verify light and dark themes"))),
                 NoteBlock(type = BlockType.CHECK_LIST_ITEM, checked = false, spans = listOf(InlineSpan("Review tablet navigation rail layout"))),
             ),

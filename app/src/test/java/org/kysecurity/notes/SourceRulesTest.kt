@@ -100,9 +100,12 @@ class SourceRulesTest {
 
     @Test
     fun noTestCertificateCanShip() {
-        val keys = File("src/main").walkTopDown()
-            .filter { it.extension in setOf("pem", "key", "crt", "p12", "jks") }
-            .toList()
+        val keys = listOf("src/main", "src/krotri", "src/ky", "src/play", "src/github", "src/fdroid")
+            .map(::File)
+            .filter { it.exists() }
+            .flatMap { dir ->
+                dir.walkTopDown().filter { it.extension in setOf("pem", "key", "crt", "p12", "jks") }.toList()
+            }
         assertEquals(emptyList<File>(), keys)
     }
 

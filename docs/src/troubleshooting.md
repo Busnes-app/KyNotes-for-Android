@@ -9,7 +9,7 @@
 ## Pairing code rejected
 
 - Verify the URI matches `kynotes://pair?host=https://...&token=<payload>.<hmac>[&pin=sha256/<b64>]` with no extra query parameters.
-- `KR-` review codes are supported only in the `play` flavor against the compiled-in demo review endpoint and are refused in `github` and `fdroid` builds.
+- `KR-` review codes are supported only in the `krotri` brand variants (`krotriPlay`, `krotriGithub`, `krotriFdroid`) against the compiled-in demo review endpoint and are refused in `kyFdroid` builds.
 
 ## Colleague key-change prompt
 
