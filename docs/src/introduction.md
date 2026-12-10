@@ -6,13 +6,14 @@ It provides end-to-end encrypted OneNote-style notebooks, section groups, sectio
 
 ## Build flavors
 
-| Flavor | Brand | Launcher label | Default theme | Server target |
-| --- | --- | --- | --- | --- |
-| `play` | Krotri Notes | `Notes` | Heather (Light / Dark) | Built-in `https://notes.krotri.app` |
-| `github` | KyNotes | `KyNotes` | Busnes (Light / Dark) | Self-hosted or hosted origin |
-| `fdroid` | KyNotes | `KyNotes` | Busnes (Light / Dark) | Self-hosted or hosted origin |
+| Variant | Brand | Channel | Launcher label | Default theme | Server target |
+| --- | --- | --- | --- | --- | --- |
+| `krotriPlay` | Krotri Notes | Google Play | `Notes` | Heather (Light / Dark) | Built-in `https://notes.krotri.app` |
+| `krotriGithub` | Krotri Notes | GitHub Releases | `Notes` | Heather (Light / Dark) | Built-in `https://notes.krotri.app` |
+| `krotriFdroid` | Krotri Notes | Krotri F-Droid repo | `Notes` | Heather (Light / Dark) | Built-in `https://notes.krotri.app` |
+| `kyFdroid` | KyNotes | Main F-Droid repo | `KyNotes` | Busnes (Light / Dark) | Self-hosted or hosted origin |
 
-All three flavors share the application ID `org.kysecurity.notes` and target Android 16 (API 36, `minSdk = 31`).
+All four variants share the application ID `org.kysecurity.notes` and target Android 16 (API 36, `minSdk = 31`).
 
 ## Pre-release status
 

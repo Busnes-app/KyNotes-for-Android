@@ -8,23 +8,25 @@
 
 ## Build and verification commands
 
-1. **Unit tests, Android lint, and exported-component gate (all 3 flavors):**
+1. **Unit tests, Android lint, and exported-component gate (all 4 valid variants):**
    ```bash
    ./gradlew \
-     testPlayDebugUnitTest testGithubDebugUnitTest testFdroidDebugUnitTest \
-     lintPlayDebug lintGithubDebug lintFdroidDebug \
-     compilePlayDebugAndroidTestKotlin compileGithubDebugAndroidTestKotlin \
-     checkExportedComponentsPlayDebug checkExportedComponentsGithubDebug checkExportedComponentsFdroidDebug \
-     checkExportedComponentsPlayRelease checkExportedComponentsGithubRelease checkExportedComponentsFdroidRelease
+     testKrotriPlayDebugUnitTest testKrotriGithubDebugUnitTest testKrotriFdroidDebugUnitTest testKyFdroidDebugUnitTest \
+     lintKrotriPlayDebug lintKrotriGithubDebug lintKrotriFdroidDebug lintKyFdroidDebug \
+     compileKrotriPlayDebugAndroidTestKotlin compileKyFdroidDebugAndroidTestKotlin \
+     checkExportedComponentsKrotriPlayDebug checkExportedComponentsKrotriGithubDebug \
+     checkExportedComponentsKrotriFdroidDebug checkExportedComponentsKyFdroidDebug \
+     checkExportedComponentsKrotriPlayRelease checkExportedComponentsKrotriGithubRelease \
+     checkExportedComponentsKrotriFdroidRelease checkExportedComponentsKyFdroidRelease
    ```
 2. **Real `kynotes-server` integration tests (with production push relays disabled):**
    ```bash
    KYNOTES_SERVER_BIN=/path/to/kynotes-server PUSH_RELAY_URL= APNS_RELAY_URL= \
-     ./gradlew testPlayDebugUnitTest --tests '*RealServerTest'
+     ./gradlew testKrotriPlayDebugUnitTest --tests '*RealServerTest'
    ```
 3. **Jazzer fuzz test (`PairUri.parse`):**
    ```bash
-   JAZZER_FUZZ=1 ./gradlew testPlayDebugUnitTest --tests 'org.kysecurity.notes.core.PairUriFuzzTest'
+   JAZZER_FUZZ=1 ./gradlew testKrotriPlayDebugUnitTest --tests 'org.kysecurity.notes.core.PairUriFuzzTest'
    ```
 4. **Unsigned release assembly (includes Play Services / Firebase / cert-fixture checks in CI):**
    ```bash

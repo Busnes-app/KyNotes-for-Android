@@ -6,7 +6,8 @@ plugins {
 }
 
 // Product names, operator line, and default theme from ky-ui's generated brand-build files.
-// Play ships Krotri; F-Droid and GitHub ship Ky (owner decision, 2026-12-03).
+// Krotri ships on Play, GitHub, and our own F-Droid repo; Ky ships only in the main F-Droid repo
+// (owner decision, 2026-12-10).
 // Refresh from ky-ui:
 //   `node <ky-ui>/scripts/brand.mjs <ky-ui>/src/brand.json > app/brand-build.json`
 //   `node <ky-ui>/scripts/brand.mjs <ky-ui>/src/brand-krotri.json > app/brand-build-krotri.json`
@@ -66,7 +67,7 @@ fun com.android.build.api.dsl.ApplicationProductFlavor.applyBrand(profile: Strin
     buildConfigField("String", "EULA_URL", if (krotri) "\"https://krotri.com/eula.html\"" else "\"\"")
     buildConfigField("String", "PRIVACY_URL", if (krotri) "\"https://krotri.com/privacy.html\"" else "\"\"")
     resValue("string", "brand_name", productName)
-    // Under the phone icon: launcherLabel (Notes on Play/Krotri, KyNotes on Ky).
+    // Under the phone icon: launcherLabel (Notes on Krotri, KyNotes on Ky).
     resValue("string", "app_name", launcherLabel)
     resValue("string", "account_brand_name", accountName)
     resValue("string", "operator_line", operatorLineEscaped)
@@ -108,26 +109,32 @@ android {
     // F-Droid rejects the Google-encrypted dependency block in an APK; Play reads it from the bundle.
     dependenciesInfo { includeInApk = false }
 
-    flavorDimensions += "channel"
+    flavorDimensions += listOf("brand", "channel")
     productFlavors {
-        create("play") {
-            dimension = "channel"
+        create("krotri") {
+            dimension = "brand"
             isDefault = true
             applyBrand("krotri", krotriBrand)
         }
+        create("ky") {
+            dimension = "brand"
+            applyBrand("ky", kyBrand)
+        }
+        create("play") {
+            dimension = "channel"
+            isDefault = true
+        }
         create("github") {
             dimension = "channel"
-            applyBrand("ky", kyBrand)
         }
         create("fdroid") {
             dimension = "channel"
-            applyBrand("ky", kyBrand)
         }
     }
 
     buildTypes {
         debug {
-            // Screenshot capture only: ./gradlew :app:assemblePlayDebug -PallowScreenshots=true
+            // Screenshot capture only: ./gradlew :app:assembleKrotriPlayDebug -PallowScreenshots=true
             val allowScreenshots = project.findProperty("allowScreenshots") == "true"
             buildConfigField("boolean", "ALLOW_SCREENSHOTS", allowScreenshots.toString())
         }
@@ -211,6 +218,15 @@ dependencies {
 // RealServerTest runs only with a built kynotes-server; a different binary must not reuse results.
 tasks.withType<Test>().configureEach {
     inputs.property("kynotesServerBin", providers.environmentVariable("KYNOTES_SERVER_BIN").orElse(""))
+}
+
+// Only krotriPlay, krotriGithub, krotriFdroid, and kyFdroid are valid; Ky ships only on F-Droid.
+androidComponents.beforeVariants { variantBuilder ->
+    val brand = variantBuilder.productFlavors.firstOrNull { it.first == "brand" }?.second
+    val channel = variantBuilder.productFlavors.firstOrNull { it.first == "channel" }?.second
+    if (brand == "ky" && channel != "fdroid") {
+        variantBuilder.enable = false
+    }
 }
 
 androidComponents.onVariants { variant ->

@@ -191,7 +191,7 @@ fun SignInScreen(
                             }
 
                             isHostedKrotri -> {
-                                // Krotri (Play) flavour builds in https://notes.krotri.app and goes
+                                // Krotri brand flavours build in https://notes.krotri.app and go
                                 // straight to Krotri Account sign-in (https://id.krotri.app) with
                                 // no server address field and no decorative pills.
                                 Text(
@@ -253,7 +253,7 @@ fun SignInScreen(
                             }
 
                             else -> {
-                                // Ky (F-Droid / GitHub) flavour keeps self-hosted server address entry.
+                                // Ky (F-Droid) flavour keeps self-hosted server address entry.
                                 OutlinedTextField(
                                     value = serverUrl,
                                     onValueChange = {
