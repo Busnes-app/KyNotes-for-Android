@@ -49,9 +49,12 @@ class AuthApiKeyringServer(
         fresh: Boolean,
         pin: String?,
     ): NativeStart = mapped {
-        // kynotes-server uses strict JSON (DisallowUnknownFields) with no `fresh` parameter.
-        api().startNativeKeyringSignIn(origin, keyringPk, codeChallenge, pin)
-            .let { NativeStart(it.authorizeUrl, it.state) }
+        // kynotes-server uses strict JSON (DisallowUnknownFields) with no `fresh` body field;
+        // request fresh authentication on step-up retries via standard OIDC `prompt=login` on the
+        // authorize URL without mutating any server-supplied `prompt` parameter.
+        val started = api().startNativeKeyringSignIn(origin, keyringPk, codeChallenge, pin)
+        val url = if (fresh) appendPromptLogin(started.authorizeUrl) else started.authorizeUrl
+        NativeStart(url, started.state)
     }
 
     override suspend fun exchange(
@@ -82,10 +85,12 @@ class AuthApiKeyringServer(
     }
 
     override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile = mapped {
-        val (deviceId, deviceSecret) = DeviceCredentialToken.decode(token)
-            ?: throw KeyringServerException(401, "Missing device credential.", "unauthenticated")
-        // Verify device credential is still active (fires onAuthenticatedRejection on 401/403).
-        api().verifyDeviceSession(origin, deviceId, deviceSecret, pin)
+        // Validate device credential shape locally; kynotes-server has no device-authenticated
+        // profile route and `/api/v1/sync/pending` must never be called before the lifecycle
+        // reaches Ready (it is used strictly by checkSession() for rejection diagnostics).
+        if (DeviceCredentialToken.decode(token) == null) {
+            throw KeyringServerException(401, "Missing device credential.", "unauthenticated")
+        }
         existingProfile(origin, token) ?: run {
             val ids = recentExchanges.remove(token)
             val uid = ids?.first.orEmpty()
@@ -100,6 +105,17 @@ class AuthApiKeyringServer(
                 keyringState = "ready",
             )
         }
+    }
+
+    private fun appendPromptLogin(rawUrl: String): String {
+        if ('#' in rawUrl) return rawUrl
+        val uri = runCatching { java.net.URI(rawUrl) }.getOrNull() ?: return rawUrl
+        val rawQuery = uri.rawQuery.orEmpty()
+        val hasPrompt = rawQuery.split('&').any { part ->
+            part.isNotEmpty() && part.substringBefore('=').equals("prompt", ignoreCase = true)
+        }
+        if (hasPrompt) return rawUrl
+        return if (rawQuery.isEmpty()) "$rawUrl?prompt=login" else "$rawUrl&prompt=login"
     }
 
     override suspend fun claimBinding(origin: String, token: String, pin: String?): KeyringBinding? = mapped {

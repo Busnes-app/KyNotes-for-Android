@@ -51,7 +51,6 @@ import org.kysecurity.notes.storage.SessionStore
 import org.kysecurity.notes.storage.StoredAccount
 import org.kysecurity.notes.storage.TrustStore
 import java.lang.ref.WeakReference
-import java.util.concurrent.atomic.AtomicReference
 
 data class ScopedDrafts(
     val scope: Pair<String, String>? = null,
@@ -105,7 +104,8 @@ class KyNotesApp : Application() {
 
     @Volatile
     private var activeActivityRef: WeakReference<ComponentActivity> = WeakReference(null)
-    private val stagedHostedIdentity = AtomicReference<Pair<SessionIdentity, HeldIdentity>?>(null)
+    private val stagedLock = Any()
+    private var stagedHostedIdentity: Pair<SessionIdentity, HeldIdentity>? = null
     private val hosted = PublishedEngine<HostedIdentity> { it.close() }
     private val ordinary = GatedEngineCache<Unit> {}
 
@@ -214,7 +214,6 @@ class KyNotesApp : Application() {
                 host != null && AndroidAppLinkPreflight.check(this, host) is AppLinkPreflightResult.Verified
             },
         )
-        if (restored?.hostedKeyring == true) keyring.refreshProfile()
     }
 
     private val keyringOwner = object : HostedSessionOwner {
@@ -273,7 +272,7 @@ class KyNotesApp : Application() {
         )
 
         override fun prepare(session: HostedSession) {
-            val staged = stagedHostedIdentity.getAndSet(null)
+            val staged = takeStagedHostedIdentity()
             if (staged == null || staged.first != session.identity) {
                 staged?.second?.close()
                 error("Hosted identity was not verified before prepare.")
@@ -293,7 +292,10 @@ class KyNotesApp : Application() {
         }
 
         override fun wipeLocalStores(session: HostedSession) {
-            clearStagedHostedIdentity()
+            // Only drop a staged identity belonging to the wiped session: during an account switch
+            // commitSession() wipes the previous account after the incoming account's identity has
+            // already been verified and staged for prepare().
+            clearStagedHostedIdentityIf(session.identity)
             identityVault.clear()
             keyringIdentityCache.clear(session.origin, session.profile.id)
             clearDraftsOnSignOut()
@@ -302,11 +304,36 @@ class KyNotesApp : Application() {
     }
 
     private fun setStagedHostedIdentity(next: Pair<SessionIdentity, HeldIdentity>) {
-        stagedHostedIdentity.getAndSet(next)?.second?.close()
+        val prev = synchronized(stagedLock) {
+            val old = stagedHostedIdentity
+            stagedHostedIdentity = next
+            old
+        }
+        prev?.second?.close()
     }
 
+    private fun takeStagedHostedIdentity(): Pair<SessionIdentity, HeldIdentity>? =
+        synchronized(stagedLock) {
+            val cur = stagedHostedIdentity
+            stagedHostedIdentity = null
+            cur
+        }
+
     private fun clearStagedHostedIdentity() {
-        stagedHostedIdentity.getAndSet(null)?.second?.close()
+        takeStagedHostedIdentity()?.second?.close()
+    }
+
+    private fun clearStagedHostedIdentityIf(identity: SessionIdentity) {
+        val removed = synchronized(stagedLock) {
+            val cur = stagedHostedIdentity
+            if (cur != null && cur.first == identity) {
+                stagedHostedIdentity = null
+                cur
+            } else {
+                null
+            }
+        }
+        removed?.second?.close()
     }
 
     private fun accountIdentityKey(account: StoredAccount): String =

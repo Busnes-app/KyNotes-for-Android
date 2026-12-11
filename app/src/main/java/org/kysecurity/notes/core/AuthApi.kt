@@ -535,27 +535,6 @@ class AuthApi(
         }
     }
 
-    /**
-     * Live check against `GET /api/v1/sync/pending` with `notifyRejection = true` so startup
-     * profile refreshes immediately detect revoked or expired native devices.
-     */
-    fun verifyDeviceSession(
-        rawOrigin: String,
-        deviceId: String,
-        deviceSecret: String,
-        pin: String? = null,
-    ) {
-        val origin = requireOrigin(rawOrigin)
-        val res = send(
-            origin = origin,
-            method = "GET",
-            path = "/api/v1/sync/pending",
-            headers = deviceAuthHeaders(deviceId, deviceSecret),
-            pin = pin,
-        )
-        if (res.status !in 200..299) throw toApiException(res)
-    }
-
     /** Exchanges a store-reviewer code at the compiled-in demo review helper with no device credentials. */
     fun exchangeReviewCode(
         endpointOrigin: String,
