@@ -26,8 +26,8 @@ data class SessionCredentials(
                 put("X-CSRF-Token", csrfToken)
             }
         } else if (deviceId.isNotEmpty() && deviceSecret.isNotEmpty()) {
-            put("X-Device-Id", deviceId)
-            put("X-Device-Secret", deviceSecret)
+            put("X-Kynotes-Device-Id", deviceId)
+            put("X-Kynotes-Device-Secret", deviceSecret)
         }
     }
 }

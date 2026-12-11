@@ -1,0 +1,175 @@
+package org.kysecurity.notes.core.keyring
+
+import org.kysecurity.notes.core.PairUri
+import org.kysecurity.notes.core.SsoConfig
+import org.kysecurity.notes.core.keyring.lifecycle.KeyringAdvert
+import java.net.URI
+
+/**
+ * Result of Android `DomainVerificationManager` pre-flight check (API 31+, spec §2.3 step 1).
+ */
+sealed class AppLinkPreflightResult {
+    /** Host is `DOMAIN_STATE_VERIFIED` (2) AND `isLinkHandlingAllowed == true`. */
+    data object Verified : AppLinkPreflightResult()
+
+    /**
+     * Host passed Digital Asset Links verification (`DOMAIN_STATE_VERIFIED`), but the user turned
+     * off "Open supported links" for this app in Android settings. Do NOT start the flow (which
+     * would dead-end on the browser fallback page); point the user to Open-by-default settings.
+     */
+    data class LinkHandlingDisabled(val host: String, val packageName: String) : AppLinkPreflightResult()
+
+    /**
+     * Host is NOT `DOMAIN_STATE_VERIFIED` (e.g. `DOMAIN_STATE_NONE` (0) on an unlisted F-Droid
+     * signature, or `DOMAIN_STATE_SELECTED` (1) which is not OS-verified). Do NOT send `keyring_pk`;
+     * route through the non-keyring QR/paired-device sign-in path and show the clear locked state.
+     */
+    data class UnverifiedBuild(val host: String) : AppLinkPreflightResult()
+}
+
+/**
+ * Compiled-in hosted origin pins and server-mode keyring activation policy (spec §2.3 step 1, §8).
+ *
+ * Keyring activation is decided by server mode + verified App Link signature (never brand flavour),
+ * EXCEPT compiled-in hosted Krotri origins ALWAYS pin keyring mode ON locally so an unauthenticated
+ * server config response can never downgrade them.
+ */
+object KeyringOriginPolicy {
+    const val PROD_NOTES_ORIGIN = "https://notes.krotri.app"
+    const val PROD_ISSUER_ORIGIN = "https://id.krotri.app"
+    const val STAGING_NOTES_ORIGIN = "https://notes.staging.krotri.app"
+    const val STAGING_ISSUER_ORIGIN = "https://id.staging.krotri.app"
+    const val DEMO_NOTES_ORIGIN = "https://notes.demo.krotri.app"
+    const val DEFAULT_CLIENT_ID = "kynotes"
+
+    // Mirrors android.content.pm.verify.domain.DomainVerificationUserState constants for pure JVM tests.
+    const val DOMAIN_STATE_NONE = 0
+    const val DOMAIN_STATE_SELECTED = 1
+    const val DOMAIN_STATE_VERIFIED = 2
+
+    /**
+     * The one canonical origin form, used for every origin comparison and key: `scheme://host[:port]`
+     * with the scheme lowercased, the host in [PairUri.canonicalHost] form (so `notes.krotri.app.`
+     * is `notes.krotri.app`), a default port (443 for https, 80 for http) dropped, and any path or
+     * trailing slash removed. Unparsable input falls back to a trimmed, lowercased string, which
+     * matches no real origin and is never connectable.
+     */
+    fun normalizeOrigin(origin: String): String {
+        val trimmed = origin.trim()
+        val uri = runCatching { URI(trimmed) }.getOrNull()
+        val scheme = uri?.scheme?.lowercase()
+        val (host, rawPort) = uri?.let(PairUri::hostPort) ?: (null to -1)
+        if (scheme == null || host == null) return trimmed.trimEnd('/').lowercase()
+        val port = when {
+            rawPort == -1 || (scheme == "https" && rawPort == 443) || (scheme == "http" && rawPort == 80) -> ""
+            else -> ":$rawPort"
+        }
+        return "$scheme://$host$port"
+    }
+
+    /** By canonical host, whatever the scheme, port or path: origins and browser URLs alike. */
+    fun isProductionOriginBlockedInStaging(origin: String, stagingEnabled: Boolean): Boolean {
+        if (!stagingEnabled) return false
+        val host = hostOf(origin) ?: return false
+        return host == hostOf(PROD_NOTES_ORIGIN) || host == hostOf(PROD_ISSUER_ORIGIN)
+    }
+
+    /**
+     * A server-supplied URL this build may open in a browser: HTTPS, rebuilt around its canonical
+     * host, and never a denied origin. Null otherwise.
+     */
+    fun browserUrlFor(url: String, stagingEnabled: Boolean): String? =
+        PairUri.parseSafeBrowserUrl(url)?.takeUnless { isProductionOriginBlockedInStaging(it, stagingEnabled) }
+
+    fun isPinnedHostedOrigin(origin: String, stagingEnabled: Boolean = false): Boolean {
+        val norm = normalizeOrigin(origin)
+        return if (stagingEnabled) norm == STAGING_NOTES_ORIGIN else norm == PROD_NOTES_ORIGIN
+    }
+
+    /** The one host this build's manifest receives the keyring App Link callback on. */
+    fun callbackHost(stagingEnabled: Boolean): String? =
+        hostOf(if (stagingEnabled) STAGING_NOTES_ORIGIN else PROD_NOTES_ORIGIN)
+
+    fun pinnedIssuerForOrigin(origin: String, stagingEnabled: Boolean = false): String? {
+        val norm = normalizeOrigin(origin)
+        return if (stagingEnabled) {
+            if (norm == STAGING_NOTES_ORIGIN) STAGING_ISSUER_ORIGIN else null
+        } else {
+            if (norm == PROD_NOTES_ORIGIN) PROD_ISSUER_ORIGIN else null
+        }
+    }
+
+    fun shouldUseKeyring(
+        origin: String,
+        ssoConfig: SsoConfig?,
+        stagingEnabled: Boolean = false,
+    ): Boolean = shouldUseKeyringFor(origin, ssoConfig?.toAdvert(), stagingEnabled)
+
+    fun shouldUseKeyringFor(
+        origin: String,
+        advert: KeyringAdvert?,
+        stagingEnabled: Boolean = false,
+    ): Boolean {
+        if (isProductionOriginBlockedInStaging(origin, stagingEnabled)) return false
+        if (isPinnedHostedOrigin(origin, stagingEnabled)) return true
+        if (advert == null) return false
+        if (isProductionOriginBlockedInStaging(advert.issuer, stagingEnabled)) return false
+        return advert.hostedMode && advert.issuer.isNotBlank() && advert.clientId.isNotBlank()
+    }
+
+    fun expectedIssuer(
+        origin: String,
+        ssoConfig: SsoConfig?,
+        stagingEnabled: Boolean = false,
+    ): String? = expectedIssuerFor(origin, ssoConfig?.toAdvert(), stagingEnabled)
+
+    fun expectedIssuerFor(
+        origin: String,
+        advert: KeyringAdvert?,
+        stagingEnabled: Boolean = false,
+    ): String? {
+        if (isProductionOriginBlockedInStaging(origin, stagingEnabled)) return null
+        val issuer = pinnedIssuerForOrigin(origin, stagingEnabled)
+            ?: advert?.issuer?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+            ?: return null
+        if (isProductionOriginBlockedInStaging(issuer, stagingEnabled)) return null
+        return issuer
+    }
+
+    fun expectedClientId(ssoConfig: SsoConfig?): String = expectedClientIdFor(ssoConfig?.toAdvert())
+
+    fun expectedClientIdFor(advert: KeyringAdvert?): String =
+        advert?.clientId?.takeIf { it.isNotBlank() } ?: DEFAULT_CLIENT_ID
+
+    fun hostOf(origin: String): String? = try {
+        PairUri.hostPort(URI(origin.trim()))?.first
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * Evaluates the Android `DomainVerificationUserState` for [host] (spec §2.3 step 1).
+     * Requires BOTH `DOMAIN_STATE_VERIFIED` (`2`) AND `isLinkHandlingAllowed == true`.
+     */
+    fun evaluateAppLinkPreflight(
+        domainState: Int?,
+        isLinkHandlingAllowed: Boolean,
+        host: String,
+        packageName: String,
+    ): AppLinkPreflightResult {
+        if (domainState != DOMAIN_STATE_VERIFIED) {
+            return AppLinkPreflightResult.UnverifiedBuild(host)
+        }
+        if (!isLinkHandlingAllowed) {
+            return AppLinkPreflightResult.LinkHandlingDisabled(host, packageName)
+        }
+        return AppLinkPreflightResult.Verified
+    }
+}
+
+/** Maps `GET /api/v1/auth/sso-config` to the lifecycle's server-neutral advert. */
+fun SsoConfig.toAdvert(): KeyringAdvert = KeyringAdvert(
+    hostedMode = hosted && enabled,
+    issuer = issuerUrl.trim(),
+    clientId = clientId.trim(),
+)

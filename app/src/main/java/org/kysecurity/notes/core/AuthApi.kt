@@ -6,6 +6,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONException
 import org.json.JSONObject
+import org.kysecurity.notes.core.keyring.KeyringBinding
+import org.kysecurity.notes.core.keyring.KeyringProtocol
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -22,6 +24,8 @@ data class SsoConfig(
     val enabled: Boolean,
     val issuerUrl: String,
     val providerName: String,
+    val clientId: String = "",
+    val hosted: Boolean = false,
 )
 
 data class LoginParams(
@@ -75,6 +79,63 @@ data class PairedDeviceResult(
     val fingerprint: String,
 )
 
+data class NativeKeyringStartResponse(
+    val authorizeUrl: String,
+    val state: String,
+)
+
+data class NativeKeyringExchangeResponse(
+    val deviceId: String,
+    val deviceSecret: String,
+    val userId: String,
+    val orgId: String,
+    val handoffExpected: Boolean,
+)
+
+enum class SessionCheckStatus {
+    VALID,
+    REVOKED,
+    EXPIRED,
+    UNAUTHENTICATED,
+    TRANSIENT_ERROR,
+}
+
+/**
+ * Encodes/decodes `(deviceId, deviceSecret)` as an opaque token string for the app-neutral
+ * keyring lifecycle (`SessionIdentity(origin, token)`). Never logged.
+ */
+object DeviceCredentialToken {
+    private const val SEP = '\u0000'
+
+    fun encode(deviceId: String, deviceSecret: String): String =
+        if (deviceId.isEmpty() || deviceSecret.isEmpty()) "" else "$deviceId$SEP$deviceSecret"
+
+    fun decode(token: String): Pair<String, String>? {
+        val idx = token.indexOf(SEP)
+        if (idx <= 0 || idx >= token.length - 1) return null
+        val id = token.substring(0, idx)
+        val secret = token.substring(idx + 1)
+        if (id.isEmpty() || secret.isEmpty() || SEP in secret) return null
+        return id to secret
+    }
+}
+
+/**
+ * Event emitted by [AuthApi] whenever a device-authenticated HTTP call receives a `401` or `403`
+ * response (excluding `403 legacy_key`, `403 reauthentication_required`, and `401/403 step_up_required`).
+ * Observed centrally by `SignInController` / `KeyringLifecycle` to enforce spec §4 three-tier fail-closed handling.
+ */
+data class AuthenticatedRejection(
+    val origin: String,
+    val credentialToken: String,
+    val statusCode: Int,
+    val errorCode: String?,
+    val path: String,
+)
+
+/** A server this build may never contact, such as production from a staging build. */
+class DeniedOriginException : SecurityException("This build can't sign in to that server.")
+
 class ApiException(
     val status: Int,
     val code: String?,
@@ -82,9 +143,9 @@ class ApiException(
 ) : IOException(message)
 
 /**
- * Pure-JVM HTTP client for KyNotes-server authentication and device pairing endpoints.
+ * Pure-JVM HTTP client for KyNotes-server authentication, native keyring handoff, and device pairing endpoints.
  *
- * Every network connection passes through [open] with redirects disabled (`instanceFollowRedirects = false`)
+ * Every network connection passes through [sendRaw] with redirects disabled (`followRedirects = false`)
  * and HTTPS protected by [tls]. All server responses are treated as untrusted input with bounded reads.
  */
 class AuthApi(
@@ -92,7 +153,36 @@ class AuthApi(
     private val allowLoopbackHttp: Boolean = false,
     private val connectTimeoutMs: Int = 15_000,
     private val readTimeoutMs: Int = 20_000,
+    /** Checked before every request and every sign-in URL: a denied origin is never contacted. */
+    private val deniesOrigin: (String) -> Boolean = { false },
 ) {
+    /** Centralized observer invoked on device-authenticated `401`/`403` responses across all callers. */
+    @Volatile
+    var onAuthenticatedRejection: ((AuthenticatedRejection) -> Unit)? = null
+
+    fun notifyAuthenticatedRejection(
+        origin: String,
+        credentialToken: String,
+        statusCode: Int,
+        errorCode: String?,
+        path: String = "",
+    ) {
+        if (credentialToken.isEmpty()) return
+        if (statusCode != 401 && statusCode != 403) return
+        if (statusCode == 403 && (errorCode == "reauthentication_required" || errorCode == "legacy_key")) return
+        if ((statusCode == 401 || statusCode == 403) && errorCode == "step_up_required") return
+        val normalizedOrigin = PairUri.parseOrigin(origin, allowLoopbackHttp) ?: origin.trim().trimEnd('/')
+        onAuthenticatedRejection?.invoke(
+            AuthenticatedRejection(
+                origin = normalizedOrigin,
+                credentialToken = credentialToken,
+                statusCode = statusCode,
+                errorCode = errorCode,
+                path = path,
+            ),
+        )
+    }
+
     fun ssoConfig(rawOrigin: String, pin: String? = null): SsoConfig {
         val origin = requireOrigin(rawOrigin)
         val res = send(origin, "GET", "/api/v1/auth/sso-config", pin = pin)
@@ -102,6 +192,8 @@ class AuthApi(
             enabled = json.optBoolean("enabled", false),
             issuerUrl = json.optString("issuerUrl", ""),
             providerName = json.optString("providerName", ""),
+            clientId = json.optString("clientId", ""),
+            hosted = json.optBoolean("hosted", false),
         )
     }
 
@@ -111,7 +203,8 @@ class AuthApi(
         val res = send(origin, "POST", "/api/v1/auth/sign-in-route", body = payload, pin = pin)
         if (res.status == 404) {
             // Multi-tenant hosted cells gate sign-in-route as single-mode-only; check SSO config instead.
-            return if (ssoConfig(origin, pin).enabled) SignInRouteKind.SSO else SignInRouteKind.PASSWORD
+            val cfg = ssoConfig(origin, pin)
+            return if (cfg.enabled || cfg.hosted) SignInRouteKind.SSO else SignInRouteKind.PASSWORD
         }
         if (res.status !in 200..299) throw toApiException(res)
         return when (parseJson(res.body).optString("kind")) {
@@ -227,6 +320,240 @@ class AuthApi(
             deviceSecret = deviceSecret,
             fingerprint = fingerprint,
         )
+    }
+
+    /**
+     * Wave 3 native keyring start (`POST /api/v1/auth/native/oidc/start`, spec §2.3 step 3).
+     * Never uses GET so `keyring_pk` never reaches an access log.
+     * Strict JSON schema matching `kynotes-server` (`DisallowUnknownFields`).
+     */
+    fun startNativeKeyringSignIn(
+        rawOrigin: String,
+        keyringPk: String,
+        codeChallenge: String,
+        pin: String? = null,
+    ): NativeKeyringStartResponse {
+        val origin = requireOrigin(rawOrigin)
+        require(keyringPk.length == KeyringProtocol.XWING_PK_B64_LEN) { "Invalid X-Wing public key." }
+        require(codeChallenge.isNotBlank()) { "Missing PKCE code_challenge." }
+        val payload = JSONObject()
+            .put("keyring_pk", keyringPk)
+            .put("code_challenge", codeChallenge)
+            .put("code_challenge_method", "S256")
+            .toString()
+        val res = send(origin, "POST", "/api/v1/auth/native/oidc/start", body = payload, pin = pin)
+        if (res.status == 429) {
+            throw ApiException(429, "rate_limited", "Too many sign-in attempts. Wait a minute and try again.")
+        }
+        if (res.status !in 200..299) throw toApiException(res)
+        val json = parseJson(res.body)
+        val authorizeUrl = json.optString("authorize_url", "")
+        val state = json.optString("state", "")
+        if (authorizeUrl.isBlank() || state.isBlank()) {
+            throw ApiException(502, "invalid_response", "Incomplete native sign-in start response")
+        }
+        if (deniesOrigin(authorizeUrl)) throw DeniedOriginException()
+        return NativeKeyringStartResponse(authorizeUrl = authorizeUrl, state = state)
+    }
+
+    /**
+     * Wave 3 native keyring code exchange (`POST /api/v1/auth/native/oidc/exchange`, spec §2.3 step 7).
+     * Never transmits `#kh=` to the app server.
+     */
+    fun exchangeNativeKeyringCode(
+        rawOrigin: String,
+        code: String,
+        state: String,
+        codeVerifier: String,
+        keyringPk: String,
+        devicePublicKeyBase64: String,
+        labelCiphertextBase64: String = "",
+        pin: String? = null,
+    ): NativeKeyringExchangeResponse {
+        val origin = requireOrigin(rawOrigin)
+        val payload = JSONObject()
+            .put("code", code)
+            .put("state", state)
+            .put("code_verifier", codeVerifier)
+            .put("keyring_pk", keyringPk)
+            .put("device_public_key", devicePublicKeyBase64)
+            .put("label_ciphertext", labelCiphertextBase64)
+            .toString()
+        val res = send(origin, "POST", "/api/v1/auth/native/oidc/exchange", body = payload, pin = pin)
+        if (res.status !in 200..299) throw toApiException(res)
+        val json = parseJson(res.body)
+        val deviceId = json.optString("device_id", "")
+        val deviceSecret = json.optString("device_secret", "")
+        val userId = json.optString("user_id", "")
+        val orgId = json.optString("org_id", "")
+        if (deviceId.isBlank() || deviceSecret.isBlank() || userId.isBlank() || orgId.isBlank()) {
+            throw ApiException(502, "invalid_response", "Incomplete native sign-in exchange response")
+        }
+        return NativeKeyringExchangeResponse(
+            deviceId = deviceId,
+            deviceSecret = deviceSecret,
+            userId = userId,
+            orgId = orgId,
+            handoffExpected = json.optBoolean("handoff_expected", false),
+        )
+    }
+
+    /**
+     * Claims the single-use 60-second keyring binding (`POST /api/v1/auth/sso/keyring-binding`,
+     * device-authenticated via `X-Kynotes-Device-Id`/`X-Kynotes-Device-Secret`, no CSRF).
+     * Returns `null` on `404` (expired or replayed).
+     */
+    fun claimKeyringBinding(
+        rawOrigin: String,
+        deviceId: String,
+        deviceSecret: String,
+        pin: String? = null,
+    ): KeyringBinding? {
+        val origin = requireOrigin(rawOrigin)
+        val headers = deviceAuthHeaders(deviceId, deviceSecret)
+        for (attempt in 0..2) {
+            val res = send(
+                origin = origin,
+                method = "POST",
+                path = "/api/v1/auth/sso/keyring-binding",
+                body = "{}",
+                headers = headers,
+                pin = pin,
+            )
+            if (res.status == 404) return null
+            if (res.status == 429 && attempt < 2) {
+                val waitSec = (res.headers["retry-after"]?.trim()?.toLongOrNull() ?: 1L).coerceIn(1L, 10L)
+                Thread.sleep(waitSec * 1000L)
+                continue
+            }
+            if (res.status !in 200..299) throw toApiException(res)
+            val json = parseJson(res.body)
+            return KeyringBinding(
+                handoffExpected = json.optBoolean("handoff_expected", false),
+                issuer = json.optString("issuer", ""),
+                orgId = json.optString("org_id", ""),
+                userId = json.optString("user_id", ""),
+                clientId = json.optString("client_id", ""),
+                redirectUri = json.optString("redirect_uri", ""),
+                code = json.optString("code", ""),
+                nonce = json.optString("nonce", ""),
+                keyringPk = json.optString("keyring_pk", ""),
+            )
+        }
+        throw ApiException(429, "rate_limited", "Too many keyring binding requests")
+    }
+
+    /**
+     * Fetches the user's `keyring/1` identity record authenticated by native device headers.
+     * Returns `null` on `404`; throws `ApiException(403, "legacy_key", ...)` for non-`keyring/1`.
+     */
+    fun myIdentityByDevice(
+        rawOrigin: String,
+        deviceId: String,
+        deviceSecret: String,
+        pin: String? = null,
+    ): ServerIdentityRecord? {
+        val origin = requireOrigin(rawOrigin)
+        val res = send(
+            origin = origin,
+            method = "GET",
+            path = "/api/v1/me/identity",
+            headers = deviceAuthHeaders(deviceId, deviceSecret),
+            pin = pin,
+        )
+        if (res.status == 404) return null
+        if (res.status !in 200..299) throw toApiException(res)
+        return parseIdentityRecord(parseJson(res.body))
+    }
+
+    /**
+     * Uploads the insert-only first `keyring/1` PQ identity using native device headers under the
+     * server's 60 s `sso_device_key_setup` allowance.
+     */
+    fun uploadKeyringIdentityByDevice(
+        rawOrigin: String,
+        deviceId: String,
+        deviceSecret: String,
+        publicKeyBase64: String,
+        wrappedPrivateKeyBase64: String,
+        pin: String? = null,
+    ): Pair<String, String> {
+        val origin = requireOrigin(rawOrigin)
+        val payload = JSONObject()
+            .put("publicKey", publicKeyBase64)
+            .put("wrapAlg", KeyringProtocol.WRAP_ALG_KEYRING_V1)
+            .put("wrappedPrivateKey", wrappedPrivateKeyBase64)
+            .toString()
+        val res = send(
+            origin = origin,
+            method = "PUT",
+            path = "/api/v1/me/identity",
+            body = payload,
+            headers = deviceAuthHeaders(deviceId, deviceSecret),
+            pin = pin,
+        )
+        if (res.status !in 200..299) throw toApiException(res)
+        val json = parseJson(res.body)
+        val identityDeviceId = json.optString("deviceId", "")
+        if (!Ids.isValid("dev", identityDeviceId)) {
+            throw ApiException(res.status, "invalid_response", "Server returned invalid identity device ID")
+        }
+        return identityDeviceId to json.optString("orgId", "")
+    }
+
+    /**
+     * Diagnostic device-credential check (`GET /api/v1/sync/pending`, `RequireDevice`) with
+     * `notifyRejection = false` so it never recurses into [onAuthenticatedRejection].
+     */
+    fun checkDeviceSessionStatus(
+        rawOrigin: String,
+        deviceId: String,
+        deviceSecret: String,
+        pin: String? = null,
+    ): SessionCheckStatus {
+        val origin = requireOrigin(rawOrigin)
+        return try {
+            val res = sendRaw(
+                rawOrigin = origin,
+                method = "GET",
+                path = "/api/v1/sync/pending",
+                headers = deviceAuthHeaders(deviceId, deviceSecret),
+                pin = pin,
+                notifyRejection = false,
+            )
+            when {
+                res.status in 200..299 -> SessionCheckStatus.VALID
+                res.status == 401 || res.status == 403 -> when (extractErrorCode(res.body)) {
+                    "device_revoked", "session_revoked" -> SessionCheckStatus.REVOKED
+                    "session_expired", "device_expired" -> SessionCheckStatus.EXPIRED
+                    else -> SessionCheckStatus.UNAUTHENTICATED
+                }
+                else -> SessionCheckStatus.TRANSIENT_ERROR
+            }
+        } catch (_: Exception) {
+            SessionCheckStatus.TRANSIENT_ERROR
+        }
+    }
+
+    /**
+     * Live check against `GET /api/v1/sync/pending` with `notifyRejection = true` so startup
+     * profile refreshes immediately detect revoked or expired native devices.
+     */
+    fun verifyDeviceSession(
+        rawOrigin: String,
+        deviceId: String,
+        deviceSecret: String,
+        pin: String? = null,
+    ) {
+        val origin = requireOrigin(rawOrigin)
+        val res = send(
+            origin = origin,
+            method = "GET",
+            path = "/api/v1/sync/pending",
+            headers = deviceAuthHeaders(deviceId, deviceSecret),
+            pin = pin,
+        )
+        if (res.status !in 200..299) throw toApiException(res)
     }
 
     /** Exchanges a store-reviewer code at the compiled-in demo review helper with no device credentials. */
@@ -421,9 +748,17 @@ class AuthApi(
         return "$origin/api/v1/auth/oidc/login?return_to=%2F$suffix"
     }
 
-    private fun requireOrigin(raw: String): String =
-        PairUri.parseOrigin(raw, allowLoopbackHttp)
+    private fun requireOrigin(raw: String): String {
+        val origin = PairUri.parseOrigin(raw, allowLoopbackHttp)
             ?: throw IllegalArgumentException("Server address must be a bare HTTPS origin")
+        if (deniesOrigin(origin)) throw DeniedOriginException()
+        return origin
+    }
+
+    private fun deviceAuthHeaders(deviceId: String, deviceSecret: String): Map<String, String> = mapOf(
+        HEADER_DEVICE_ID to deviceId,
+        HEADER_DEVICE_SECRET to deviceSecret,
+    )
 
     internal data class RawResponse(
         val status: Int,
@@ -445,8 +780,12 @@ class AuthApi(
         headers: Map<String, String> = emptyMap(),
         pin: String? = null,
         maxResponseBytes: Int = MAX_RESPONSE_BYTES,
+        notifyRejection: Boolean = true,
     ): RawResponse {
         val origin = requireOrigin(rawOrigin)
+        require(path.startsWith("/") && !path.startsWith("//") && "://" !in path) {
+            "API path must be relative to origin"
+        }
         val fullUrl = origin + path
         val uri = URI(fullUrl)
         val client = clientFor(uri, pin)
@@ -471,9 +810,24 @@ class AuthApi(
                 if (first != null) flatHeaders[name.lowercase()] = first
             }
             val cookies = parseSetCookieValues(response.headers.values("Set-Cookie"))
+            val bodyStr = String(bytes, StandardCharsets.UTF_8)
+            if (notifyRejection && (response.code == 401 || response.code == 403)) {
+                val devId = headers.entries.firstOrNull { it.key.equals(HEADER_DEVICE_ID, ignoreCase = true) }?.value.orEmpty()
+                val devSecret = headers.entries.firstOrNull { it.key.equals(HEADER_DEVICE_SECRET, ignoreCase = true) }?.value.orEmpty()
+                val credToken = DeviceCredentialToken.encode(devId, devSecret)
+                if (credToken.isNotEmpty()) {
+                    notifyAuthenticatedRejection(
+                        origin = origin,
+                        credentialToken = credToken,
+                        statusCode = response.code,
+                        errorCode = extractErrorCode(bodyStr),
+                        path = path.substringBefore('?'),
+                    )
+                }
+            }
             return RawResponse(
                 status = response.code,
-                body = String(bytes, StandardCharsets.UTF_8),
+                body = bodyStr,
                 bodyBytes = bytes,
                 headers = flatHeaders,
                 cookies = cookies,
@@ -499,7 +853,7 @@ class AuthApi(
 
     private fun clientFor(uri: URI, pin: String?): OkHttpClient {
         val scheme = uri.scheme.orEmpty().lowercase()
-        val host = uri.host.orEmpty().lowercase()
+        val host = PairUri.hostPort(uri)?.first ?: uri.host.orEmpty().lowercase()
         val key = "$scheme|$host|${pin.orEmpty()}"
         return clients.computeIfAbsent(key) {
             val builder = OkHttpClient.Builder()
@@ -541,14 +895,26 @@ class AuthApi(
         throw ApiException(502, "invalid_json", "Server returned malformed JSON")
     }
 
+    private fun extractErrorCode(body: String): String? = try {
+        val root = JSONObject(body)
+        val nested = root.optJSONObject("error")?.optString("code", "")?.ifBlank { null }
+        nested ?: root.optString("code", "").ifBlank { null }
+    } catch (_: JSONException) {
+        null
+    }
+
     private fun toApiException(res: RawResponse): ApiException {
-        val parsed = try {
-            JSONObject(res.body).optJSONObject("error")
+        val root = try {
+            JSONObject(res.body)
         } catch (_: JSONException) {
             null
         }
-        val code = parsed?.optString("code", "")?.ifBlank { null }
-        val message = parsed?.optString("message", "")?.ifBlank { null }
+        val nested = root?.optJSONObject("error")
+        val code = nested?.optString("code", "")?.ifBlank { null }
+            ?: root?.optString("code", "")?.ifBlank { null }
+        val message = nested?.optString("message", "")?.ifBlank { null }
+            ?: root?.optString("message", "")?.ifBlank { null }
+            ?: root?.optString("error", "")?.takeIf { nested == null && it.isNotBlank() }
             ?: "Server returned HTTP ${res.status}"
         return ApiException(status = res.status, code = code, message = message)
     }
@@ -570,6 +936,8 @@ class AuthApi(
     companion object {
         const val KEY_SCHEME = "shared-v2"
         const val HOSTED_ORIGIN = "https://notes.krotri.app"
+        const val HEADER_DEVICE_ID = "X-Kynotes-Device-Id"
+        const val HEADER_DEVICE_SECRET = "X-Kynotes-Device-Secret"
         private const val MAX_RESPONSE_BYTES = 1024 * 1024
     }
 }
