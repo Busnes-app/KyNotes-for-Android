@@ -3,22 +3,52 @@ package org.kysecurity.notes
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import org.kysecurity.notes.core.DemoColleagueKeys
+import org.kysecurity.notes.core.SsoConfig
+import org.kysecurity.notes.core.keyring.BrowserAllowList
+import org.kysecurity.notes.core.keyring.HostedKeyringAccessGate
+import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
+import org.kysecurity.notes.core.keyring.KeyringUiState
+import org.kysecurity.notes.core.keyring.SessionShellGate
+import org.kysecurity.notes.core.keyring.lifecycle.SignInRequest
+import org.kysecurity.notes.core.keyring.toAdvert
+import org.kysecurity.notes.keyring.AndroidAppLinkPreflight
+import org.kysecurity.notes.keyring.CustomTabsBrowserResolver
 import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.ui.AppShell
+import org.kysecurity.notes.ui.KeyringLockScreen
 import org.kysecurity.notes.ui.KyNotesTheme
 import org.kysecurity.notes.ui.LiveColleagueKeys
 import org.kysecurity.notes.ui.SettingsScreen
@@ -48,6 +78,7 @@ class MainActivity : ComponentActivity() {
         }
         var themeSelection by mutableStateOf(app.preferencesStore.themeSelection())
         var railOnRight by mutableStateOf(app.preferencesStore.railOnRight())
+        var requireDeviceLockForKeyring by mutableStateOf(app.preferencesStore.requireDeviceLockForKeyring())
         var showSettings by mutableStateOf(false)
 
         setContent {
@@ -60,9 +91,51 @@ class MainActivity : ComponentActivity() {
                 val signInBusy by app.signInController.busy.collectAsState()
                 val signInError by app.signInController.error.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
+                val restoredCheckFailed by app.signInController.restoredCheckFailed.collectAsState()
+                val keyringState by app.keyring.state.collectAsState()
+                val hasCachedSubkey by app.keyring.hasCachedSubkey.collectAsState()
+
+                LaunchedEffect(keyringState) {
+                    val stepUp = keyringState as? KeyringUiState.StepUpRequired ?: return@LaunchedEffect
+                    startKeyringSignIn(
+                        origin = stepUp.origin,
+                        ssoConfig = null,
+                        fresh = true,
+                        isRetry = true,
+                        pin = active?.pin,
+                    )
+                }
+
                 BackHandler(enabled = active != null && showSettings) {
                     showSettings = false
                 }
+
+                val toggleRequireDeviceLock: (Boolean) -> Unit = { required ->
+                    if (app.setRequireDeviceLockForKeyring(required)) {
+                        requireDeviceLockForKeyring = required
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.keyring_device_lock_unavailable),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+
+                val performSignOut: () -> Unit = {
+                    showSettings = false
+                    if (active?.hostedKeyring == true) {
+                        app.signInController.signOut()
+                    } else {
+                        app.clearDraftsOnSignOut()
+                        // Invalidate any in-flight workspace save/sync/draft write and serialize
+                        // disposable cache clearing under the workspace lock; preserve durable
+                        // TrustStore pins, steward approvals, and generation floors across sign-out.
+                        app.workspaceCoordinator.invalidateAndClear()
+                        app.signInController.signOut()
+                    }
+                }
+
                 when {
                     active == null -> SignInScreen(
                         authApi = app.authApi,
@@ -84,73 +157,280 @@ class MainActivity : ComponentActivity() {
                         onEnterDemo = {
                             app.signInController.enterDemo()
                         },
-                    )
-
-                    showSettings -> SettingsScreen(
-                        account = active,
-                        colleagueKeys = remember(active) {
-                            if (active.authMode == AuthMode.DEMO) {
-                                DemoColleagueKeys()
-                            } else {
-                                LiveColleagueKeys(active, app.notesClient, app.identityVault, app.trustStore, app.workspaceCoordinator)
+                        keyringState = keyringState,
+                        onStartKeyringSignIn = { origin, ssoCfg, fresh ->
+                            startKeyringSignIn(origin, ssoCfg, fresh)
+                        },
+                        onRetryKeyringSignIn = { origin, fresh ->
+                            startKeyringSignIn(origin, ssoConfig = null, fresh = fresh, isRetry = true)
+                        },
+                        onPickKeyringBrowser = { browser ->
+                            app.keyring.launchPickedBrowser(browser) { _, url ->
+                                CustomTabsBrowserResolver.launchCustomTab(this@MainActivity, url, browser)
                             }
                         },
-                        themeSelection = themeSelection,
-                        railOnRight = railOnRight,
-                        onSelectTheme = { next ->
-                            app.preferencesStore.setThemeSelection(next)
-                            themeSelection = next
-                        },
-                        onSelectRailOnRight = { onRight ->
-                            app.preferencesStore.setRailOnRight(onRight)
-                            railOnRight = onRight
-                        },
-                        onExitDemo = {
-                            app.clearDraftsOnSignOut()
-                            showSettings = false
-                            app.signInController.signOut()
-                        },
-                        onBack = { showSettings = false },
+                        onOpenAppLinkSettings = { pkg -> openAppLinkSettings(pkg) },
+                        onDismissKeyringState = { app.keyring.resetToIdle() },
                     )
 
-                    else -> AppShell(
-                        account = active,
-                        notesClient = app.notesClient,
-                        identityVault = app.identityVault,
-                        noteCache = app.noteCache,
-                        trustStore = app.trustStore,
-                        workspaceCoordinator = app.workspaceCoordinator,
-                        railOnRight = railOnRight,
-                        drafts = pageDrafts,
-                        draftPersistenceError = draftPersistenceError,
-                        onRestoreDrafts = { restored ->
-                            app.restorePersistedDrafts(active.origin, active.userId, restored)
-                        },
-                        onDraftChange = { epoch, key, draft ->
-                            app.updateDraft(active.origin, active.userId, epoch, key, draft)
-                        },
-                        onDraftSaved = { epoch, key, submitted, savedVersion ->
-                            app.afterDraftSaved(active.origin, active.userId, epoch, key, submitted, savedVersion)
-                        },
-                        onDraftDeleted = { epoch, key ->
-                            app.afterDraftDeleted(active.origin, active.userId, epoch, key)
-                        },
-                        onDraftsFlushed = { epoch, flushedVersions ->
-                            app.afterDraftsFlushed(active.origin, active.userId, epoch, flushedVersions)
-                        },
-                        onOpenSettings = { showSettings = true },
-                        onSignOut = {
-                            app.clearDraftsOnSignOut()
-                            // Invalidate any in-flight workspace save/sync/draft write and serialize
-                            // disposable cache clearing under the workspace lock; preserve durable
-                            // TrustStore pins, steward approvals, and generation floors across sign-out.
-                            app.workspaceCoordinator.invalidateAndClear()
-                            showSettings = false
-                            app.signInController.signOut()
-                        },
-                    )
+                    active.authMode == AuthMode.DEMO -> {
+                        if (showSettings) {
+                            SettingsScreen(
+                                account = active,
+                                colleagueKeys = remember { DemoColleagueKeys() },
+                                themeSelection = themeSelection,
+                                railOnRight = railOnRight,
+                                onSelectTheme = { next ->
+                                    app.preferencesStore.setThemeSelection(next)
+                                    themeSelection = next
+                                },
+                                onSelectRailOnRight = { onRight ->
+                                    app.preferencesStore.setRailOnRight(onRight)
+                                    railOnRight = onRight
+                                },
+                                onExitDemo = {
+                                    app.clearDraftsOnSignOut()
+                                    showSettings = false
+                                    app.signInController.signOut()
+                                },
+                                onBack = { showSettings = false },
+                            )
+                        } else {
+                            AppShell(
+                                account = active,
+                                notesClient = app.notesClient,
+                                loadIdentity = { null },
+                                noteCache = app.noteCache,
+                                trustStore = app.trustStore,
+                                workspaceCoordinator = app.workspaceCoordinator,
+                                railOnRight = railOnRight,
+                                drafts = pageDrafts,
+                                draftPersistenceError = draftPersistenceError,
+                                onRestoreDrafts = { restored ->
+                                    app.restorePersistedDrafts(active.origin, active.userId, restored)
+                                },
+                                onDraftChange = { epoch, key, draft ->
+                                    app.updateDraft(active.origin, active.userId, epoch, key, draft)
+                                },
+                                onDraftSaved = { epoch, key, submitted, savedVersion ->
+                                    app.afterDraftSaved(active.origin, active.userId, epoch, key, submitted, savedVersion)
+                                },
+                                onDraftDeleted = { epoch, key ->
+                                    app.afterDraftDeleted(active.origin, active.userId, epoch, key)
+                                },
+                                onDraftsFlushed = { epoch, flushedVersions ->
+                                    app.afterDraftsFlushed(active.origin, active.userId, epoch, flushedVersions)
+                                },
+                                onOpenSettings = { showSettings = true },
+                                onSignOut = performSignOut,
+                            )
+                        }
+                    }
+
+                    else -> {
+                        val shellGate = HostedKeyringAccessGate.evaluate(
+                            hostedKeyring = active.hostedKeyring,
+                            unverifiedBuild = active.keyringUnverifiedBuild,
+                            keyringState = keyringState,
+                        )
+                        if (active.hostedKeyring) {
+                            LaunchedEffect(
+                                active.origin,
+                                active.userId,
+                                active.deviceId,
+                                active.deviceSecret,
+                                active.keyringUnverifiedBuild,
+                            ) {
+                                if (app.keyring.state.value is KeyringUiState.Idle) app.keyring.unlock()
+                            }
+                        }
+
+                        if (shellGate != SessionShellGate.ALLOW_APP_SHELL) {
+                            if (showSettings) {
+                                SettingsScreen(
+                                    account = active,
+                                    colleagueKeys = null,
+                                    themeSelection = themeSelection,
+                                    railOnRight = railOnRight,
+                                    onSelectTheme = { next ->
+                                        app.preferencesStore.setThemeSelection(next)
+                                        themeSelection = next
+                                    },
+                                    onSelectRailOnRight = { onRight ->
+                                        app.preferencesStore.setRailOnRight(onRight)
+                                        railOnRight = onRight
+                                    },
+                                    keyringState = keyringState,
+                                    requireDeviceLockForKeyring = requireDeviceLockForKeyring,
+                                    onToggleRequireDeviceLockForKeyring = toggleRequireDeviceLock,
+                                    onUnlockKeyring = {
+                                        showSettings = false
+                                        val locked = keyringState as? KeyringUiState.Locked
+                                        if (locked?.requiresDeviceAuth == true && hasCachedSubkey) {
+                                            app.keyring.unlock()
+                                        } else {
+                                            startKeyringSignIn(
+                                                origin = active.origin,
+                                                ssoConfig = null,
+                                                fresh = false,
+                                                isRetry = true,
+                                                pin = active.pin,
+                                            )
+                                        }
+                                    },
+                                    onBack = { showSettings = false },
+                                )
+                            } else {
+                                KeyringLockScreen(
+                                    account = active,
+                                    gate = shellGate,
+                                    keyringState = keyringState,
+                                    hasCachedSubkey = hasCachedSubkey,
+                                    onUnlockWithDeviceLock = {
+                                        app.keyring.unlock()
+                                    },
+                                    onReauthenticate = { fresh ->
+                                        startKeyringSignIn(
+                                            origin = active.origin,
+                                            ssoConfig = null,
+                                            fresh = fresh,
+                                            isRetry = true,
+                                            pin = active.pin,
+                                        )
+                                    },
+                                    onPickBrowser = { browser ->
+                                        app.keyring.launchPickedBrowser(browser) { _, url ->
+                                            CustomTabsBrowserResolver.launchCustomTab(this@MainActivity, url, browser)
+                                        }
+                                    },
+                                    onOpenInstallUrl = { url -> openExternalHttps(url) },
+                                    onOpenAppLinkSettings = { pkg -> openAppLinkSettings(pkg) },
+                                    onOpenSettings = { showSettings = true },
+                                    onSignOut = performSignOut,
+                                )
+                            }
+                        } else if (!active.hostedKeyring && !active.keyringClassified) {
+                            Surface(modifier = Modifier.fillMaxSize()) {
+                                if (restoredCheckFailed) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(24.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.keyring_checking_server_body),
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = MaterialTheme.colorScheme.error,
+                                            textAlign = TextAlign.Center,
+                                        )
+                                        Button(onClick = { app.signInController.validateRestoredSession() }) {
+                                            Text(stringResource(R.string.keyring_try_again))
+                                        }
+                                        OutlinedButton(onClick = performSignOut) {
+                                            Text(stringResource(R.string.action_sign_out))
+                                        }
+                                    }
+                                } else {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        CircularProgressIndicator()
+                                    }
+                                }
+                            }
+                        } else if (showSettings) {
+                            SettingsScreen(
+                                account = active,
+                                colleagueKeys = remember(active) {
+                                    LiveColleagueKeys(
+                                        account = active,
+                                        notesClient = app.notesClient,
+                                        loadIdentity = { app.loadIdentityFor(active) },
+                                        trustStore = app.trustStore,
+                                        coordinator = app.workspaceCoordinator,
+                                    )
+                                },
+                                themeSelection = themeSelection,
+                                railOnRight = railOnRight,
+                                onSelectTheme = { next ->
+                                    app.preferencesStore.setThemeSelection(next)
+                                    themeSelection = next
+                                },
+                                onSelectRailOnRight = { onRight ->
+                                    app.preferencesStore.setRailOnRight(onRight)
+                                    railOnRight = onRight
+                                },
+                                keyringState = keyringState,
+                                requireDeviceLockForKeyring = requireDeviceLockForKeyring,
+                                onToggleRequireDeviceLockForKeyring = toggleRequireDeviceLock,
+                                onUnlockKeyring = {
+                                    showSettings = false
+                                    app.keyring.unlock()
+                                },
+                                onBack = { showSettings = false },
+                            )
+                        } else {
+                            AppShell(
+                                account = active,
+                                notesClient = app.notesClient,
+                                loadIdentity = { app.loadIdentityFor(active) },
+                                noteCache = app.noteCache,
+                                trustStore = app.trustStore,
+                                workspaceCoordinator = app.workspaceCoordinator,
+                                railOnRight = railOnRight,
+                                drafts = pageDrafts,
+                                draftPersistenceError = draftPersistenceError,
+                                onRestoreDrafts = { restored ->
+                                    app.restorePersistedDrafts(active.origin, active.userId, restored)
+                                },
+                                onDraftChange = { epoch, key, draft ->
+                                    app.updateDraft(active.origin, active.userId, epoch, key, draft)
+                                },
+                                onDraftSaved = { epoch, key, submitted, savedVersion ->
+                                    app.afterDraftSaved(active.origin, active.userId, epoch, key, submitted, savedVersion)
+                                },
+                                onDraftDeleted = { epoch, key ->
+                                    app.afterDraftDeleted(active.origin, active.userId, epoch, key)
+                                },
+                                onDraftsFlushed = { epoch, flushedVersions ->
+                                    app.afterDraftsFlushed(active.origin, active.userId, epoch, flushedVersions)
+                                },
+                                onOpenSettings = { showSettings = true },
+                                onSignOut = performSignOut,
+                            )
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        (application as? KyNotesApp)?.setActiveActivity(this)
+    }
+
+    override fun onStop() {
+        (application as? KyNotesApp)?.clearActiveActivity(this)
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val app = application as? KyNotesApp ?: return
+        app.keyring.onHostActivityResumed()
+        // Back from installing a browser: try the same sign-in again.
+        (app.keyring.state.value as? KeyringUiState.BrowserInstallRequired)?.let { waiting ->
+            startKeyringSignIn(
+                origin = waiting.origin,
+                ssoConfig = null,
+                fresh = waiting.fresh,
+                isRetry = true,
+                pin = app.signInController.account.value?.pin,
+            )
         }
     }
 
@@ -164,11 +444,52 @@ class MainActivity : ComponentActivity() {
         qrLauncher.launch(options)
     }
 
+    private fun deviceLabel(): String = listOf(Build.MANUFACTURER, Build.MODEL)
+        .filter { it.isNotBlank() }
+        .joinToString(" ")
+        .ifBlank { "Android" }
+
+    private fun startKeyringSignIn(
+        origin: String,
+        ssoConfig: SsoConfig?,
+        fresh: Boolean,
+        isRetry: Boolean = false,
+        pin: String? = null,
+    ): Boolean {
+        val app = application as KyNotesApp
+        val host = KeyringOriginPolicy.hostOf(origin) ?: return false
+        val preflight = AndroidAppLinkPreflight.check(this, host)
+        val selection = CustomTabsBrowserResolver.resolve(this)
+        return app.keyring.beginSignIn(
+            SignInRequest(
+                origin = origin,
+                advert = ssoConfig?.toAdvert(),
+                preflight = preflight,
+                browsers = selection,
+                deviceName = deviceLabel(),
+                pin = pin,
+                fresh = fresh,
+                isRetry = isRetry,
+                launcher = { pkg, url ->
+                    val allowed = BrowserAllowList.findByPackage(pkg)
+                    allowed != null && CustomTabsBrowserResolver.launchCustomTab(this, url, allowed)
+                },
+            ),
+        )
+    }
+
+    private fun openAppLinkSettings(targetPackageName: String) {
+        val intent = AndroidAppLinkPreflight.openByDefaultSettingsIntent(targetPackageName)
+        runCatching { startActivity(intent) }.onFailure {
+            Toast.makeText(this, getString(R.string.keyring_link_handling_disabled_title), Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun openExternalHttps(url: String): Boolean {
-        val parsed = Uri.parse(url)
-        if (!parsed.scheme.equals("https", ignoreCase = true)) return false
+        // Every browser launch: HTTPS, canonical host, never a denied origin.
+        val uri = Uri.parse(KeyringOriginPolicy.browserUrlFor(url, BuildConfig.IS_STAGING) ?: return false)
         return try {
-            startActivity(Intent(Intent.ACTION_VIEW, parsed))
+            startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
             true
         } catch (_: ActivityNotFoundException) {
             false
