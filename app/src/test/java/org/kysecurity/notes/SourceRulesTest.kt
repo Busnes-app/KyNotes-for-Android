@@ -147,4 +147,65 @@ class SourceRulesTest {
             assertTrue("$section must not include anything", !body.contains("<include"))
         }
     }
+
+    @Test
+    fun keyringLifecycleIsAppNeutralAndTheOnlyVaultCaller() {
+        val allowed = listOf("kotlin.", "kotlinx.coroutines.", "java.", "org.kysecurity.notes.core.keyring.")
+        val lifecycle = sources.filter { it.path.contains("core/keyring/lifecycle/") }
+        assertTrue(lifecycle.size >= 4)
+        val bad = lifecycle.flatMap { f ->
+            Regex("""^import ([\w.]+)""", RegexOption.MULTILINE).findAll(f.readText())
+                .map { it.groupValues[1] }
+                .filter { imp -> allowed.none { imp.startsWith(it) } }
+                .map { "${f.name}: $it" }
+                .toList()
+        }
+        assertEquals(emptyList<String>(), bad)
+
+        val builders = sources.filter { it.readText().contains("KeyringSubkeyStore(") }.map { it.name }.sorted()
+        assertEquals(listOf("KeyringSubkeyStore.kt", "KyNotesApp.kt"), builders)
+        assertTrue(File("src/main/java/org/kysecurity/notes/KyNotesApp.kt").readText().contains("val vault = KeyringSubkeyStore("))
+    }
+
+    @Test
+    fun minSdkIsPinnedAt31OrHigherAndKeyringAppLinkManifestGuardsHold() {
+        val gradle = File("build.gradle.kts").readText()
+        val minSdkMatch = Regex("""minSdk\s*=\s*(\d+)""").find(gradle)
+        assertTrue("minSdk must be declared in app/build.gradle.kts", minSdkMatch != null)
+        assertTrue("minSdk must be >= 31 for DomainVerificationManager", minSdkMatch!!.groupValues[1].toInt() >= 31)
+
+        val cbBlock = Regex(
+            """<activity[^>]*android:name="\.KeyringCallbackActivity"[^>]*>.*?</activity>""",
+            RegexOption.DOT_MATCHES_ALL,
+        ).find(manifest)?.value
+        assertTrue("KeyringCallbackActivity must be declared in AndroidManifest.xml", cbBlock != null)
+        for (required in listOf(
+            """android:exported="true"""",
+            """android:launchMode="singleTask"""",
+            """android:excludeFromRecents="true"""",
+            """android:noHistory="true"""",
+            """android:autoVerify="true"""",
+            """android:scheme="https"""",
+            """android:host="${'$'}{keyringCallbackHost}"""",
+            """android:path="/auth/android/callback"""",
+        )) {
+            assertTrue("KeyringCallbackActivity lacks $required", cbBlock!!.contains(required))
+        }
+        assertFalse(
+            "KeyringCallbackActivity must never accept a custom URL scheme",
+            Regex("""android:scheme="(?!https")""").containsMatchIn(cbBlock!!),
+        )
+        assertFalse(
+            "src/staging/AndroidManifest.xml must not exist (use keyringCallbackHost placeholder so staging never inherits prod host)",
+            File("src/staging/AndroidManifest.xml").exists(),
+        )
+        assertTrue(
+            "defaultConfig must bind keyringCallbackHost to notes.krotri.app",
+            gradle.contains("""manifestPlaceholders["keyringCallbackHost"] = "notes.krotri.app""""),
+        )
+        assertTrue(
+            "staging buildType must bind keyringCallbackHost to notes.staging.krotri.app",
+            gradle.contains("""manifestPlaceholders["keyringCallbackHost"] = "notes.staging.krotri.app""""),
+        )
+    }
 }
