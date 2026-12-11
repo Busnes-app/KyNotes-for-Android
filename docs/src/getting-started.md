@@ -9,7 +9,7 @@
 
 The `krotriPlay`, `krotriGithub`, and `krotriFdroid` variants target `https://notes.krotri.app` automatically and hide server address entry.
 
-1. **Sign in with Krotri Account:** opens the system browser against `https://id.krotri.app` for OIDC sign-in (never an embedded WebView).
+1. **Sign in with Krotri Account:** opens a verified Custom Tabs browser against `https://id.krotri.app` for native OIDC PKCE + X-Wing keyring handoff over verified HTTPS Android App Links (`https://notes.krotri.app/auth/android/callback`), unlocking your encrypted notebooks automatically without a separate password prompt. Never uses an embedded WebView.
 2. **Enter pairing code / Scan QR:** link a device from an existing signed-in session or enter a Krotri review code. See [Device pairing](pairing.md).
 3. **Try demo:** opens an offline, in-memory sample workspace (`DemoNotes`) with sample notebooks and sample colleagues (including Colleague keys and key-change flows). Demo mode writes nothing to network, disk, or Android Keystore. Exit it from **Settings → Account → Exit demo**.
 
