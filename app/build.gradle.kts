@@ -202,6 +202,7 @@ dependencies {
     implementation(libs.androidx.activity.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.appcompat)
+    implementation(libs.androidx.browser)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.material)
     implementation(platform(libs.androidx.compose.bom))
@@ -225,6 +226,7 @@ dependencies {
     testRuntimeOnly(libs.junit.vintage)
     testRuntimeOnly(libs.junit.launcher)
     testImplementation(libs.org.json)
+    testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.bouncycastle.bcpkix)
     // Lint runs from its own classpath, which the root buildscript floors do not reach.
     constraints { libs.bundles.build.tool.floors.get().forEach { add("androidLintTool", it) } }
