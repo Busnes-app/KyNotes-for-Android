@@ -594,6 +594,74 @@ class KeyringLockGateInstrumentedTest {
     }
 
     @Test
+    fun accountSwitchWipesPreviousStoresAndPreservesNewStagedIdentityToReady() = runBlocking {
+        // Start with a previous hosted account ("usr-previous") that has cached snapshots and identity cache.
+        val prevAccount = hostedAccount().copy(
+            userId = "usr-previous",
+            deviceId = "dev_previous_00000000000000",
+            deviceSecret = "sec-previous",
+            keyringSubject = "kyid-sub-previous",
+        )
+        val vault = KeyringSubkeyStore(app, requireDeviceLockProvider = { false })
+        vault.wipe()
+        identityGetStatus = 404
+        identityGetBody = """{"error":"not found"}"""
+        storedIdentityPub = null
+        storedIdentityEnv = null
+        // Use the real production hostedPort so wipeLocalStores(previous) + prepare(next) run for real.
+        installHarness(prevAccount, vault)
+        app.keyringIdentityCache.save(
+            testOrigin,
+            "usr-previous",
+            org.kysecurity.notes.core.ServerIdentityRecord(
+                deviceId = "dev_previous_00000000000000",
+                orgId = "org-1",
+                publicKeyBase64 = "cHJldg==",
+                wrapAlg = "keyring/1",
+                wrappedPrivateKeyBase64 = "ZW52",
+                recoveryId = null,
+            ),
+        )
+        assertNotNull(app.keyringIdentityCache.load(testOrigin, "usr-previous"))
+
+        // Re-authenticate as a different account ("usr-gate") through the native keyring flow.
+        val chrome = BrowserAllowList.findByPackage("com.android.chrome")!!
+        assertTrue(
+            app.keyring.beginSignIn(
+                SignInRequest(
+                    origin = testOrigin,
+                    advert = KeyringAdvert(hostedMode = true, issuer = testOrigin, clientId = "kynotes"),
+                    preflight = AppLinkPreflightResult.Verified,
+                    browsers = BrowserSelection.Direct(chrome),
+                    launcher = { _, _ -> true },
+                ),
+            ),
+        )
+        app.keyring.awaitState { it is KeyringUiState.AwaitingBrowser }
+
+        val subkey = ByteArray(32) { (0x66 + it).toByte() }
+        val (info, aad) = CanonicalTranscript.handoffTranscript(nativeBinding(), 1, "26142ca4-a93c-4dc3-b314-dad35b7fb82f")
+        val sealed = PqCrypto.xwingSeal(KeyringProtocol.decodeStrictBase64UrlNoPad(nativeKeyringPk)!!, info, aad, subkey)
+        val callback = "$testOrigin/auth/android/callback?code=gate-code-1&state=$nativeState" +
+            "#kh=${KeyringProtocol.encodeBase64UrlNoPad(sealed)}&kh_pk=xwing:1&kh_kv=1&kh_rv=26142ca4-a93c-4dc3-b314-dad35b7fb82f"
+        assertTrue(app.keyring.deliverCallback(callback).await())
+
+        val done = app.keyring.awaitState { it is KeyringUiState.Ready || it is KeyringUiState.Locked }
+        assertTrue("account switch must reach Ready (not fail in prepare); got $done", done is KeyringUiState.Ready)
+        assertNull("previous account identity cache must be wiped", app.keyringIdentityCache.load(testOrigin, "usr-previous"))
+        assertNotNull("incoming account identity cache must be stored", app.keyringIdentityCache.load(testOrigin, "usr-gate"))
+        val active = app.signInController.account.value
+        assertEquals("usr-gate", active?.userId)
+        assertTrue("incoming account HostedIdentity must be published at Ready", app.hasPublishedHostedIdentityForTest())
+        val held = app.loadIdentityFor(active!!)
+        assertNotNull("incoming account identity must be readable at Ready", held)
+        assertEquals("usr-gate", held!!.userId)
+        held.close()
+        assertEquals("account switch must not issue container/sync/attachment traffic", emptyList<String>(), forbiddenApiHits.toList())
+        vault.wipe()
+    }
+
+    @Test
     fun staleSavePromptCompletingAfterNewerSavePreservesNewerCache() = runBlocking {
         val km = app.getSystemService(KeyguardManager::class.java)
         assertFalse(

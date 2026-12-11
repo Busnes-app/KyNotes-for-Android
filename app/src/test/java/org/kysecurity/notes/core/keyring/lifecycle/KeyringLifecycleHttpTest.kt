@@ -197,13 +197,22 @@ class KeyringLifecycleHttpTest {
         clockMs = { nowMs },
     )
 
-    private fun request(advert: KeyringAdvert?, isRetry: Boolean = false) = SignInRequest(
+    private fun request(
+        advert: KeyringAdvert?,
+        isRetry: Boolean = false,
+        fresh: Boolean = false,
+        onLaunch: (String) -> Unit = {},
+    ) = SignInRequest(
         origin = origin,
         advert = advert,
         preflight = AppLinkPreflightResult.Verified,
         browsers = BrowserSelection.Direct(chrome),
+        fresh = fresh,
         isRetry = isRetry,
-        launcher = { _, _ -> true },
+        launcher = { _, url ->
+            onLaunch(url)
+            true
+        },
     )
 
     private suspend fun KeyringLifecycle.await(pred: (KeyringUiState) -> Boolean): KeyringUiState = withTimeout(5_000) {
@@ -251,5 +260,25 @@ class KeyringLifecycleHttpTest {
         val awaiting = lc.await { it is KeyringUiState.AwaitingBrowser } as KeyringUiState.AwaitingBrowser
         assertEquals(origin, awaiting.origin)
         assertEquals(1, startCount.get())
+    }
+
+    @Test
+    fun freshStepUpAppendsPromptLoginWhileKeepingStrictStartJson() = runBlocking {
+        val launchedUrls = mutableListOf<String>()
+        val lc = lifecycle()
+
+        assertTrue(lc.beginSignIn(request(hostedSsoConfig().toAdvert(), fresh = false) { launchedUrls += it }))
+        lc.await { it is KeyringUiState.AwaitingBrowser }
+        assertFalse("normal start must not send unknown JSON fields", lastStartHadUnknownField)
+        assertFalse("normal sign-in must not force prompt=login", launchedUrls.last().contains("prompt=login"))
+
+        lc.onHostActivityResumed()
+        lc.await { it is KeyringUiState.NoCallback }
+
+        assertTrue(lc.beginSignIn(request(hostedSsoConfig().toAdvert(), fresh = true, isRetry = true) { launchedUrls += it }))
+        val awaitingFresh = lc.await { it is KeyringUiState.AwaitingBrowser } as KeyringUiState.AwaitingBrowser
+        assertFalse("fresh start must still omit unknown JSON fields", lastStartHadUnknownField)
+        assertTrue("fresh step-up retry must append prompt=login to authorize URL", launchedUrls.last().contains("&prompt=login"))
+        assertTrue(awaitingFresh.fresh)
     }
 }
