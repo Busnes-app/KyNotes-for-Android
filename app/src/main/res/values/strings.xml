@@ -2,7 +2,7 @@
 <!-- brand_name, app_name and operator_line are generated per flavor in app/build.gradle.kts. -->
 <resources>
     <string name="signin_tagline">End-to-end encrypted notebooks that sync privately across your devices.</string>
-    <string name="signin_hosted_hint">Sign in to %1$s with your %2$s in your browser, then pair this device from Settings → Phones &amp; apps on the web.</string>
+    <string name="signin_hosted_hint">Sign in to %1$s with your %2$s to unlock your encrypted notebooks.</string>
     <string name="signin_with_account">Sign in with %1$s</string>
     <string name="signin_enter_pair_link">Enter pairing code</string>
     <string name="signin_try_demo">Try demo</string>
@@ -113,4 +113,31 @@
     <string name="editor_local_recovery_notice">Saved on this device only because the server rejected the edit. Select and copy what you need, then dismiss it.</string>
     <string name="notes_local_recovery_readonly">Saved on device only · read-only</string>
     <string name="notes_dismiss_recovered">Dismiss recovered note</string>
+    <string name="settings_encryption">Encryption</string>
+    <string name="keyring_ready_summary">Protected by your %1$s keyring on this device.</string>
+    <string name="keyring_no_callback_title">Sign-in didn\'t finish</string>
+    <string name="keyring_no_callback_body">No sign-in confirmation returned from the browser. Tap Try again to restart.</string>
+    <string name="keyring_try_again">Try again</string>
+    <string name="keyring_link_handling_disabled_title">Open supported links is turned off</string>
+    <string name="keyring_link_handling_disabled_body">Enable \"Open supported links\" for %1$s in Android app settings so %2$s can return sign-in securely, then tap Try again.</string>
+    <string name="keyring_open_link_settings">Open app link settings</string>
+    <string name="keyring_unverified_build_title">Automatic key unlock unavailable</string>
+    <string name="keyring_unverified_build_body">Automatic encryption-key unlock is unavailable because this build\'s signature is not verified for %1$s. Install an official %2$s build from Google Play, GitHub Releases, or the official F-Droid repository to unlock your encrypted data.</string>
+    <string name="keyring_unverified_continue_qr">Continue with device pairing instead</string>
+    <string name="keyring_browser_picker_title">Choose a supported browser</string>
+    <string name="keyring_browser_picker_body">Sign-in opens in a verified browser so your encryption key stays protected.</string>
+    <string name="keyring_browser_install_title">Supported browser required</string>
+    <string name="keyring_browser_install_body">Install one of the verified browsers below to sign in and unlock your encryption keys.</string>
+    <string name="keyring_browser_install_action">Install %1$s</string>
+    <string name="keyring_unlock_button">Unlock encryption keys with %1$s</string>
+    <string name="keyring_unlock_device_button">Unlock with device lock</string>
+    <string name="keyring_unlocking_title">Unlocking encryption keys…</string>
+    <string name="keyring_unlocking_body">Verifying your device keyring before opening encrypted notebooks.</string>
+    <string name="keyring_require_lock_title">Require device lock for encryption key</string>
+    <string name="keyring_require_lock_summary">Prompt for device screen lock or biometrics when unlocking cached encryption keys.</string>
+    <string name="keyring_device_lock_prompt_title">Unlock encryption keys</string>
+    <string name="keyring_device_lock_prompt_subtitle">Confirm your screen lock or biometrics to access your encryption key.</string>
+    <string name="keyring_device_lock_unavailable">Set a device PIN, pattern, password, or biometric lock in Android settings first.</string>
+    <string name="keyring_locked_title">Encryption keys locked</string>
+    <string name="keyring_checking_server_body">Checking whether this server needs keyring sign-in. Try again.</string>
 </resources>

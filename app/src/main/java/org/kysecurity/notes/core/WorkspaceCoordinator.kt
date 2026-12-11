@@ -70,6 +70,12 @@ class WorkspaceCoordinator(
     }
 
     /**
+     * Invalidates all outstanding workspace operations immediately without wiping local caches
+     * or offline drafts (used when a hosted session leaves Ready on Tier 2/3 or D1 policy change).
+     */
+    fun invalidate(): Long = epoch.incrementAndGet()
+
+    /**
      * Invalidates all outstanding workspace operations immediately and schedules serialized
      * cache and draft clearing after any currently executing critical sections complete.
      */

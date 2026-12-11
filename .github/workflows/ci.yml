@@ -46,6 +46,8 @@ jobs:
           checkExportedComponentsKrotriFdroidDebug checkExportedComponentsKyFdroidDebug
           checkExportedComponentsKrotriPlayRelease checkExportedComponentsKrotriGithubRelease
           checkExportedComponentsKrotriFdroidRelease checkExportedComponentsKyFdroidRelease
+          checkExportedComponentsKrotriPlayStaging checkExportedComponentsKrotriGithubStaging
+          checkExportedComponentsKrotriFdroidStaging checkExportedComponentsKyFdroidStaging
       - name: dependency verification metadata is unchanged
         run: git diff --exit-code -- gradle/verification-metadata.xml
       - name: unit test report
@@ -70,10 +72,16 @@ jobs:
         with:
           repository: Busnes-app/ky-primitives
           path: _ky-primitives
-          sparse-checkout: kt/testdata
+          sparse-checkout: |
+            kt/testdata
+            keyringhandoff/testdata
+            xwing/testdata
           persist-credentials: false
-      - name: copy equals ky-primitives kt/testdata/safety-number.json
-        run: cmp app/src/test/resources/kt/safety-number.json _ky-primitives/kt/testdata/safety-number.json
+      - name: copy equals ky-primitives safety-number and keyring vectors
+        run: |
+          cmp app/src/test/resources/kt/safety-number.json _ky-primitives/kt/testdata/safety-number.json
+          cmp app/src/test/resources/keyring/keyringhandoff-vectors.json _ky-primitives/keyringhandoff/testdata/vectors.json
+          cmp app/src/test/resources/keyring/xwing-vectors.json _ky-primitives/xwing/testdata/vectors.json
 
   fuzz:
     name: fuzz PairUri.parse
@@ -173,7 +181,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Busnes-app/KyNotes-server
-          ref: b47749fa16fb8e72cf3bc02de1d3bb7729b5da1d
+          ref: dabe6f65cada3140066dda1810b0cb404f32c1fe
           path: _kynotes-server
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -205,4 +213,73 @@ jobs:
           report=app/build/test-results/testKrotriPlayDebugUnitTest/TEST-org.kysecurity.notes.core.RealServerTest.xml
           grep -q 'skipped="0"' "$report"
           ! grep -q 'tests="0"' "$report"
+
+  keyring-device-tests:
+    name: keyring instrumented device tests
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PUSH_RELAY_URL: ''
+      APNS_RELAY_URL: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+      - name: tune Gradle memory and parallelism for CI
+        run: mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}" && printf 'org.gradle.parallel=true\norg.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8\nsystemProp.org.gradle.internal.repository.max.tentatives=6\nsystemProp.org.gradle.internal.repository.initial.backoff=2000\n' > "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
+      - name: enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: run keyring lock-gate and Keystore device tests
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: ./scripts/run-keyring-device-tests.sh
+      - name: verify keyring device tests ran with zero failures or skips
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          reports = sorted(Path('app/build/outputs/androidTest-results').rglob('TEST-*.xml'))
+          assert reports, 'No androidTest XML reports found'
+          seen = {}
+          for report in reports:
+              root = ET.parse(report).getroot()
+              for tc in root.findall('.//testcase'):
+                  cls = tc.attrib.get('classname', '')
+                  name = tc.attrib.get('name', '')
+                  assert tc.find('failure') is None, f'Test failed: {cls}.{name}'
+                  assert tc.find('error') is None, f'Test errored: {cls}.{name}'
+                  assert tc.find('skipped') is None, f'Test skipped: {cls}.{name}'
+                  seen.setdefault(cls, set()).add(name)
+          gate = seen.get('org.kysecurity.notes.KeyringLockGateInstrumentedTest', set())
+          proof = seen.get('org.kysecurity.notes.KeyringDeviceProofTest', set())
+          assert len(gate) >= 8, f'Expected >=8 KeyringLockGateInstrumentedTest cases, got {sorted(gate)}'
+          assert len(proof) >= 6, f'Expected >=6 KeyringDeviceProofTest cases, got {sorted(proof)}'
+          print(f'Verified {len(gate)} KeyringLockGateInstrumentedTest and {len(proof)} KeyringDeviceProofTest cases passed.')
+          PY
+      - name: dependency verification metadata is unchanged
+        run: git diff --exit-code -- gradle/verification-metadata.xml
+      - name: keyring device test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: keyring-device-test-results
+          path: app/build/outputs/androidTest-results/
+          if-no-files-found: ignore
 

@@ -95,7 +95,7 @@ import org.kysecurity.notes.storage.CachedWorkspace
 import org.kysecurity.notes.storage.DocumentUriGuard
 import org.kysecurity.notes.storage.DraftsLoadResult
 import org.kysecurity.notes.storage.EncryptedNoteCache
-import org.kysecurity.notes.storage.IdentityVault
+import org.kysecurity.notes.storage.HeldIdentity
 import org.kysecurity.notes.storage.StoredAccount
 import org.kysecurity.notes.storage.TrustStore
 
@@ -121,7 +121,7 @@ private data class SyncOutcome(
 fun AppShell(
     account: StoredAccount,
     notesClient: NotesClient,
-    identityVault: IdentityVault,
+    loadIdentity: () -> HeldIdentity?,
     noteCache: EncryptedNoteCache,
     trustStore: TrustStore,
     workspaceCoordinator: WorkspaceCoordinator = remember(noteCache) {
@@ -205,7 +205,7 @@ fun AppShell(
 
     fun <T> withEngine(cached: CachedWorkspace?, block: (NotesSyncEngine) -> T): T? {
         if (account.userId.isBlank()) return null
-        val held = identityVault.load(account.userId) ?: return null
+        val held = loadIdentity() ?: return null
         return held.use { identity ->
             val durableTrust = trustStore.load(account.origin, account.userId)
             NotesSyncEngine(
@@ -625,7 +625,7 @@ fun AppShell(
             onTrust = {
                 dismiss()
                 scope.launch {
-                    val keys = LiveColleagueKeys(account, notesClient, identityVault, trustStore, workspaceCoordinator)
+                    val keys = LiveColleagueKeys(account, notesClient, loadIdentity, trustStore, workspaceCoordinator)
                     if (runCatching { keys.trustNewKey(row) }.getOrDefault(false)) triggerSync() else syncStatus = notSaved
                 }
             },
