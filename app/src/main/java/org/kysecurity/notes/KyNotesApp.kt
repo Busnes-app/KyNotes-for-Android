@@ -1,6 +1,7 @@
 package org.kysecurity.notes
 
 import android.app.Application
+import androidx.activity.ComponentActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -11,26 +12,78 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.kysecurity.notes.core.AuthApi
+import org.kysecurity.notes.core.AuthenticatedRejection
 import org.kysecurity.notes.core.DraftKey
+import org.kysecurity.notes.core.IdentityKeyPair
 import org.kysecurity.notes.core.NotesClient
 import org.kysecurity.notes.core.PageDraft
 import org.kysecurity.notes.core.PageDrafts
 import org.kysecurity.notes.core.WorkspaceCoordinator
+import org.kysecurity.notes.core.keyring.AppLinkPreflightResult
+import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
+import org.kysecurity.notes.core.keyring.KeyringSubkeyScope
+import org.kysecurity.notes.core.keyring.lifecycle.HostedAppPort
+import org.kysecurity.notes.core.keyring.lifecycle.HostedSession
+import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
+import org.kysecurity.notes.core.keyring.lifecycle.KeyringProfile
+import org.kysecurity.notes.core.keyring.lifecycle.PublishedEngine
+import org.kysecurity.notes.core.keyring.lifecycle.SessionIdentity
+import org.kysecurity.notes.core.keyring.lifecycle.SubkeyVault
+import org.kysecurity.notes.core.keyring.lifecycle.VerifyOutcome
+import org.kysecurity.notes.core.keyring.lifecycle.WriteFence
+import org.kysecurity.notes.keyring.AndroidAppLinkPreflight
+import org.kysecurity.notes.keyring.AuthApiKeyringServer
+import org.kysecurity.notes.keyring.DeviceLockAuthenticator
+import org.kysecurity.notes.keyring.GatedEngineCache
+import org.kysecurity.notes.keyring.KeyringClassifier
+import org.kysecurity.notes.keyring.NotesKeyringCrypto
+import org.kysecurity.notes.keyring.restorableFor
+import org.kysecurity.notes.keyring.toHostedSession
+import org.kysecurity.notes.keyring.toStoredAccount
+import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.EncryptedNoteCache
+import org.kysecurity.notes.storage.HeldIdentity
 import org.kysecurity.notes.storage.IdentityVault
+import org.kysecurity.notes.storage.KeyringIdentityCache
+import org.kysecurity.notes.storage.KeyringSubkeyStore
 import org.kysecurity.notes.storage.PreferencesStore
 import org.kysecurity.notes.storage.SessionStore
+import org.kysecurity.notes.storage.StoredAccount
 import org.kysecurity.notes.storage.TrustStore
+import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicReference
 
 data class ScopedDrafts(
     val scope: Pair<String, String>? = null,
     val drafts: Map<DraftKey, PageDraft> = emptyMap(),
 )
 
+/** Published in-memory hosted PQ identity; zeroed automatically when [PublishedEngine] unpublishes. */
+class HostedIdentity(
+    val key: String,
+    private val held: HeldIdentity,
+) : AutoCloseable {
+    fun copyHeld(): HeldIdentity = HeldIdentity(
+        userId = held.userId,
+        deviceId = held.deviceId,
+        orgId = held.orgId,
+        keyPair = IdentityKeyPair(
+            privateKey = held.keyPair.privateKey.copyOf(),
+            publicKey = held.keyPair.publicKey.copyOf(),
+        ),
+    )
+
+    override fun close() {
+        held.close()
+    }
+}
+
 class KyNotesApp : Application() {
     lateinit var sessionStore: SessionStore
         private set
     lateinit var identityVault: IdentityVault
+        private set
+    lateinit var keyringIdentityCache: KeyringIdentityCache
         private set
     lateinit var noteCache: EncryptedNoteCache
         private set
@@ -46,6 +99,15 @@ class KyNotesApp : Application() {
         private set
     lateinit var workspaceCoordinator: WorkspaceCoordinator
         private set
+    @Volatile
+    lateinit var keyring: KeyringLifecycle
+        private set
+
+    @Volatile
+    private var activeActivityRef: WeakReference<ComponentActivity> = WeakReference(null)
+    private val stagedHostedIdentity = AtomicReference<Pair<SessionIdentity, HeldIdentity>?>(null)
+    private val hosted = PublishedEngine<HostedIdentity> { it.close() }
+    private val ordinary = GatedEngineCache<Unit> {}
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _scopedDrafts = MutableStateFlow(ScopedDrafts())
@@ -57,6 +119,7 @@ class KyNotesApp : Application() {
         super.onCreate()
         sessionStore = SessionStore(this)
         identityVault = IdentityVault(this)
+        keyringIdentityCache = KeyringIdentityCache(this)
         noteCache = EncryptedNoteCache(this)
         trustStore = TrustStore(this)
         preferencesStore = PreferencesStore(this)
@@ -67,14 +130,271 @@ class KyNotesApp : Application() {
         )
         authApi = DeviceTls.authApi()
         notesClient = NotesClient(authApi)
+        // Local on purpose: only the lifecycle may reach the subkey vault.
+        val vault = KeyringSubkeyStore(
+            context = this,
+            requireDeviceLockProvider = { preferencesStore.requireDeviceLockForKeyring() },
+            authenticateCipher = { cipher, aad, input ->
+                val activity = activeActivityRef.get() ?: return@KeyringSubkeyStore null
+                DeviceLockAuthenticator.authenticateAndDoFinal(
+                    activity = activity,
+                    title = getString(R.string.keyring_device_lock_prompt_title),
+                    subtitle = getString(R.string.keyring_device_lock_prompt_subtitle),
+                    cipher = cipher,
+                    aad = aad,
+                    input = input,
+                )
+            },
+        )
+        install(vault, sessionStore.load()?.restorableFor(BuildConfig.IS_STAGING))
+    }
+
+    private fun install(
+        vault: SubkeyVault,
+        restored: StoredAccount?,
+        port: HostedAppPort = hostedPort,
+        callbackHosts: Set<String> = setOfNotNull(KeyringOriginPolicy.callbackHost(BuildConfig.IS_STAGING)),
+        allowLoopbackHttp: Boolean = false,
+    ) {
+        keyring = KeyringLifecycle(
+            server = AuthApiKeyringServer(
+                api = { authApi },
+                existingProfile = { origin, token ->
+                    val current = signInController.account.value
+                    if (current != null &&
+                        current.hostedKeyring &&
+                        KeyringOriginPolicy.normalizeOrigin(current.origin) == KeyringOriginPolicy.normalizeOrigin(origin) &&
+                        current.toHostedSession().token == token
+                    ) {
+                        KeyringProfile(
+                            id = current.userId,
+                            username = current.username,
+                            displayName = "",
+                            role = current.role,
+                            orgId = current.orgId,
+                            keyringState = current.keyringState.ifBlank { null },
+                        )
+                    } else {
+                        null
+                    }
+                },
+            ),
+            vault = vault,
+            app = port,
+            restored = restored?.takeIf { it.hostedKeyring }?.toHostedSession(),
+            scope = appScope,
+            actorDispatcher = Dispatchers.IO.limitedParallelism(1),
+            workDispatcher = Dispatchers.IO,
+            callbackHosts = callbackHosts,
+            sessionPaths = SESSION_PATHS,
+            stagingEnabled = BuildConfig.IS_STAGING,
+            allowLoopbackHttp = allowLoopbackHttp,
+        )
         signInController = SignInController(
             authApi = authApi,
-            loadSession = { sessionStore.load() },
+            loadSession = { restored },
             saveSession = { sessionStore.save(it) },
-            clearSession = { sessionStore.clear() },
+            clearSession = {
+                ordinary.clear()
+                sessionStore.clear()
+            },
             saveIdentity = { identityVault.save(it) },
             clearIdentity = { identityVault.clear() },
+            hosted = keyringOwner,
+            isHostedKeyringOrigin = { origin ->
+                KeyringOriginPolicy.isPinnedHostedOrigin(origin, BuildConfig.IS_STAGING)
+            },
+            advertisesKeyring = KeyringClassifier(
+                fetchSsoConfig = { origin, pin -> authApi.ssoConfig(origin, pin) },
+                memory = preferencesStore.keyringOrigins,
+                stagingEnabled = BuildConfig.IS_STAGING,
+            )::classify,
+            isAppLinkVerified = { origin ->
+                val host = KeyringOriginPolicy.hostOf(origin)
+                host != null && AndroidAppLinkPreflight.check(this, host) is AppLinkPreflightResult.Verified
+            },
         )
+        if (restored?.hostedKeyring == true) keyring.refreshProfile()
+    }
+
+    private val keyringOwner = object : HostedSessionOwner {
+        override fun onRejection(rejection: AuthenticatedRejection) = keyring.onRejection(
+            origin = rejection.origin,
+            token = rejection.credentialToken,
+            statusCode = rejection.statusCode,
+            errorCode = rejection.errorCode,
+            path = rejection.path,
+        )
+
+        override fun signOut() = keyring.signOut()
+
+        override fun adopt(account: StoredAccount) {
+            ordinary.closeForKeyring(
+                markKeyring = { preferencesStore.keyringOrigins.remember(account.origin) },
+                wipe = {
+                    clearDraftsOnSignOut()
+                    workspaceCoordinator.invalidateAndClear()
+                    identityVault.clear()
+                },
+            )
+            keyring.adoptSession(account.toHostedSession())
+        }
+    }
+
+    private val hostedPort = object : HostedAppPort {
+        override fun persistSession(session: HostedSession) {
+            preferencesStore.keyringOrigins.remember(session.origin)
+            val stored = session.toStoredAccount()
+            sessionStore.save(stored)
+            signInController.publishHostedAccount(stored)
+        }
+
+        override fun clearSession() {
+            if (signInController.account.value?.hostedKeyring == false) return
+            clearStagedHostedIdentity()
+            sessionStore.clear()
+            signInController.publishHostedAccount(null)
+        }
+
+        override suspend fun verify(
+            session: HostedSession,
+            scope: KeyringSubkeyScope,
+            subkey: ByteArray,
+            fence: WriteFence,
+        ): VerifyOutcome = NotesKeyringCrypto.verify(
+            api = authApi,
+            session = session,
+            scope = scope,
+            subkey = subkey,
+            fence = fence,
+            loadCachedRecord = { origin, userId -> keyringIdentityCache.load(origin, userId) },
+            saveCachedRecord = { origin, userId, record -> keyringIdentityCache.save(origin, userId, record) },
+            onVerifiedIdentity = { held -> setStagedHostedIdentity(session.identity to held) },
+        )
+
+        override fun prepare(session: HostedSession) {
+            val staged = stagedHostedIdentity.getAndSet(null)
+            if (staged == null || staged.first != session.identity) {
+                staged?.second?.close()
+                error("Hosted identity was not verified before prepare.")
+            }
+            val account = session.toStoredAccount()
+            hosted.prepare(HostedIdentity(accountIdentityKey(account), staged.second))
+        }
+
+        override fun publish() {
+            hosted.publish()
+        }
+
+        override fun unpublish() {
+            clearStagedHostedIdentity()
+            hosted.unpublish()
+            workspaceCoordinator.invalidate()
+        }
+
+        override fun wipeLocalStores(session: HostedSession) {
+            clearStagedHostedIdentity()
+            identityVault.clear()
+            keyringIdentityCache.clear(session.origin, session.profile.id)
+            clearDraftsOnSignOut()
+            workspaceCoordinator.invalidateAndClear()
+        }
+    }
+
+    private fun setStagedHostedIdentity(next: Pair<SessionIdentity, HeldIdentity>) {
+        stagedHostedIdentity.getAndSet(next)?.second?.close()
+    }
+
+    private fun clearStagedHostedIdentity() {
+        stagedHostedIdentity.getAndSet(null)?.second?.close()
+    }
+
+    private fun accountIdentityKey(account: StoredAccount): String =
+        "${KeyringOriginPolicy.normalizeOrigin(account.origin)}\n${account.userId}\n${account.deviceId}\n${account.deviceSecret.hashCode()}"
+
+    private fun ordinaryIdentityAllowed(account: StoredAccount): Boolean =
+        account.keyringClassified && !preferencesStore.keyringOrigins.isKeyring(account.origin)
+
+    /**
+     * Loads a defensive copy of the active [HeldIdentity] for [account]:
+     * - Hosted keyring accounts read ONLY from [PublishedEngine] (non-null strictly while `Ready`);
+     *   the unwrapped PQ private key never touches `IdentityVault` on disk.
+     * - Ordinary (self-hosted) accounts read from `IdentityVault` only once classified non-keyring.
+     */
+    fun loadIdentityFor(account: StoredAccount): HeldIdentity? {
+        if (account.authMode == AuthMode.DEMO || account.userId.isBlank()) return null
+        if (account.hostedKeyring) {
+            val key = accountIdentityKey(account)
+            return hosted.withLive { h -> if (h.key == key) h.copyHeld() else null }
+        }
+        if (!ordinaryIdentityAllowed(account)) {
+            signInController.validateRestoredSession()
+            return null
+        }
+        ordinary.getOrBuild(accountIdentityKey(account), { ordinaryIdentityAllowed(account) }) {}
+        return identityVault.load(account.userId)
+    }
+
+    internal fun hasPublishedHostedIdentityForTest(): Boolean = hosted.current() != null
+
+    internal data class TestHarnessBackup(
+        val authApi: AuthApi,
+        val notesClient: NotesClient,
+        val keyring: KeyringLifecycle,
+        val signInController: SignInController,
+    )
+
+    internal fun installTestHarness(
+        testAuthApi: AuthApi,
+        testVault: SubkeyVault,
+        restored: StoredAccount?,
+        testPort: HostedAppPort = hostedPort,
+        testCallbackHosts: Set<String>? = null,
+        allowLoopbackHttp: Boolean = true,
+    ): TestHarnessBackup {
+        val backup = TestHarnessBackup(authApi, notesClient, keyring, signInController)
+        clearStagedHostedIdentity()
+        hosted.unpublish()
+        ordinary.clear()
+        authApi = testAuthApi
+        notesClient = NotesClient(testAuthApi)
+        if (testCallbackHosts == null) {
+            install(testVault, restored, testPort, allowLoopbackHttp = allowLoopbackHttp)
+        } else {
+            install(testVault, restored, testPort, testCallbackHosts, allowLoopbackHttp = allowLoopbackHttp)
+        }
+        return backup
+    }
+
+    internal fun restoreTestHarness(backup: TestHarnessBackup) {
+        clearStagedHostedIdentity()
+        hosted.unpublish()
+        ordinary.clear()
+        authApi = backup.authApi
+        notesClient = backup.notesClient
+        keyring = backup.keyring
+        signInController = backup.signInController
+    }
+
+    fun setActiveActivity(activity: ComponentActivity?) {
+        activeActivityRef = WeakReference(activity)
+    }
+
+    fun clearActiveActivity(activity: ComponentActivity) {
+        if (activeActivityRef.get() === activity) {
+            activeActivityRef = WeakReference(null)
+        }
+    }
+
+    /**
+     * D1 opt-in toggle. Refuses when the device has no screen lock. The lifecycle stores the new
+     * policy and wipes the old cache, so the next unlock wraps the subkey under the new policy.
+     */
+    fun setRequireDeviceLockForKeyring(required: Boolean): Boolean {
+        if (required && !DeviceLockAuthenticator.canAuthenticate(this)) return false
+        if (preferencesStore.requireDeviceLockForKeyring() == required) return true
+        keyring.changeDeviceLockPolicy { preferencesStore.setRequireDeviceLockForKeyring(required) }
+        return true
     }
 
     fun restorePersistedDrafts(origin: String, userId: String, persisted: Map<DraftKey, PageDraft>) {
@@ -161,5 +481,14 @@ class KyNotesApp : Application() {
                 }
             }
         }
+    }
+
+    companion object {
+        private val SESSION_PATHS = setOf(
+            "/api/v1/sync/pending",
+            "/api/v1/me/identity",
+            "/api/v1/auth/sso/keyring-binding",
+            "/api/v1/containers",
+        )
     }
 }

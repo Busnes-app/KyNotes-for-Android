@@ -3,6 +3,8 @@ package org.kysecurity.notes.storage
 import android.content.Context
 import org.json.JSONObject
 import org.kysecurity.notes.BuildConfig
+import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
+import org.kysecurity.notes.keyring.KeyringOriginMemory
 import org.kysecurity.notes.ui.ThemeMode
 import org.kysecurity.notes.ui.ThemeSelection
 import org.kysecurity.notes.ui.Themes
@@ -24,6 +26,16 @@ data class StoredAccount(
     val deviceSecret: String,
     val deviceFingerprint: String,
     val devicePrivateKeyB64: String,
+    val orgId: String = "",
+    val hostedKeyring: Boolean = false,
+    val keyringUnverifiedBuild: Boolean = false,
+    val keyringIssuer: String = "",
+    val keyringOrgId: String = "",
+    val keyringSubject: String = "",
+    val keyringClientId: String = "",
+    val keyringState: String = "",
+    /** Set once the server's settings showed it is not a keyring server; until then no identity opens. */
+    val keyringClassified: Boolean = false,
 )
 
 /** Stores the active account credentials sealed under an Android Keystore AES-256-GCM key. */
@@ -41,10 +53,12 @@ class SessionStore(context: Context) {
             } finally {
                 raw.fill(0)
             }
+            val mode = AuthMode.valueOf(json.getString("authMode"))
+            if (mode == AuthMode.DEMO) return null
             StoredAccount(
                 origin = json.getString("origin"),
                 pin = json.optString("pin", "").ifBlank { null },
-                authMode = AuthMode.valueOf(json.getString("authMode")),
+                authMode = mode,
                 userId = json.optString("userId", ""),
                 username = json.optString("username", ""),
                 role = json.optString("role", "member"),
@@ -54,6 +68,15 @@ class SessionStore(context: Context) {
                 deviceSecret = json.optString("deviceSecret", ""),
                 deviceFingerprint = json.optString("deviceFingerprint", ""),
                 devicePrivateKeyB64 = json.optString("devicePrivateKeyB64", ""),
+                orgId = json.optString("orgId", ""),
+                hostedKeyring = json.optBoolean("hostedKeyring", false),
+                keyringUnverifiedBuild = json.optBoolean("keyringUnverifiedBuild", false),
+                keyringIssuer = json.optString("keyringIssuer", ""),
+                keyringOrgId = json.optString("keyringOrgId", ""),
+                keyringSubject = json.optString("keyringSubject", ""),
+                keyringClientId = json.optString("keyringClientId", ""),
+                keyringState = json.optString("keyringState", ""),
+                keyringClassified = json.optBoolean("keyringClassified", false),
             )
         } catch (_: Exception) {
             null
@@ -76,6 +99,15 @@ class SessionStore(context: Context) {
             .put("deviceSecret", account.deviceSecret)
             .put("deviceFingerprint", account.deviceFingerprint)
             .put("devicePrivateKeyB64", account.devicePrivateKeyB64)
+            .put("orgId", account.orgId)
+            .put("hostedKeyring", account.hostedKeyring)
+            .put("keyringUnverifiedBuild", account.keyringUnverifiedBuild)
+            .put("keyringIssuer", account.keyringIssuer)
+            .put("keyringOrgId", account.keyringOrgId)
+            .put("keyringSubject", account.keyringSubject)
+            .put("keyringClientId", account.keyringClientId)
+            .put("keyringState", account.keyringState)
+            .put("keyringClassified", account.keyringClassified)
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
@@ -102,7 +134,7 @@ class SessionStore(context: Context) {
     }
 }
 
-/** Non-secret UI preferences (theme choice and foldable navigation rail placement). */
+/** Non-secret UI preferences (theme choice, rail placement, D1 keyring toggle, keyring origin memory). */
 class PreferencesStore(context: Context) {
     private val prefs = context.getSharedPreferences("kynotes_ui_prefs", Context.MODE_PRIVATE)
 
@@ -127,9 +159,35 @@ class PreferencesStore(context: Context) {
         prefs.edit().putBoolean(KEY_RAIL_RIGHT, onRight).apply()
     }
 
+    /** D1 opt-in: require device lock (biometric/credential) when unwrapping cached keyring subkey. */
+    fun requireDeviceLockForKeyring(): Boolean = prefs.getBoolean(KEY_KEYRING_REQUIRE_LOCK, false)
+
+    fun setRequireDeviceLockForKeyring(required: Boolean) {
+        prefs.edit().putBoolean(KEY_KEYRING_REQUIRE_LOCK, required).apply()
+    }
+
+    /** Origins seen in keyring mode; only ever added to. */
+    val keyringOrigins = object : KeyringOriginMemory {
+        override fun isKeyring(origin: String): Boolean {
+            val norm = KeyringOriginPolicy.normalizeOrigin(origin)
+            return prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+                .any { KeyringOriginPolicy.normalizeOrigin(it) == norm }
+        }
+
+        override fun remember(origin: String) {
+            val norm = KeyringOriginPolicy.normalizeOrigin(origin)
+            synchronized(this) {
+                val now = prefs.getStringSet(KEY_KEYRING_ORIGINS, emptySet()).orEmpty()
+                if (norm !in now) prefs.edit().putStringSet(KEY_KEYRING_ORIGINS, now + norm).commit()
+            }
+        }
+    }
+
     companion object {
+        private const val KEY_KEYRING_ORIGINS = "keyring_origins"
         private const val KEY_THEME_PAIR = "theme_pair"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_RAIL_RIGHT = "rail_on_right"
+        private const val KEY_KEYRING_REQUIRE_LOCK = "keyring_require_device_lock"
     }
 }

@@ -8,8 +8,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.kysecurity.notes.core.AuthApi
+import org.kysecurity.notes.core.AuthenticatedRejection
 import org.kysecurity.notes.core.DemoNotes
+import org.kysecurity.notes.core.DeniedOriginException
 import org.kysecurity.notes.core.IdentityCrypto
 import org.kysecurity.notes.core.ManualPairRejection
 import org.kysecurity.notes.core.ManualPairRoute
@@ -19,10 +23,23 @@ import org.kysecurity.notes.core.ReviewExchangeResult
 import org.kysecurity.notes.core.ReviewFailure
 import org.kysecurity.notes.core.ReviewPairing
 import org.kysecurity.notes.core.persistSignIn
+import org.kysecurity.notes.keyring.ServerMode
 import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.HeldIdentity
 import org.kysecurity.notes.storage.StoredAccount
 import java.util.Base64
+
+/**
+ * Owns hosted keyring sessions: the app's keyring lifecycle. Every hosted session write and
+ * every authenticated 401/403 goes there; this controller never touches a hosted session itself.
+ */
+interface HostedSessionOwner {
+    fun onRejection(rejection: AuthenticatedRejection)
+    fun signOut()
+
+    /** A hosted session obtained another way (QR pairing or restored server flip). */
+    fun adopt(account: StoredAccount)
+}
 
 /**
  * Application-scoped sign-in and pairing coordinator so network registrations and Keystore
@@ -35,10 +52,25 @@ class SignInController(
     private val clearSession: () -> Unit,
     private val saveIdentity: (HeldIdentity) -> Unit = {},
     private val clearIdentity: () -> Unit = {},
+    private val hosted: HostedSessionOwner? = null,
+    private val isHostedKeyringOrigin: (String) -> Boolean = { false },
+    private val isAppLinkVerified: (String) -> Boolean = { false },
+    /**
+     * The server's mode from its public settings. A keyring server's session must never get an
+     * ordinary identity/engine, and a denied one is never saved or published.
+     */
+    private val advertisesKeyring: (origin: String, pin: String?) -> ServerMode = { _, _ -> ServerMode.ORDINARY },
+    private val reviewPairUrl: String = BuildConfig.REVIEW_PAIR_URL,
+    private val reviewAppOrigin: String = BuildConfig.REVIEW_APP_ORIGIN,
+    private val allowLoopbackReviewHttp: Boolean = false,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
 ) {
-    private val _account = MutableStateFlow(loadSession())
+    // A restored ordinary session is unclassified until this start's check succeeds: a stored
+    // "classified" flag is never trusted on its own, so no ordinary identity opens before the check.
+    private val _account = MutableStateFlow(
+        loadSession()?.let { if (!it.hostedKeyring && it.authMode != AuthMode.DEMO) it.copy(keyringClassified = false) else it },
+    )
     val account: StateFlow<StoredAccount?> = _account.asStateFlow()
 
     private val _busy = MutableStateFlow(false)
@@ -49,6 +81,74 @@ class SignInController(
 
     private val _awaitingSsoPair = MutableStateFlow(false)
     val awaitingSsoPair: StateFlow<Boolean> = _awaitingSsoPair.asStateFlow()
+
+    private val _restoredCheckFailed = MutableStateFlow(false)
+    val restoredCheckFailed: StateFlow<Boolean> = _restoredCheckFailed.asStateFlow()
+
+    /** Restored-session checks run one at a time. */
+    private val validation = Mutex()
+
+    init {
+        hosted?.let { owner -> authApi.onAuthenticatedRejection = owner::onRejection }
+        if (_account.value != null) {
+            validateRestoredSession()
+        }
+    }
+
+    /** Called only by the keyring lifecycle, which owns hosted sessions. */
+    fun publishHostedAccount(account: StoredAccount?) {
+        if (account != null) {
+            _awaitingSsoPair.value = false
+            _error.value = null
+        }
+        _account.value = account
+    }
+
+    /**
+     * Re-checks a restored ordinary session against its server's `/api/v1/auth/sso-config` on
+     * every start: if the server now requires keyring, hands it to the lifecycle; if denied
+     * (e.g. production origin on staging), clears it; if ordinary, marks it classified.
+     */
+    fun validateRestoredSession() {
+        val restored = _account.value ?: return
+        if (restored.authMode == AuthMode.DEMO || restored.hostedKeyring) return
+        scope.launch(ioDispatcher) { validation.withLock { validateNow() } }
+    }
+
+    private fun validateNow() {
+        val restored = _account.value ?: return
+        if (restored.authMode == AuthMode.DEMO || restored.hostedKeyring) {
+            _restoredCheckFailed.value = false
+            return
+        }
+        _restoredCheckFailed.value = false
+        when (advertisesKeyring(restored.origin, restored.pin)) {
+            ServerMode.KEYRING -> {
+                if (_account.value == restored) hosted?.adopt(restored.copy(hostedKeyring = true))
+                return
+            }
+            ServerMode.DENIED -> {
+                if (_account.value == restored) {
+                    runCatching { clearSession() }
+                    runCatching { clearIdentity() }
+                    _account.value = null
+                }
+                return
+            }
+            ServerMode.ORDINARY -> {
+                val classified = restored.copy(keyringClassified = true)
+                if (_account.value == restored && classified != restored) {
+                    runCatching { saveSession(classified) }
+                    _account.value = classified
+                }
+            }
+            ServerMode.UNKNOWN -> {
+                if (_account.value == restored) {
+                    _restoredCheckFailed.value = true
+                }
+            }
+        }
+    }
 
     fun clearError() {
         _error.value = null
@@ -68,8 +168,18 @@ class SignInController(
         _error.value = null
         scope.launch(ioDispatcher) {
             try {
+                val preMode = advertisesKeyring(origin, null)
+                if (preMode == ServerMode.DENIED) {
+                    throw DeniedOriginException()
+                }
                 val (signedIn, held) = authApi.loginWithPassword(origin, username, password).use { res ->
-                    val unlocked = authApi.unlockOrCreatePasswordIdentity(res)
+                    val mode = advertisesKeyring(res.origin, null)
+                    if (mode == ServerMode.DENIED) {
+                        runCatching { authApi.logout(res.origin, res.sessionCookie, res.csrfToken, null) }
+                        throw DeniedOriginException()
+                    }
+                    val hostedKeyring = mode == ServerMode.KEYRING
+                    val unlocked = if (hostedKeyring) null else authApi.unlockOrCreatePasswordIdentity(res)
                     val stored = StoredAccount(
                         origin = res.origin,
                         pin = null,
@@ -83,6 +193,9 @@ class SignInController(
                         deviceSecret = "",
                         deviceFingerprint = "",
                         devicePrivateKeyB64 = "",
+                        orgId = unlocked?.third ?: res.identityOrgId ?: "",
+                        hostedKeyring = hostedKeyring,
+                        keyringClassified = mode != ServerMode.UNKNOWN,
                     )
                     val heldIdentity = unlocked?.let { (kp, devId, orgId) ->
                         HeldIdentity(
@@ -93,6 +206,12 @@ class SignInController(
                         )
                     }
                     stored to heldIdentity
+                }
+                if (signedIn.hostedKeyring && hosted != null) {
+                    held?.close()
+                    _awaitingSsoPair.value = false
+                    hosted.adopt(signedIn)
+                    return@launch
                 }
                 persistSignIn(
                     account = signedIn,
@@ -137,11 +256,11 @@ class SignInController(
 
     fun submitManualPairing(
         raw: String,
-        reviewPairUrl: String = BuildConfig.REVIEW_PAIR_URL,
-        reviewAppOrigin: String = BuildConfig.REVIEW_APP_ORIGIN,
+        reviewPairUrl: String = this.reviewPairUrl,
+        reviewAppOrigin: String = this.reviewAppOrigin,
     ) {
         if (_busy.value) return
-        when (val route = ManualPairRouter.route(raw, reviewPairUrl, reviewAppOrigin)) {
+        when (val route = ManualPairRouter.route(raw, reviewPairUrl, reviewAppOrigin, allowLoopbackReviewHttp)) {
             is ManualPairRoute.Rejected -> {
                 _error.value = when (route.reason) {
                     ManualPairRejection.EMPTY -> "Enter a pairing code or link."
@@ -162,7 +281,7 @@ class SignInController(
         _error.value = null
         scope.launch(ioDispatcher) {
             try {
-                val exchanged = ReviewPairing.exchange(route, authApi)
+                val exchanged = ReviewPairing.exchange(route, authApi, allowLoopbackReviewHttp)
                 when (exchanged) {
                     is ReviewExchangeResult.Failed -> {
                         _error.value = when (exchanged.reason) {
@@ -200,12 +319,27 @@ class SignInController(
     }
 
     private fun completeDevicePairing(pairUri: PairUri) {
+        val preMode = if (isHostedKeyringOrigin(pairUri.origin)) {
+            ServerMode.KEYRING
+        } else {
+            advertisesKeyring(pairUri.origin, pairUri.pin)
+        }
+        if (preMode == ServerMode.DENIED) {
+            throw DeniedOriginException()
+        }
         val stored = IdentityCrypto.generatePqIdentity().use { kp ->
             val b64 = Base64.getEncoder()
             val registered = authApi.registerPairedDevice(
                 pairUri = pairUri,
                 publicKeyBase64 = b64.encodeToString(kp.publicKey),
             )
+            val pinned = isHostedKeyringOrigin(registered.origin)
+            val mode = if (pinned) ServerMode.KEYRING else advertisesKeyring(registered.origin, registered.pin)
+            if (mode == ServerMode.DENIED) {
+                throw DeniedOriginException()
+            }
+            val hostedKeyring = mode == ServerMode.KEYRING
+            val unverifiedBuild = pinned && !isAppLinkVerified(registered.origin)
             StoredAccount(
                 origin = registered.origin,
                 pin = registered.pin,
@@ -219,7 +353,16 @@ class SignInController(
                 deviceSecret = registered.deviceSecret,
                 deviceFingerprint = registered.fingerprint,
                 devicePrivateKeyB64 = b64.encodeToString(kp.privateKey),
+                hostedKeyring = hostedKeyring,
+                keyringUnverifiedBuild = unverifiedBuild,
+                keyringState = if (unverifiedBuild) "locked" else "",
+                keyringClassified = mode != ServerMode.UNKNOWN,
             )
+        }
+        if (stored.hostedKeyring && hosted != null) {
+            _awaitingSsoPair.value = false
+            hosted.adopt(stored)
+            return
         }
         persistSignIn<StoredAccount, HeldIdentity>(
             account = stored,
@@ -235,17 +378,20 @@ class SignInController(
 
     fun signOut() {
         val previous = _account.value
+        _awaitingSsoPair.value = false
+        _error.value = null
+        if (previous?.hostedKeyring == true && hosted != null) {
+            hosted.signOut()
+            return
+        }
+        if (previous == null) hosted?.signOut()
         if (previous?.authMode == AuthMode.DEMO) {
             _account.value = null
-            _awaitingSsoPair.value = false
-            _error.value = null
             return
         }
         clearSession()
         clearIdentity()
         _account.value = null
-        _awaitingSsoPair.value = false
-        _error.value = null
         if (previous != null && previous.authMode == AuthMode.SESSION && previous.sessionCookie.isNotEmpty()) {
             scope.launch(ioDispatcher) {
                 runCatching {

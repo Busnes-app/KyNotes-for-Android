@@ -48,6 +48,9 @@ import org.kysecurity.notes.R
 import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.PairUri
 import org.kysecurity.notes.core.SignInRouteKind
+import org.kysecurity.notes.core.SsoConfig
+import org.kysecurity.notes.core.keyring.AllowedBrowser
+import org.kysecurity.notes.core.keyring.KeyringUiState
 
 @Composable
 fun SignInScreen(
@@ -64,6 +67,12 @@ fun SignInScreen(
     onPasswordSignIn: (origin: String, username: String, password: CharArray) -> Unit,
     onSubmitManualPairing: (String) -> Unit,
     onEnterDemo: () -> Unit,
+    keyringState: KeyringUiState = KeyringUiState.Idle,
+    onStartKeyringSignIn: (origin: String, ssoConfig: SsoConfig?, fresh: Boolean) -> Boolean = { _, _, _ -> false },
+    onRetryKeyringSignIn: (origin: String, fresh: Boolean) -> Unit = { _, _ -> },
+    onPickKeyringBrowser: (AllowedBrowser) -> Unit = {},
+    onOpenAppLinkSettings: (packageName: String) -> Unit = {},
+    onDismissKeyringState: () -> Unit = {},
 ) {
     val isHostedKrotri = BuildConfig.DEFAULT_HOSTED
     var showPairStep by rememberSaveable { mutableStateOf(false) }
@@ -71,10 +80,15 @@ fun SignInScreen(
     var email by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var detectedRoute by remember { mutableStateOf<SignInRouteKind?>(null) }
+    var detectedSsoConfig by remember { mutableStateOf<SsoConfig?>(null) }
     var pairUriText by rememberSaveable { mutableStateOf("") }
     var localBusy by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
-    val busy = localBusy || signInBusy
+    val keyringBusy = keyringState is KeyringUiState.Starting ||
+        keyringState is KeyringUiState.AwaitingBrowser ||
+        keyringState is KeyringUiState.Exchanging ||
+        keyringState is KeyringUiState.Unlocking
+    val busy = localBusy || signInBusy || keyringBusy
     val errorMessage = localError ?: signInError
     val noBrowserError = stringResource(R.string.signin_no_browser)
     val noBrowserForPage = stringResource(R.string.legal_no_browser)
@@ -124,6 +138,219 @@ fun SignInScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+
+                when (val ks = keyringState) {
+                    is KeyringUiState.NoCallback -> {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.keyring_no_callback_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = stringResource(R.string.keyring_no_callback_body),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Button(
+                                    onClick = { onRetryKeyringSignIn(ks.origin, ks.fresh) },
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.keyring_try_again))
+                                }
+                            }
+                        }
+                    }
+
+                    is KeyringUiState.LinkHandlingDisabled -> {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.keyring_link_handling_disabled_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                                Text(
+                                    text = stringResource(
+                                        R.string.keyring_link_handling_disabled_body,
+                                        ks.host,
+                                        BuildConfig.BRAND_NAME,
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                                Button(
+                                    onClick = { onOpenAppLinkSettings(ks.packageName) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.keyring_open_link_settings))
+                                }
+                                OutlinedButton(
+                                    onClick = { onRetryKeyringSignIn(ks.origin, ks.fresh) },
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.keyring_try_again))
+                                }
+                            }
+                        }
+                    }
+
+                    is KeyringUiState.UnverifiedBuild -> {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.keyring_unverified_build_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = stringResource(
+                                        R.string.keyring_unverified_build_body,
+                                        ks.host,
+                                        BuildConfig.BRAND_NAME,
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        onDismissKeyringState()
+                                        showPairStep = true
+                                    },
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.keyring_unverified_continue_qr))
+                                }
+                            }
+                        }
+                    }
+
+                    is KeyringUiState.BrowserPicker -> {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.keyring_browser_picker_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = stringResource(R.string.keyring_browser_picker_body),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                ks.browsers.forEach { browser ->
+                                    Button(
+                                        onClick = { onPickKeyringBrowser(browser) },
+                                        enabled = !busy,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(browser.displayName)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    is KeyringUiState.BrowserInstallRequired -> {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.keyring_browser_install_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = stringResource(R.string.keyring_browser_install_body),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                ks.candidates.forEach { candidate ->
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (!onOpenBrowserUrl(candidate.installUrl)) {
+                                                localError = noBrowserForPage
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(stringResource(R.string.keyring_browser_install_action, candidate.displayName))
+                                    }
+                                }
+                                Button(
+                                    onClick = { onRetryKeyringSignIn(ks.origin, ks.fresh) },
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.keyring_try_again))
+                                }
+                            }
+                        }
+                    }
+
+                    is KeyringUiState.Locked -> {
+                        Surface(
+                            color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+                            shape = MaterialTheme.shapes.medium,
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = ks.reason,
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                val retryOrigin = ks.origin?.takeIf { it.isNotBlank() }
+                                if (ks.allowRetry && retryOrigin != null) {
+                                    OutlinedButton(
+                                        onClick = { onRetryKeyringSignIn(retryOrigin, false) },
+                                        enabled = !busy,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(stringResource(R.string.keyring_try_again))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    else -> Unit
+                }
 
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -191,9 +418,9 @@ fun SignInScreen(
                             }
 
                             isHostedKrotri -> {
-                                // Krotri brand flavours build in https://notes.krotri.app and go
-                                // straight to Krotri Account sign-in (https://id.krotri.app) with
-                                // no server address field and no decorative pills.
+                                // Krotri brand flavours build in HOSTED_ORIGIN (notes.krotri.app, or
+                                // notes.staging.krotri.app on staging builds) and go straight to
+                                // native keyring sign-in with no server address field.
                                 Text(
                                     text = stringResource(
                                         R.string.signin_hosted_hint,
@@ -206,11 +433,14 @@ fun SignInScreen(
                                 Button(
                                     onClick = {
                                         clearErrors()
-                                        if (onOpenBrowserUrl(authApi.oidcLoginUrl(AuthApi.HOSTED_ORIGIN))) {
-                                            onBrowserSsoOpened()
-                                            showPairStep = true
-                                        } else {
-                                            localError = noBrowserError
+                                        val hostedOrigin = BuildConfig.HOSTED_ORIGIN
+                                        if (!onStartKeyringSignIn(hostedOrigin, null, false)) {
+                                            if (onOpenBrowserUrl(authApi.oidcLoginUrl(hostedOrigin))) {
+                                                onBrowserSsoOpened()
+                                                showPairStep = true
+                                            } else {
+                                                localError = noBrowserError
+                                            }
                                         }
                                     },
                                     enabled = !busy,
@@ -259,6 +489,7 @@ fun SignInScreen(
                                     onValueChange = {
                                         serverUrl = it
                                         detectedRoute = null
+                                        detectedSsoConfig = null
                                         clearErrors()
                                     },
                                     label = { Text(stringResource(R.string.signin_server_label)) },
@@ -300,18 +531,25 @@ fun SignInScreen(
                                                 localBusy = true
                                                 scope.launch {
                                                     try {
-                                                        val route = withContext(Dispatchers.IO) {
-                                                            if ('@' in reqEmail) {
+                                                        val (route, ssoCfg) = withContext(Dispatchers.IO) {
+                                                            val r = if ('@' in reqEmail) {
                                                                 authApi.signInRoute(origin, reqEmail)
                                                             } else {
                                                                 SignInRouteKind.PASSWORD
                                                             }
+                                                            val cfg = if (r == SignInRouteKind.SSO) {
+                                                                runCatching { authApi.ssoConfig(origin) }.getOrNull()
+                                                            } else {
+                                                                null
+                                                            }
+                                                            r to cfg
                                                         }
                                                         if (!showPairStep &&
                                                             PairUri.parseOrigin(serverUrl) == origin &&
                                                             email == reqEmail
                                                         ) {
                                                             detectedRoute = route
+                                                            detectedSsoConfig = ssoCfg
                                                         }
                                                     } catch (e: Exception) {
                                                         if (!showPairStep &&
@@ -373,11 +611,13 @@ fun SignInScreen(
                                             onClick = {
                                                 clearErrors()
                                                 val origin = PairUri.parseOrigin(serverUrl) ?: return@Button
-                                                if (onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
-                                                    onBrowserSsoOpened()
-                                                    showPairStep = true
-                                                } else {
-                                                    localError = noBrowserError
+                                                if (!onStartKeyringSignIn(origin, detectedSsoConfig, false)) {
+                                                    if (onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
+                                                        onBrowserSsoOpened()
+                                                        showPairStep = true
+                                                    } else {
+                                                        localError = noBrowserError
+                                                    }
                                                 }
                                             },
                                             enabled = !busy,

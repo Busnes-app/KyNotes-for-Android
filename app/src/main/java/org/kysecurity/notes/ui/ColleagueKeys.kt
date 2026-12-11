@@ -39,7 +39,7 @@ import org.kysecurity.notes.core.NotesClient
 import org.kysecurity.notes.core.NotesSyncEngine
 import org.kysecurity.notes.core.SessionCredentials
 import org.kysecurity.notes.core.WorkspaceCoordinator
-import org.kysecurity.notes.storage.IdentityVault
+import org.kysecurity.notes.storage.HeldIdentity
 import org.kysecurity.notes.storage.StoredAccount
 import org.kysecurity.notes.storage.TrustStore
 
@@ -47,7 +47,7 @@ import org.kysecurity.notes.storage.TrustStore
 class LiveColleagueKeys(
     private val account: StoredAccount,
     private val notesClient: NotesClient,
-    private val identityVault: IdentityVault,
+    private val loadIdentity: () -> HeldIdentity?,
     private val trustStore: TrustStore,
     private val coordinator: WorkspaceCoordinator,
 ) : ColleagueKeySource {
@@ -64,7 +64,7 @@ class LiveColleagueKeys(
     private suspend fun <T> withEngine(block: (NotesSyncEngine) -> T): T? = coordinator.run(epoch) {
         withContext(Dispatchers.IO) {
             if (account.userId.isBlank()) return@withContext null
-            identityVault.load(account.userId)?.use { held ->
+            loadIdentity()?.use { held ->
                 val trust = trustStore.load(account.origin, account.userId)
                 NotesSyncEngine(notesClient, held.userId, held.deviceId, held.orgId, held.keyPair, trust).use { engine ->
                     block(engine).also { trustStore.save(account.origin, account.userId, engine.trust) }
