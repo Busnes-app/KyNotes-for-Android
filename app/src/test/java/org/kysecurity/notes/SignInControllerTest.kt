@@ -6,16 +6,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.kysecurity.notes.core.AuthApi
+import org.kysecurity.notes.core.AuthenticatedRejection
 import org.kysecurity.notes.core.PairUri
+import org.kysecurity.notes.keyring.ServerMode
+import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.StoredAccount
 import java.net.InetSocketAddress
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class SignInControllerTest {
@@ -83,5 +89,114 @@ class SignInControllerTest {
         assertTrue(stored.devicePrivateKeyB64.isNotEmpty())
         assertEquals(stored, controller.account.value)
         assertTrue(!controller.awaitingSsoPair.value)
+    }
+
+    @Test
+    fun restoredOrdinarySessionStaysUnclassifiedUntilServerCheckAndAdoptsKeyringOnFlip() {
+        val restored = StoredAccount(
+            origin = "https://notes.example.test",
+            pin = null,
+            authMode = AuthMode.SESSION,
+            userId = "usr-1",
+            username = "alice",
+            role = "user",
+            sessionCookie = "sess",
+            csrfToken = "csrf",
+            deviceId = "dev-1",
+            deviceSecret = "",
+            deviceFingerprint = "",
+            devicePrivateKeyB64 = "",
+            hostedKeyring = false,
+            keyringClassified = true, // stale persisted flag must not bypass startup check
+        )
+        val checkStarted = CountDownLatch(1)
+        val allowCheck = CountDownLatch(1)
+        val adopted = AtomicReference<StoredAccount?>(null)
+        val adoptedLatch = CountDownLatch(1)
+        val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { restored },
+            saveSession = {},
+            clearSession = {},
+            hosted = object : HostedSessionOwner {
+                override fun onRejection(rejection: AuthenticatedRejection) = Unit
+                override fun signOut() = Unit
+                override fun adopt(account: StoredAccount) {
+                    adopted.set(account)
+                    adoptedLatch.countDown()
+                }
+            },
+            advertisesKeyring = { _, _ ->
+                checkStarted.countDown()
+                allowCheck.await(5, TimeUnit.SECONDS)
+                ServerMode.KEYRING
+            },
+            ioDispatcher = Dispatchers.IO,
+            scope = appScope,
+        )
+
+        assertTrue(checkStarted.await(5, TimeUnit.SECONDS))
+        assertFalse("restored ordinary session must start unclassified", controller.account.value!!.keyringClassified)
+        allowCheck.countDown()
+        assertTrue(adoptedLatch.await(5, TimeUnit.SECONDS))
+        assertTrue("server flip to keyring hands off to HostedSessionOwner", adopted.get()!!.hostedKeyring)
+    }
+
+    @Test
+    fun deniedStagingOriginClearsRestoredSessionAndBlocksPairingBeforeNetwork() {
+        val hits = AtomicInteger(0)
+        server.createContext("/api/v1/devices/register") { ex ->
+            hits.incrementAndGet()
+            val body = """{"deviceId":"d","deviceSecret":"s","fingerprint":"f"}""".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+
+        val cleared = CountDownLatch(1)
+        val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = {
+                StoredAccount(
+                    origin = "https://notes.krotri.app",
+                    pin = null,
+                    authMode = AuthMode.SESSION,
+                    userId = "usr-1",
+                    username = "alice",
+                    role = "user",
+                    sessionCookie = "s",
+                    csrfToken = "c",
+                    deviceId = "",
+                    deviceSecret = "",
+                    deviceFingerprint = "",
+                    devicePrivateKeyB64 = "",
+                )
+            },
+            saveSession = {},
+            clearSession = { cleared.countDown() },
+            advertisesKeyring = { _, _ -> ServerMode.DENIED },
+            ioDispatcher = Dispatchers.IO,
+            scope = appScope,
+        )
+        assertTrue(cleared.await(5, TimeUnit.SECONDS))
+        val deadline = System.currentTimeMillis() + 3000
+        while (controller.account.value != null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+        assertNull(controller.account.value)
+
+        val tok = "eyJzdWIiOiJ1c3JfMDEyMyIsImV4cCI6MTkwMDAwMDAwMH0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        controller.pairDevice(PairUri(origin = origin, token = tok, pin = null))
+        val errDeadline = System.currentTimeMillis() + 3000
+        while (controller.error.value == null && System.currentTimeMillis() < errDeadline) {
+            Thread.sleep(10)
+        }
+        assertNotNull(controller.error.value)
+        assertEquals("denied origin must never be contacted", 0, hits.get())
     }
 }
