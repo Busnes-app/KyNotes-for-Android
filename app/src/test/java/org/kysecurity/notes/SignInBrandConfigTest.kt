@@ -31,7 +31,7 @@ class SignInBrandConfigTest {
             assertEquals("", BuildConfig.REVIEW_PAIR_URL)
             assertEquals("", BuildConfig.REVIEW_APP_ORIGIN)
             assertEquals("", BuildConfig.EULA_URL)
-            assertEquals("", BuildConfig.PRIVACY_URL)
+            assertEquals("https://busnes.app/privacy.html", BuildConfig.PRIVACY_URL)
             assertEquals("Built on Ky\u00A0Technologies.", BuildConfig.OPERATOR_LINE)
         }
     }
