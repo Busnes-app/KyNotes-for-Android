@@ -18,7 +18,7 @@ import org.kysecurity.notes.ui.LegalFooterMetrics
 /**
  * The signed-out screen as drawn, read through its accessibility tree: the operator line in one
  * row at the bottom (wrapping cleanly without clipping only if 8sp still overflows at the largest
- * system font), legal links above it on Krotri builds, and address entry only on Ky builds.
+ * system font), legal links above it (EULA on Krotri builds only), and address entry only on Ky builds.
  */
 @RunWith(AndroidJUnit4::class)
 class SignInFooterTest {
@@ -60,7 +60,8 @@ class SignInFooterTest {
                 assertNull("Krotri builds never ask for a server address", address)
             } else {
                 assertNull(eula)
-                assertNull(privacy)
+                assertNotNull(privacy)
+                assertTrue("privacy link sits above the operator line", bounds(privacy!!).bottom <= row.top)
                 assertNotNull("Ky builds open on server address entry", address)
             }
         }

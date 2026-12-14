@@ -65,7 +65,7 @@ fun com.android.build.api.dsl.ApplicationProductFlavor.applyBrand(profile: Strin
     buildConfigField("String", "REVIEW_PAIR_URL", if (krotri) "\"https://id.demo.krotri.app/review/pair\"" else "\"\"")
     buildConfigField("String", "REVIEW_APP_ORIGIN", if (krotri) "\"https://notes.demo.krotri.app\"" else "\"\"")
     buildConfigField("String", "EULA_URL", if (krotri) "\"https://krotri.com/eula.html\"" else "\"\"")
-    buildConfigField("String", "PRIVACY_URL", if (krotri) "\"https://krotri.com/privacy.html\"" else "\"\"")
+    buildConfigField("String", "PRIVACY_URL", if (krotri) "\"https://krotri.com/privacy.html\"" else "\"https://busnes.app/privacy.html\"")
     resValue("string", "brand_name", productName)
     // Under the phone icon: launcherLabel (Notes on Krotri, KyNotes on Ky).
     resValue("string", "app_name", launcherLabel)
