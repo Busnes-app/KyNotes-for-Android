@@ -51,7 +51,7 @@ Root owns the Gradle build, brand × channel flavors, security policy, CI workfl
   - Exported components are strictly gated by `checkExportedComponents<Variant>`.
   - No Google Play Services, Firebase, analytics, or telemetry in F-Droid/GitHub/Play builds without explicit coordinator/owner approval.
 - **Dependency verification:** Any dependency change must regenerate `gradle/verification-metadata.xml` locally (`./gradlew --write-verification-metadata sha256 help`) in its own commit. Never regenerate in CI. `settings.gradle.kts` reads Maven Central through Google's mirror (`MavenCentralMirror`) first with `exclusiveContent` for `org.jetbrains.kotlin.*` so CI never hits Central HTTP 429 or Gradle Plugin Portal marker drift (#17).
-- **Release signing & Play Store metadata:** `app/build.gradle.kts` reads `KY_RELEASE_STORE_FILE`, `KY_RELEASE_STORE_PASSWORD`, `KY_RELEASE_KEY_ALIAS`, and `KY_RELEASE_KEY_PASSWORD` from the environment for `.github/workflows/release.yml` (tag-triggered signed Play AAB + GitHub/F-Droid APKs with build-provenance attestations). Store listing, Data Safety, and release qualification records live in `docs/play-store/`.
+- **Release signing & Play Store metadata:** `app/build.gradle.kts` reads `KY_RELEASE_STORE_FILE`, `KY_RELEASE_STORE_PASSWORD`, `KY_RELEASE_KEY_ALIAS`, and `KY_RELEASE_KEY_PASSWORD` from the environment for `.github/workflows/release.yml` (tag-triggered signed Krotri Play AAB + Krotri GitHub/F-Droid APKs with fixture scans and build-provenance attestations; `kyFdroid` is built and signed by the main F-Droid repo and is not published by this workflow). Store listing, Data Safety, and release qualification records live in `docs/play-store/`.
 
 ## Verification
 
