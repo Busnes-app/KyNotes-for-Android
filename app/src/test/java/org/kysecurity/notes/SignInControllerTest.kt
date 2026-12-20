@@ -199,4 +199,60 @@ class SignInControllerTest {
         assertNotNull(controller.error.value)
         assertEquals("denied origin must never be contacted", 0, hits.get())
     }
+
+    @Test
+    fun signOutDuringRestoredSessionCheckPreventsRestoringClearedSession() {
+        val restored = StoredAccount(
+            origin = "https://notes.selfhosted.test",
+            pin = null,
+            authMode = AuthMode.PAIRED_DEVICE,
+            userId = "usr-1",
+            username = "alice",
+            role = "paired device",
+            sessionCookie = "",
+            csrfToken = "",
+            deviceId = "dev-1",
+            deviceSecret = "sec-1",
+            deviceFingerprint = "fp-1",
+            devicePrivateKeyB64 = "priv-1",
+            hostedKeyring = false,
+            keyringClassified = false,
+        )
+        val persisted = AtomicReference<StoredAccount?>(restored)
+        val checkEntered = CountDownLatch(1)
+        val allowCheckReturn = CountDownLatch(1)
+        val saveCalls = AtomicInteger(0)
+        val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { persisted.get() },
+            saveSession = { acct ->
+                saveCalls.incrementAndGet()
+                persisted.set(acct)
+            },
+            clearSession = { persisted.set(null) },
+            advertisesKeyring = { _, _ ->
+                checkEntered.countDown()
+                allowCheckReturn.await(5, TimeUnit.SECONDS)
+                ServerMode.ORDINARY
+            },
+            ioDispatcher = Dispatchers.IO,
+            scope = appScope,
+        )
+
+        assertTrue(checkEntered.await(5, TimeUnit.SECONDS))
+        // Sign out while the startup classification check is in flight.
+        controller.signOut()
+        assertNull(persisted.get())
+        assertNull(controller.account.value)
+
+        // Let the background classification return ORDINARY; it must NOT re-save or re-publish.
+        allowCheckReturn.countDown()
+        Thread.sleep(200)
+        assertEquals("stale classification must not write session store after signOut", 0, saveCalls.get())
+        assertNull("session store must remain cleared after signOut", persisted.get())
+        assertNull("published account must remain null after signOut", controller.account.value)
+    }
 }

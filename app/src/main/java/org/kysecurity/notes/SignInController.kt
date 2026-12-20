@@ -87,6 +87,9 @@ class SignInController(
 
     /** Restored-session checks run one at a time. */
     private val validation = Mutex()
+    /** Serializes session store and `_account` mutations between `validateNow()` and `signOut()`/sign-in. */
+    private val sessionMutationLock = Any()
+    private var sessionGeneration = 0L
 
     init {
         hosted?.let { owner -> authApi.onAuthenticatedRejection = owner::onRejection }
@@ -97,11 +100,15 @@ class SignInController(
 
     /** Called only by the keyring lifecycle, which owns hosted sessions. */
     fun publishHostedAccount(account: StoredAccount?) {
-        if (account != null) {
-            _awaitingSsoPair.value = false
-            _error.value = null
+        synchronized(sessionMutationLock) {
+            sessionGeneration++
+            if (account != null) {
+                _awaitingSsoPair.value = false
+                _error.value = null
+            }
+            _restoredCheckFailed.value = false
+            _account.value = account
         }
-        _account.value = account
     }
 
     /**
@@ -110,44 +117,48 @@ class SignInController(
      * (e.g. production origin on staging), clears it; if ordinary, marks it classified.
      */
     fun validateRestoredSession() {
-        val restored = _account.value ?: return
+        val restored = synchronized(sessionMutationLock) { _account.value } ?: return
         if (restored.authMode == AuthMode.DEMO || restored.hostedKeyring) return
         scope.launch(ioDispatcher) { validation.withLock { validateNow() } }
     }
 
     private fun validateNow() {
-        val restored = _account.value ?: return
-        if (restored.authMode == AuthMode.DEMO || restored.hostedKeyring) {
-            _restoredCheckFailed.value = false
-            return
-        }
-        _restoredCheckFailed.value = false
-        when (advertisesKeyring(restored.origin, restored.pin)) {
-            ServerMode.KEYRING -> {
-                if (_account.value == restored) hosted?.adopt(restored.copy(hostedKeyring = true))
+        val (restored, gen) = synchronized(sessionMutationLock) {
+            val cur = _account.value
+            if (cur == null || cur.authMode == AuthMode.DEMO || cur.hostedKeyring) {
+                _restoredCheckFailed.value = false
                 return
             }
-            ServerMode.DENIED -> {
-                if (_account.value == restored) {
+            _restoredCheckFailed.value = false
+            cur to sessionGeneration
+        }
+        val mode = advertisesKeyring(restored.origin, restored.pin)
+        var adoptAccount: StoredAccount? = null
+        synchronized(sessionMutationLock) {
+            if (sessionGeneration != gen || _account.value != restored) return
+            when (mode) {
+                ServerMode.KEYRING -> {
+                    adoptAccount = restored.copy(hostedKeyring = true)
+                }
+                ServerMode.DENIED -> {
+                    sessionGeneration++
                     runCatching { clearSession() }
                     runCatching { clearIdentity() }
                     _account.value = null
                 }
-                return
-            }
-            ServerMode.ORDINARY -> {
-                val classified = restored.copy(keyringClassified = true)
-                if (_account.value == restored && classified != restored) {
-                    runCatching { saveSession(classified) }
-                    _account.value = classified
+                ServerMode.ORDINARY -> {
+                    val classified = restored.copy(keyringClassified = true)
+                    if (classified != restored) {
+                        runCatching { saveSession(classified) }
+                        _account.value = classified
+                    }
                 }
-            }
-            ServerMode.UNKNOWN -> {
-                if (_account.value == restored) {
+                ServerMode.UNKNOWN -> {
                     _restoredCheckFailed.value = true
                 }
             }
         }
+        adoptAccount?.let { hosted?.adopt(it) }
     }
 
     fun clearError() {
@@ -213,16 +224,20 @@ class SignInController(
                     hosted.adopt(signedIn)
                     return@launch
                 }
-                persistSignIn(
-                    account = signedIn,
-                    identity = held,
-                    clearSession = clearSession,
-                    saveIdentity = saveIdentity,
-                    clearIdentity = clearIdentity,
-                    saveSession = saveSession,
-                )
-                _awaitingSsoPair.value = false
-                _account.value = signedIn
+                synchronized(sessionMutationLock) {
+                    sessionGeneration++
+                    persistSignIn(
+                        account = signedIn,
+                        identity = held,
+                        clearSession = clearSession,
+                        saveIdentity = saveIdentity,
+                        clearIdentity = clearIdentity,
+                        saveSession = saveSession,
+                    )
+                    _awaitingSsoPair.value = false
+                    _restoredCheckFailed.value = false
+                    _account.value = signedIn
+                }
             } catch (e: Exception) {
                 _error.value = e.message ?: "Sign-in failed."
             } finally {
@@ -364,34 +379,50 @@ class SignInController(
             hosted.adopt(stored)
             return
         }
-        persistSignIn<StoredAccount, HeldIdentity>(
-            account = stored,
-            identity = null,
-            clearSession = clearSession,
-            saveIdentity = saveIdentity,
-            clearIdentity = clearIdentity,
-            saveSession = saveSession,
-        )
-        _awaitingSsoPair.value = false
-        _account.value = stored
+        synchronized(sessionMutationLock) {
+            sessionGeneration++
+            persistSignIn<StoredAccount, HeldIdentity>(
+                account = stored,
+                identity = null,
+                clearSession = clearSession,
+                saveIdentity = saveIdentity,
+                clearIdentity = clearIdentity,
+                saveSession = saveSession,
+            )
+            _awaitingSsoPair.value = false
+            _restoredCheckFailed.value = false
+            _account.value = stored
+        }
     }
 
     fun signOut() {
-        val previous = _account.value
-        _awaitingSsoPair.value = false
-        _error.value = null
-        if (previous?.hostedKeyring == true && hosted != null) {
-            hosted.signOut()
+        val previous: StoredAccount?
+        val delegateToHosted: Boolean
+        synchronized(sessionMutationLock) {
+            previous = _account.value
+            sessionGeneration++
+            _awaitingSsoPair.value = false
+            _error.value = null
+            _restoredCheckFailed.value = false
+            delegateToHosted = previous?.hostedKeyring == true && hosted != null
+            if (!delegateToHosted) {
+                if (previous?.authMode == AuthMode.DEMO) {
+                    _account.value = null
+                } else {
+                    clearSession()
+                    clearIdentity()
+                    _account.value = null
+                }
+            }
+        }
+        if (delegateToHosted) {
+            hosted?.signOut()
             return
         }
         if (previous == null) hosted?.signOut()
         if (previous?.authMode == AuthMode.DEMO) {
-            _account.value = null
             return
         }
-        clearSession()
-        clearIdentity()
-        _account.value = null
         if (previous != null && previous.authMode == AuthMode.SESSION && previous.sessionCookie.isNotEmpty()) {
             scope.launch(ioDispatcher) {
                 runCatching {
