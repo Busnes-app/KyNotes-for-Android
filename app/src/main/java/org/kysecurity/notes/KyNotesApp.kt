@@ -22,6 +22,7 @@ import org.kysecurity.notes.core.WorkspaceCoordinator
 import org.kysecurity.notes.core.keyring.AppLinkPreflightResult
 import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
 import org.kysecurity.notes.core.keyring.KeyringSubkeyScope
+import org.kysecurity.notes.core.keyring.KeyringUiState
 import org.kysecurity.notes.core.keyring.lifecycle.HostedAppPort
 import org.kysecurity.notes.core.keyring.lifecycle.HostedSession
 import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
@@ -414,10 +415,15 @@ class KyNotesApp : Application() {
     }
 
     /**
-     * D1 opt-in toggle. Refuses when the device has no screen lock. The lifecycle stores the new
-     * policy and wipes the old cache, so the next unlock wraps the subkey under the new policy.
+     * D1 opt-in toggle. Refuses when the device has no screen lock or when a hosted keyring
+     * account is locked (preventing an unauthenticated policy downgrade from the lock screen).
+     * The lifecycle stores the new policy and wipes the old cache, so the next unlock wraps the
+     * subkey under the new policy.
      */
     fun setRequireDeviceLockForKeyring(required: Boolean): Boolean {
+        if (signInController.account.value?.hostedKeyring == true && keyring.state.value !is KeyringUiState.Ready) {
+            return false
+        }
         if (required && !DeviceLockAuthenticator.canAuthenticate(this)) return false
         if (preferencesStore.requireDeviceLockForKeyring() == required) return true
         keyring.changeDeviceLockPolicy { preferencesStore.setRequireDeviceLockForKeyring(required) }

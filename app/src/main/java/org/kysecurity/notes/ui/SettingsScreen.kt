@@ -154,9 +154,8 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.error,
                             )
-                            val canRetryUnlock = keyringState !is KeyringUiState.Locked ||
-                                keyringState.allowRetry ||
-                                keyringState.requiresDeviceAuth
+                            val canRetryUnlock = keyringState is KeyringUiState.Idle ||
+                                (keyringState is KeyringUiState.Locked && (keyringState.allowRetry || keyringState.requiresDeviceAuth))
                             if (canRetryUnlock) {
                                 Button(
                                     onClick = onUnlockKeyring,
@@ -168,6 +167,7 @@ fun SettingsScreen(
                         }
                     }
                     if (!account.keyringUnverifiedBuild) {
+                        val canChangeDeviceLock = keyringState is KeyringUiState.Ready
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -190,7 +190,10 @@ fun SettingsScreen(
                             }
                             Switch(
                                 checked = requireDeviceLockForKeyring,
-                                onCheckedChange = onToggleRequireDeviceLockForKeyring,
+                                enabled = canChangeDeviceLock,
+                                onCheckedChange = { next ->
+                                    if (canChangeDeviceLock) onToggleRequireDeviceLockForKeyring(next)
+                                },
                             )
                         }
                     }

@@ -7,6 +7,15 @@ case $variant in
   *) echo "KYNOTES_VARIANT must be KrotriPlay, KrotriGithub, KrotriFdroid or KyFdroid." >&2; exit 1 ;;
 esac
 
+# 0) Refuse to mutate lock-screen settings or set a test PIN on a physical device.
+is_qemu=$(adb shell getprop ro.kernel.qemu </dev/null 2>/dev/null | tr -d '\r')
+is_boot_qemu=$(adb shell getprop ro.boot.qemu </dev/null 2>/dev/null | tr -d '\r')
+serial=$(adb get-serialno 2>/dev/null | tr -d '\r')
+if [[ "$is_qemu" != "1" && "$is_boot_qemu" != "1" && "$serial" != emulator-* ]]; then
+  echo "Refusing to run: target adb device (${serial:-unknown}) is not an Android emulator." >&2
+  exit 1
+fi
+
 # 1) Assemble APKs BEFORE unlocking the emulator so a multi-minute cold Gradle build in CI
 #    cannot let the emulator's default 30s screen timeout auto-lock the device before tests start.
 ./gradlew --no-daemon "$@" "assemble${variant}Debug" "assemble${variant}DebugAndroidTest"
