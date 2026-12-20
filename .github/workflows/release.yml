@@ -56,15 +56,13 @@ jobs:
             :app:bundleKrotriPlayRelease \
             :app:assembleKrotriGithubRelease \
             :app:assembleKrotriFdroidRelease \
-            :app:assembleKyFdroidRelease \
             checkExportedComponentsKrotriPlayRelease \
             checkExportedComponentsKrotriGithubRelease \
-            checkExportedComponentsKrotriFdroidRelease \
-            checkExportedComponentsKyFdroidRelease
-      - name: Verify zero Google Play Services or Firebase code
+            checkExportedComponentsKrotriFdroidRelease
+      - name: Verify zero Google Play Services, Firebase, or test fixtures
         run: |
           set -euo pipefail
-          for variant in krotriPlay krotriGithub krotriFdroid kyFdroid; do
+          for variant in krotriPlay krotriGithub krotriFdroid; do
             mapping="app/build/outputs/mapping/${variant}Release/mapping.txt"
             test -f "$mapping"
             if grep -qE '^com\.google\.(firebase|android\.gms|mlkit)\.' "$mapping"; then
@@ -72,6 +70,18 @@ jobs:
               exit 1
             fi
           done
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          bundles = sorted(Path('app/build/outputs/bundle/krotriPlayRelease').glob('*.aab'))
+          apks = sorted(Path('app/build/outputs/apk').glob('*/release/*.apk'))
+          assert len(bundles) == 1, f'expected 1 Play AAB, got {bundles}'
+          assert len(apks) == 2, f'expected 2 Krotri APKs (github, fdroid), got {apks}'
+          for artifact in bundles + apks:
+              with ZipFile(artifact) as archive:
+                  fixtures = [p for p in archive.namelist() if Path(p).suffix.lower() in {'.pem', '.key', '.crt', '.p12', '.jks'}]
+                  assert not fixtures, f'{artifact} contains certificate/key fixtures: {fixtures}'
+          PY
       - name: Collect artifacts and checksums
         run: |
           set -euo pipefail
@@ -79,7 +89,6 @@ jobs:
           cp app/build/outputs/bundle/krotriPlayRelease/*.aab "release-dist/krotri-notes-${GITHUB_REF_NAME}-play.aab"
           cp app/build/outputs/apk/krotriGithub/release/*.apk "release-dist/krotri-notes-${GITHUB_REF_NAME}-github.apk"
           cp app/build/outputs/apk/krotriFdroid/release/*.apk "release-dist/krotri-notes-${GITHUB_REF_NAME}-fdroid.apk"
-          cp app/build/outputs/apk/kyFdroid/release/*.apk "release-dist/kynotes-${GITHUB_REF_NAME}-fdroid.apk"
           (cd release-dist && sha256sum * > SHA256SUMS.txt)
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.1.0
