@@ -559,6 +559,7 @@ class KeyringLifecycle(
             is VerifyOutcome.Verified -> {
                 val sealed = e.sealed
                 if (sealed == null) {
+                    runCatching { app.unpublish() }
                     vault.discard(e.ownerId)
                     logout(e.session)
                     val err = e.sealError
@@ -571,12 +572,21 @@ class KeyringLifecycle(
                     )
                     return
                 }
-                vault.commit(sealed)
-                refreshCached()
-                commitSession(e.session)
+                try {
+                    vault.commit(sealed)
+                    refreshCached()
+                    commitSession(e.session)
+                } catch (x: Exception) {
+                    runCatching { app.unpublish() }
+                    vault.discard(e.ownerId)
+                    logout(e.session)
+                    setState(locked(x.message ?: "Could not save encryption key to device security hardware.", origin))
+                    return
+                }
                 goReady(o.restoredSessions)
             }
             else -> {
+                runCatching { app.unpublish() }
                 vault.discard(e.ownerId)
                 logout(e.session)
                 setState(verifyFailure(o, origin, e.fresh))
@@ -668,11 +678,20 @@ class KeyringLifecycle(
 
     private fun unlockVerified(e: Event.UnlockVerified) {
         closeOwnFence(e.fence)
-        if (e.epoch != epoch) return
-        val origin = session?.origin ?: return
+        if (e.epoch != epoch) {
+            runCatching { app.unpublish() }
+            return
+        }
+        val origin = session?.origin ?: run {
+            runCatching { app.unpublish() }
+            return
+        }
         when (val o = e.outcome) {
             is VerifyOutcome.Verified -> goReady(o.restoredSessions)
-            else -> setState(verifyFailure(o, KeyringOriginPolicy.normalizeOrigin(origin), fresh = false))
+            else -> {
+                runCatching { app.unpublish() }
+                setState(verifyFailure(o, KeyringOriginPolicy.normalizeOrigin(origin), fresh = false))
+            }
         }
     }
 
@@ -923,10 +942,12 @@ class KeyringLifecycle(
                 logout(e.session)
             }
             is Event.SignInVerified -> {
+                runCatching { app.unpublish() }
                 e.sealed?.record?.fill(0)
                 vault.discard(e.ownerId)
                 logout(e.session)
             }
+            is Event.UnlockVerified -> runCatching { app.unpublish() }
             is Event.Opened -> (e.result as? SubkeyOpenResult.Loaded)?.subkey?.fill(0)
             is Event.Failed -> e.cleanup()
             is Event.Dropped -> e.cleanup()
