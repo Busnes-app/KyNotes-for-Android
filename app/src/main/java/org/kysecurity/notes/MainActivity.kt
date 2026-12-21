@@ -310,8 +310,8 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         } else if (!active.hostedKeyring && !active.keyringClassified) {
-                            LaunchedEffect(active.origin, active.userId, active.deviceId, restoredCheckFailed) {
-                                if (!restoredCheckFailed) {
+                            LaunchedEffect(active.origin, active.userId, active.deviceId) {
+                                if (!app.signInController.restoredCheckFailed.value) {
                                     app.signInController.validateRestoredSession()
                                 }
                             }
