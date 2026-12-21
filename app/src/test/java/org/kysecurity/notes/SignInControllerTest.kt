@@ -255,4 +255,97 @@ class SignInControllerTest {
         assertNull("session store must remain cleared after signOut", persisted.get())
         assertNull("published account must remain null after signOut", controller.account.value)
     }
+
+    @Test
+    fun signOutAfterKeyringClassificationPreventsAdoptingRestoredSession() {
+        val restored = StoredAccount(
+            origin = "https://notes.hosted.test",
+            pin = null,
+            authMode = AuthMode.PAIRED_DEVICE,
+            userId = "usr-1",
+            username = "alice",
+            role = "paired device",
+            sessionCookie = "",
+            csrfToken = "",
+            deviceId = "dev-1",
+            deviceSecret = "sec-1",
+            deviceFingerprint = "fp-1",
+            devicePrivateKeyB64 = "priv-1",
+            hostedKeyring = false,
+            keyringClassified = false,
+        )
+        val persisted = AtomicReference<StoredAccount?>(restored)
+        val beforeAdoptReached = CountDownLatch(1)
+        val allowAdoptResume = CountDownLatch(1)
+        val adoptCalls = AtomicInteger(0)
+        val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { persisted.get() },
+            saveSession = { acct -> persisted.set(acct) },
+            clearSession = { persisted.set(null) },
+            hosted = object : HostedSessionOwner {
+                override fun onRejection(rejection: AuthenticatedRejection) = Unit
+                override fun signOut() = Unit
+                override fun adopt(account: StoredAccount) {
+                    adoptCalls.incrementAndGet()
+                    persisted.set(account)
+                }
+            },
+            advertisesKeyring = { _, _ -> ServerMode.KEYRING },
+            ioDispatcher = Dispatchers.IO,
+            scope = appScope,
+            beforeRestoredKeyringAdopt = {
+                beforeAdoptReached.countDown()
+                allowAdoptResume.await(5, TimeUnit.SECONDS)
+            },
+        )
+
+        assertTrue(beforeAdoptReached.await(5, TimeUnit.SECONDS))
+        // User signs out after classification chose KEYRING but before adoption runs.
+        controller.signOut()
+        assertNull(persisted.get())
+        assertNull(controller.account.value)
+
+        // Resume adoption; generation advanced so adopt must be cancelled and nothing restored.
+        allowAdoptResume.countDown()
+        Thread.sleep(200)
+        assertEquals("stale keyring adoption must not run after signOut", 0, adoptCalls.get())
+        assertNull("session credential must not be restored after signOut", persisted.get())
+        assertNull("account must remain null after signOut", controller.account.value)
+    }
+
+    @Test
+    fun passwordSignInRefusesKeyringServerInsteadOfAdoptingEmptyToken() {
+        val adoptCalls = AtomicInteger(0)
+        val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { null },
+            saveSession = {},
+            clearSession = {},
+            hosted = object : HostedSessionOwner {
+                override fun onRejection(rejection: AuthenticatedRejection) = Unit
+                override fun signOut() = Unit
+                override fun adopt(account: StoredAccount) {
+                    adoptCalls.incrementAndGet()
+                }
+            },
+            advertisesKeyring = { _, _ -> ServerMode.KEYRING },
+            ioDispatcher = Dispatchers.IO,
+            scope = appScope,
+        )
+
+        controller.signInWithPassword("https://notes.hosted.test", "alice", "secret".toCharArray())
+        val deadline = System.currentTimeMillis() + 3000
+        while (controller.error.value == null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+        assertNotNull("password sign-in against a keyring server must surface an error", controller.error.value)
+        assertEquals("password cookie session must never be adopted as a hosted keyring session", 0, adoptCalls.get())
+        assertNull(controller.account.value)
+    }
 }

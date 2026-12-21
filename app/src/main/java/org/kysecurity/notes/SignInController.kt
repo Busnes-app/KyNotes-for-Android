@@ -65,6 +65,7 @@ class SignInController(
     private val allowLoopbackReviewHttp: Boolean = false,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
+    private val beforeRestoredKeyringAdopt: () -> Unit = {},
 ) {
     // A restored ordinary session is unclassified until this start's check succeeds: a stored
     // "classified" flag is never trusted on its own, so no ordinary identity opens before the check.
@@ -133,12 +134,17 @@ class SignInController(
             cur to sessionGeneration
         }
         val mode = advertisesKeyring(restored.origin, restored.pin)
-        var adoptAccount: StoredAccount? = null
+        if (mode == ServerMode.KEYRING) {
+            beforeRestoredKeyringAdopt()
+        }
         synchronized(sessionMutationLock) {
             if (sessionGeneration != gen || _account.value != restored) return
             when (mode) {
                 ServerMode.KEYRING -> {
-                    adoptAccount = restored.copy(hostedKeyring = true)
+                    sessionGeneration++
+                    val adopted = restored.copy(hostedKeyring = true)
+                    _account.value = adopted
+                    hosted?.adopt(adopted)
                 }
                 ServerMode.DENIED -> {
                     sessionGeneration++
@@ -158,7 +164,6 @@ class SignInController(
                 }
             }
         }
-        adoptAccount?.let { hosted?.adopt(it) }
     }
 
     fun clearError() {
@@ -183,11 +188,18 @@ class SignInController(
                 if (preMode == ServerMode.DENIED) {
                     throw DeniedOriginException()
                 }
+                if (preMode == ServerMode.KEYRING && hosted != null) {
+                    throw IllegalStateException("This server requires browser SSO sign-in.")
+                }
                 val (signedIn, held) = authApi.loginWithPassword(origin, username, password).use { res ->
                     val mode = advertisesKeyring(res.origin, null)
                     if (mode == ServerMode.DENIED) {
                         runCatching { authApi.logout(res.origin, res.sessionCookie, res.csrfToken, null) }
                         throw DeniedOriginException()
+                    }
+                    if (mode == ServerMode.KEYRING && hosted != null) {
+                        runCatching { authApi.logout(res.origin, res.sessionCookie, res.csrfToken, null) }
+                        throw IllegalStateException("This server requires browser SSO sign-in.")
                     }
                     val hostedKeyring = mode == ServerMode.KEYRING
                     val unlocked = if (hostedKeyring) null else authApi.unlockOrCreatePasswordIdentity(res)
@@ -217,12 +229,6 @@ class SignInController(
                         )
                     }
                     stored to heldIdentity
-                }
-                if (signedIn.hostedKeyring && hosted != null) {
-                    held?.close()
-                    _awaitingSsoPair.value = false
-                    hosted.adopt(signedIn)
-                    return@launch
                 }
                 synchronized(sessionMutationLock) {
                     sessionGeneration++
@@ -334,6 +340,7 @@ class SignInController(
     }
 
     private fun completeDevicePairing(pairUri: PairUri) {
+        val startGen = synchronized(sessionMutationLock) { sessionGeneration }
         val preMode = if (isHostedKeyringOrigin(pairUri.origin)) {
             ServerMode.KEYRING
         } else {
@@ -374,12 +381,16 @@ class SignInController(
                 keyringClassified = mode != ServerMode.UNKNOWN,
             )
         }
-        if (stored.hostedKeyring && hosted != null) {
-            _awaitingSsoPair.value = false
-            hosted.adopt(stored)
-            return
-        }
         synchronized(sessionMutationLock) {
+            if (sessionGeneration != startGen) return
+            if (stored.hostedKeyring && hosted != null) {
+                sessionGeneration++
+                _awaitingSsoPair.value = false
+                _restoredCheckFailed.value = false
+                _account.value = stored
+                hosted.adopt(stored)
+                return
+            }
             sessionGeneration++
             persistSignIn<StoredAccount, HeldIdentity>(
                 account = stored,
@@ -397,29 +408,26 @@ class SignInController(
 
     fun signOut() {
         val previous: StoredAccount?
-        val delegateToHosted: Boolean
         synchronized(sessionMutationLock) {
             previous = _account.value
             sessionGeneration++
             _awaitingSsoPair.value = false
             _error.value = null
             _restoredCheckFailed.value = false
-            delegateToHosted = previous?.hostedKeyring == true && hosted != null
-            if (!delegateToHosted) {
-                if (previous?.authMode == AuthMode.DEMO) {
-                    _account.value = null
-                } else {
-                    clearSession()
-                    clearIdentity()
-                    _account.value = null
-                }
+            val delegateToHosted = previous?.hostedKeyring == true && hosted != null
+            if (delegateToHosted) {
+                hosted.signOut()
+                return
             }
+            if (previous?.authMode == AuthMode.DEMO) {
+                _account.value = null
+            } else {
+                clearSession()
+                clearIdentity()
+                _account.value = null
+            }
+            if (previous == null) hosted?.signOut()
         }
-        if (delegateToHosted) {
-            hosted?.signOut()
-            return
-        }
-        if (previous == null) hosted?.signOut()
         if (previous?.authMode == AuthMode.DEMO) {
             return
         }
