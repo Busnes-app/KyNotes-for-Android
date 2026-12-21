@@ -4,6 +4,7 @@ import android.net.http.X509TrustManagerExtensions
 import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.Tls
 import org.kysecurity.notes.core.floorTls
+import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
 import java.security.KeyStore
 import java.security.cert.CertificateException
 import java.util.concurrent.ConcurrentHashMap
@@ -32,6 +33,10 @@ object DeviceTls {
                 ?: throw CertificateException("Missing target host for TLS validation")
             ofHost(clean).contextFor(clean, pin)
         }
-        return AuthApi(tls = tls, allowLoopbackHttp = false)
+        return AuthApi(
+            tls = tls,
+            allowLoopbackHttp = false,
+            deniesOrigin = { KeyringOriginPolicy.isProductionOriginBlockedInStaging(it, BuildConfig.IS_STAGING) },
+        )
     }
 }

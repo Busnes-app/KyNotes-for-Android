@@ -6,16 +6,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.kysecurity.notes.core.AuthApi
+import org.kysecurity.notes.core.AuthenticatedRejection
 import org.kysecurity.notes.core.PairUri
+import org.kysecurity.notes.keyring.ServerMode
+import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.StoredAccount
 import java.net.InetSocketAddress
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class SignInControllerTest {
@@ -83,5 +89,299 @@ class SignInControllerTest {
         assertTrue(stored.devicePrivateKeyB64.isNotEmpty())
         assertEquals(stored, controller.account.value)
         assertTrue(!controller.awaitingSsoPair.value)
+    }
+
+    @Test
+    fun restoredOrdinarySessionStaysUnclassifiedUntilServerCheckAndAdoptsKeyringOnFlip() {
+        val restored = StoredAccount(
+            origin = "https://notes.example.test",
+            pin = null,
+            authMode = AuthMode.SESSION,
+            userId = "usr-1",
+            username = "alice",
+            role = "user",
+            sessionCookie = "sess",
+            csrfToken = "csrf",
+            deviceId = "dev-1",
+            deviceSecret = "",
+            deviceFingerprint = "",
+            devicePrivateKeyB64 = "",
+            hostedKeyring = false,
+            keyringClassified = true, // stale persisted flag must not bypass startup check
+        )
+        val checkStarted = CountDownLatch(1)
+        val allowCheck = CountDownLatch(1)
+        val adopted = AtomicReference<StoredAccount?>(null)
+        val adoptedLatch = CountDownLatch(1)
+        val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { restored },
+            saveSession = {},
+            clearSession = {},
+            hosted = object : HostedSessionOwner {
+                override fun onRejection(rejection: AuthenticatedRejection) = Unit
+                override fun signOut() = Unit
+                override fun adopt(account: StoredAccount) {
+                    adopted.set(account)
+                    adoptedLatch.countDown()
+                }
+            },
+            advertisesKeyring = { _, _ ->
+                checkStarted.countDown()
+                allowCheck.await(5, TimeUnit.SECONDS)
+                ServerMode.KEYRING
+            },
+            ioDispatcher = Dispatchers.IO,
+            scope = appScope,
+        )
+
+        assertTrue(checkStarted.await(5, TimeUnit.SECONDS))
+        assertFalse("restored ordinary session must start unclassified", controller.account.value!!.keyringClassified)
+        allowCheck.countDown()
+        assertTrue(adoptedLatch.await(5, TimeUnit.SECONDS))
+        assertTrue("server flip to keyring hands off to HostedSessionOwner", adopted.get()!!.hostedKeyring)
+    }
+
+    @Test
+    fun deniedStagingOriginClearsRestoredSessionAndBlocksPairingBeforeNetwork() {
+        val hits = AtomicInteger(0)
+        server.createContext("/api/v1/devices/register") { ex ->
+            hits.incrementAndGet()
+            val body = """{"deviceId":"d","deviceSecret":"s","fingerprint":"f"}""".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+
+        val cleared = CountDownLatch(1)
+        val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = {
+                StoredAccount(
+                    origin = "https://notes.krotri.app",
+                    pin = null,
+                    authMode = AuthMode.SESSION,
+                    userId = "usr-1",
+                    username = "alice",
+                    role = "user",
+                    sessionCookie = "s",
+                    csrfToken = "c",
+                    deviceId = "",
+                    deviceSecret = "",
+                    deviceFingerprint = "",
+                    devicePrivateKeyB64 = "",
+                )
+            },
+            saveSession = {},
+            clearSession = { cleared.countDown() },
+            advertisesKeyring = { _, _ -> ServerMode.DENIED },
+            ioDispatcher = Dispatchers.IO,
+            scope = appScope,
+        )
+        assertTrue(cleared.await(5, TimeUnit.SECONDS))
+        val deadline = System.currentTimeMillis() + 3000
+        while (controller.account.value != null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+        assertNull(controller.account.value)
+
+        val tok = "eyJzdWIiOiJ1c3JfMDEyMyIsImV4cCI6MTkwMDAwMDAwMH0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        controller.pairDevice(PairUri(origin = origin, token = tok, pin = null))
+        val errDeadline = System.currentTimeMillis() + 3000
+        while (controller.error.value == null && System.currentTimeMillis() < errDeadline) {
+            Thread.sleep(10)
+        }
+        assertNotNull(controller.error.value)
+        assertEquals("denied origin must never be contacted", 0, hits.get())
+    }
+
+    @Test
+    fun signOutDuringRestoredSessionCheckPreventsRestoringClearedSession() {
+        val restored = StoredAccount(
+            origin = "https://notes.selfhosted.test",
+            pin = null,
+            authMode = AuthMode.PAIRED_DEVICE,
+            userId = "usr-1",
+            username = "alice",
+            role = "paired device",
+            sessionCookie = "",
+            csrfToken = "",
+            deviceId = "dev-1",
+            deviceSecret = "sec-1",
+            deviceFingerprint = "fp-1",
+            devicePrivateKeyB64 = "priv-1",
+            hostedKeyring = false,
+            keyringClassified = false,
+        )
+        val persisted = AtomicReference<StoredAccount?>(restored)
+        val checkEntered = CountDownLatch(1)
+        val allowCheckReturn = CountDownLatch(1)
+        val saveCalls = AtomicInteger(0)
+        val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { persisted.get() },
+            saveSession = { acct ->
+                saveCalls.incrementAndGet()
+                persisted.set(acct)
+            },
+            clearSession = { persisted.set(null) },
+            advertisesKeyring = { _, _ ->
+                checkEntered.countDown()
+                allowCheckReturn.await(5, TimeUnit.SECONDS)
+                ServerMode.ORDINARY
+            },
+            ioDispatcher = Dispatchers.IO,
+            scope = appScope,
+        )
+
+        assertTrue(checkEntered.await(5, TimeUnit.SECONDS))
+        // Sign out while the startup classification check is in flight.
+        controller.signOut()
+        assertNull(persisted.get())
+        assertNull(controller.account.value)
+
+        // Let the background classification return ORDINARY; it must NOT re-save or re-publish.
+        allowCheckReturn.countDown()
+        Thread.sleep(200)
+        assertEquals("stale classification must not write session store after signOut", 0, saveCalls.get())
+        assertNull("session store must remain cleared after signOut", persisted.get())
+        assertNull("published account must remain null after signOut", controller.account.value)
+    }
+
+    @Test
+    fun signOutAfterKeyringClassificationPreventsAdoptingRestoredSession() {
+        val restored = StoredAccount(
+            origin = "https://notes.hosted.test",
+            pin = null,
+            authMode = AuthMode.PAIRED_DEVICE,
+            userId = "usr-1",
+            username = "alice",
+            role = "paired device",
+            sessionCookie = "",
+            csrfToken = "",
+            deviceId = "dev-1",
+            deviceSecret = "sec-1",
+            deviceFingerprint = "fp-1",
+            devicePrivateKeyB64 = "priv-1",
+            hostedKeyring = false,
+            keyringClassified = false,
+        )
+        val persisted = AtomicReference<StoredAccount?>(restored)
+        val beforeAdoptReached = CountDownLatch(1)
+        val allowAdoptResume = CountDownLatch(1)
+        val adoptCalls = AtomicInteger(0)
+        val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { persisted.get() },
+            saveSession = { acct -> persisted.set(acct) },
+            clearSession = { persisted.set(null) },
+            hosted = object : HostedSessionOwner {
+                override fun onRejection(rejection: AuthenticatedRejection) = Unit
+                override fun signOut() = Unit
+                override fun adopt(account: StoredAccount) {
+                    adoptCalls.incrementAndGet()
+                    persisted.set(account)
+                }
+            },
+            advertisesKeyring = { _, _ -> ServerMode.KEYRING },
+            ioDispatcher = Dispatchers.IO,
+            scope = appScope,
+            beforeRestoredKeyringAdopt = {
+                beforeAdoptReached.countDown()
+                allowAdoptResume.await(5, TimeUnit.SECONDS)
+            },
+        )
+
+        assertTrue(beforeAdoptReached.await(5, TimeUnit.SECONDS))
+        // User signs out after classification chose KEYRING but before adoption runs.
+        controller.signOut()
+        assertNull(persisted.get())
+        assertNull(controller.account.value)
+
+        // Resume adoption; generation advanced so adopt must be cancelled and nothing restored.
+        allowAdoptResume.countDown()
+        Thread.sleep(200)
+        assertEquals("stale keyring adoption must not run after signOut", 0, adoptCalls.get())
+        assertNull("session credential must not be restored after signOut", persisted.get())
+        assertNull("account must remain null after signOut", controller.account.value)
+    }
+
+    @Test
+    fun passwordSignInRefusesKeyringServerInsteadOfAdoptingEmptyToken() {
+        val adoptCalls = AtomicInteger(0)
+        val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { null },
+            saveSession = {},
+            clearSession = {},
+            hosted = object : HostedSessionOwner {
+                override fun onRejection(rejection: AuthenticatedRejection) = Unit
+                override fun signOut() = Unit
+                override fun adopt(account: StoredAccount) {
+                    adoptCalls.incrementAndGet()
+                }
+            },
+            advertisesKeyring = { _, _ -> ServerMode.KEYRING },
+            ioDispatcher = Dispatchers.IO,
+            scope = appScope,
+        )
+
+        controller.signInWithPassword("https://notes.hosted.test", "alice", "secret".toCharArray())
+        val deadline = System.currentTimeMillis() + 3000
+        while (controller.error.value == null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+        assertNotNull("password sign-in against a keyring server must surface an error", controller.error.value)
+        assertEquals("password cookie session must never be adopted as a hosted keyring session", 0, adoptCalls.get())
+        assertNull(controller.account.value)
+    }
+
+    @Test
+    fun pairingWithUnknownClassificationSurfacesRetryInsteadOfInfiniteSpinner() {
+        server.createContext("/api/v1/devices/register") { ex ->
+            val body = """{"deviceId":"dev_0123456789abcdefghjkmnpqrs","deviceSecret":"sec_xyz","fingerprint":"fp-1"}""".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+
+        val persisted = AtomicReference<StoredAccount?>(null)
+        val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { persisted.get() },
+            saveSession = { acct -> persisted.set(acct) },
+            clearSession = { persisted.set(null) },
+            advertisesKeyring = { _, _ -> ServerMode.UNKNOWN },
+            ioDispatcher = Dispatchers.IO,
+            scope = appScope,
+        )
+
+        val tok = "eyJzdWIiOiJ1c3JfMDEyMyIsImV4cCI6MTkwMDAwMDAwMH0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        controller.pairDevice(PairUri(origin = origin, token = tok, pin = null))
+        val deadline = System.currentTimeMillis() + 3000
+        while (controller.account.value == null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+        assertNotNull(controller.account.value)
+        assertFalse(controller.account.value!!.keyringClassified)
+        assertTrue(
+            "unclassified account must surface retry/sign-out UI instead of spinning forever",
+            controller.restoredCheckFailed.value,
+        )
     }
 }

@@ -91,6 +91,17 @@ class RealServerTest {
             assertTrue("Setup failed (${setupRes.status}): ${setupRes.body}", setupRes.status in 200..299)
 
             // Client A (Android): sign in, create PQ identity, create notebook + section + rich-text page.
+            // Also verify single-tenant sso-config reports hosted=false and native keyring routes stay disabled (404).
+            val ssoCfg = authApi.ssoConfig(origin)
+            assertTrue("Single-tenant server must not advertise hosted mode", !ssoCfg.hosted)
+            val nativeStartStatus = authApi.sendRaw(
+                origin,
+                "POST",
+                "/api/v1/auth/native/oidc/start",
+                """{"keyring_pk":"x","code_challenge":"y","code_challenge_method":"S256"}""".toByteArray(StandardCharsets.UTF_8),
+            ).status
+            assertEquals("Single-tenant server must return 404 on native keyring OIDC start", 404, nativeStartStatus)
+
             val notesClient = NotesClient(authApi)
             val signInA = authApi.loginWithPassword(origin, "alice", alicePassword.toCharArray())
             val credsA = SessionCredentials(origin, null, signInA.sessionCookie, signInA.csrfToken)
