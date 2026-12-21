@@ -310,6 +310,11 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         } else if (!active.hostedKeyring && !active.keyringClassified) {
+                            LaunchedEffect(active.origin, active.userId, active.deviceId, restoredCheckFailed) {
+                                if (!restoredCheckFailed) {
+                                    app.signInController.validateRestoredSession()
+                                }
+                            }
                             Surface(modifier = Modifier.fillMaxSize()) {
                                 if (restoredCheckFailed) {
                                     Column(

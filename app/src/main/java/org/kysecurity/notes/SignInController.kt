@@ -241,7 +241,7 @@ class SignInController(
                         saveSession = saveSession,
                     )
                     _awaitingSsoPair.value = false
-                    _restoredCheckFailed.value = false
+                    _restoredCheckFailed.value = !signedIn.hostedKeyring && !signedIn.keyringClassified
                     _account.value = signedIn
                 }
             } catch (e: Exception) {
@@ -401,7 +401,7 @@ class SignInController(
                 saveSession = saveSession,
             )
             _awaitingSsoPair.value = false
-            _restoredCheckFailed.value = false
+            _restoredCheckFailed.value = !stored.hostedKeyring && !stored.keyringClassified
             _account.value = stored
         }
     }

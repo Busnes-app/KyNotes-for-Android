@@ -348,4 +348,40 @@ class SignInControllerTest {
         assertEquals("password cookie session must never be adopted as a hosted keyring session", 0, adoptCalls.get())
         assertNull(controller.account.value)
     }
+
+    @Test
+    fun pairingWithUnknownClassificationSurfacesRetryInsteadOfInfiniteSpinner() {
+        server.createContext("/api/v1/devices/register") { ex ->
+            val body = """{"deviceId":"dev_0123456789abcdefghjkmnpqrs","deviceSecret":"sec_xyz","fingerprint":"fp-1"}""".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+
+        val persisted = AtomicReference<StoredAccount?>(null)
+        val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val controller = SignInController(
+            authApi = api,
+            loadSession = { persisted.get() },
+            saveSession = { acct -> persisted.set(acct) },
+            clearSession = { persisted.set(null) },
+            advertisesKeyring = { _, _ -> ServerMode.UNKNOWN },
+            ioDispatcher = Dispatchers.IO,
+            scope = appScope,
+        )
+
+        val tok = "eyJzdWIiOiJ1c3JfMDEyMyIsImV4cCI6MTkwMDAwMDAwMH0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        controller.pairDevice(PairUri(origin = origin, token = tok, pin = null))
+        val deadline = System.currentTimeMillis() + 3000
+        while (controller.account.value == null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+        assertNotNull(controller.account.value)
+        assertFalse(controller.account.value!!.keyringClassified)
+        assertTrue(
+            "unclassified account must surface retry/sign-out UI instead of spinning forever",
+            controller.restoredCheckFailed.value,
+        )
+    }
 }

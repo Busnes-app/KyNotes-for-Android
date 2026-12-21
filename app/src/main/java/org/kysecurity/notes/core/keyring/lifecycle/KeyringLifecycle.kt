@@ -678,10 +678,7 @@ class KeyringLifecycle(
 
     private fun unlockVerified(e: Event.UnlockVerified) {
         closeOwnFence(e.fence)
-        if (e.epoch != epoch) {
-            runCatching { app.unpublish() }
-            return
-        }
+        if (e.epoch != epoch) return
         val origin = session?.origin ?: run {
             runCatching { app.unpublish() }
             return
@@ -852,6 +849,12 @@ class KeyringLifecycle(
         epoch++
         closeFence()
         clearFlow()
+        if (!published && verifying != null) {
+            // Wipe any identity staged by the cancelled epoch before a newer epoch can start;
+            // stale events arriving later never call app.unpublish() so they cannot touch a newer Ready state.
+            runCatching { app.unpublish() }
+        }
+        verifying = null
         val reason = settle ?: return
         if (!_state.value.inProgress()) return
         val origin = lastOrigin()?.let { KeyringOriginPolicy.normalizeOrigin(it) }
@@ -942,12 +945,10 @@ class KeyringLifecycle(
                 logout(e.session)
             }
             is Event.SignInVerified -> {
-                runCatching { app.unpublish() }
                 e.sealed?.record?.fill(0)
                 vault.discard(e.ownerId)
                 logout(e.session)
             }
-            is Event.UnlockVerified -> runCatching { app.unpublish() }
             is Event.Opened -> (e.result as? SubkeyOpenResult.Loaded)?.subkey?.fill(0)
             is Event.Failed -> e.cleanup()
             is Event.Dropped -> e.cleanup()
