@@ -521,7 +521,6 @@ class KyNotesApp : Application() {
             "/api/v1/sync/pending",
             "/api/v1/me/identity",
             "/api/v1/auth/sso/keyring-binding",
-            "/api/v1/containers",
         )
     }
 }
