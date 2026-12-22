@@ -1,0 +1,51 @@
+{
+  "min_sdk": 31,
+  "aab_sig_base": "RELEASE",
+  "artifacts": [
+    {
+      "output_key": "play_aab_sha256",
+      "kind": "aab",
+      "app_id": "org.kysecurity.notes",
+      "brand": "krotri",
+      "channel": "play",
+      "unsigned_name": "krotri-notes-{tag}-play-unsigned.aab",
+      "signed_name": "krotri-notes-{tag}-play.aab",
+      "expected_so": [
+        "base/lib/arm64-v8a/libandroidx.graphics.path.so",
+        "base/lib/armeabi-v7a/libandroidx.graphics.path.so",
+        "base/lib/x86/libandroidx.graphics.path.so",
+        "base/lib/x86_64/libandroidx.graphics.path.so"
+      ]
+    },
+    {
+      "output_key": "github_apk_sha256",
+      "kind": "apk",
+      "app_id": "org.kysecurity.notes",
+      "brand": "krotri",
+      "channel": "github",
+      "unsigned_name": "krotri-notes-{tag}-github-unsigned.apk",
+      "signed_name": "krotri-notes-{tag}-github.apk",
+      "expected_so": [
+        "lib/arm64-v8a/libandroidx.graphics.path.so",
+        "lib/armeabi-v7a/libandroidx.graphics.path.so",
+        "lib/x86/libandroidx.graphics.path.so",
+        "lib/x86_64/libandroidx.graphics.path.so"
+      ]
+    },
+    {
+      "output_key": "fdroid_apk_sha256",
+      "kind": "apk",
+      "app_id": "org.kysecurity.notes",
+      "brand": "krotri",
+      "channel": "fdroid",
+      "unsigned_name": "krotri-notes-{tag}-fdroid-unsigned.apk",
+      "signed_name": "krotri-notes-{tag}-fdroid.apk",
+      "expected_so": [
+        "lib/arm64-v8a/libandroidx.graphics.path.so",
+        "lib/armeabi-v7a/libandroidx.graphics.path.so",
+        "lib/x86/libandroidx.graphics.path.so",
+        "lib/x86_64/libandroidx.graphics.path.so"
+      ]
+    }
+  ]
+}
