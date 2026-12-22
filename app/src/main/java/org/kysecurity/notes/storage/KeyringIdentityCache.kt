@@ -3,6 +3,7 @@ package org.kysecurity.notes.storage
 import android.content.Context
 import org.json.JSONObject
 import org.kysecurity.notes.core.ServerIdentityRecord
+import org.kysecurity.notes.core.deleteFully
 import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
 import org.kysecurity.notes.core.keyring.KeyringProtocol
 import java.io.File
@@ -74,10 +75,10 @@ class KeyringIdentityCache(private val dir: File) {
     }
 
     @Synchronized
-    fun clear(origin: String, userId: String) {
+    fun clear(origin: String, userId: String): Boolean {
         val norm = KeyringOriginPolicy.normalizeOrigin(origin)
-        if (norm.isBlank() || userId.isBlank()) return
-        fileFor(norm, userId).delete()
+        if (norm.isBlank() || userId.isBlank()) return true
+        return deleteFully(fileFor(norm, userId))
     }
 
     @Synchronized

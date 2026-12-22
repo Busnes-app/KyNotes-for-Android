@@ -3,7 +3,10 @@ package org.kysecurity.notes.storage
 import android.content.Context
 import org.json.JSONObject
 import org.kysecurity.notes.BuildConfig
+import org.kysecurity.notes.core.WipeTarget
+import org.kysecurity.notes.core.deleteFully
 import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
+import org.kysecurity.notes.core.writeDurably
 import org.kysecurity.notes.keyring.KeyringOriginMemory
 import org.kysecurity.notes.ui.ThemeMode
 import org.kysecurity.notes.ui.ThemeSelection
@@ -36,6 +39,10 @@ data class StoredAccount(
     val keyringState: String = "",
     /** Set once the server's settings showed it is not a keyring server; until then no identity opens. */
     val keyringClassified: Boolean = false,
+    /** Hosted session the server refused: locked, nothing deleted, until a newer success or sign-in. */
+    val keyringPaused: Boolean = false,
+    /** When the server last accepted the hosted session, by this device's clock. */
+    val keyringVerifiedAtMs: Long = 0L,
 )
 
 /** Stores the active account credentials sealed under an Android Keystore AES-256-GCM key. */
@@ -77,6 +84,8 @@ class SessionStore(context: Context) {
                 keyringClientId = json.optString("keyringClientId", ""),
                 keyringState = json.optString("keyringState", ""),
                 keyringClassified = json.optBoolean("keyringClassified", false),
+                keyringPaused = json.optBoolean("keyringPaused", false),
+                keyringVerifiedAtMs = json.optLong("keyringVerifiedAtMs", 0L),
             )
         } catch (_: Exception) {
             null
@@ -108,16 +117,12 @@ class SessionStore(context: Context) {
             .put("keyringClientId", account.keyringClientId)
             .put("keyringState", account.keyringState)
             .put("keyringClassified", account.keyringClassified)
+            .put("keyringPaused", account.keyringPaused)
+            .put("keyringVerifiedAtMs", account.keyringVerifiedAtMs)
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
-            val sealed = cipher.seal(plaintext, AAD)
-            val tmp = File(file.parentFile, "${file.name}.tmp")
-            tmp.writeBytes(sealed)
-            if (!tmp.renameTo(file)) {
-                file.writeBytes(sealed)
-                tmp.delete()
-            }
+            writeDurably(file, cipher.seal(plaintext, AAD))
         } finally {
             plaintext.fill(0)
         }
@@ -126,6 +131,16 @@ class SessionStore(context: Context) {
     @Synchronized
     fun clear() {
         if (file.exists()) file.delete()
+    }
+
+    /** Deletes the saved session if it is [target]'s or unreadable. False if it is left behind. */
+    @Synchronized
+    fun clearFor(target: WipeTarget): Boolean {
+        val saved = load()
+        if (saved != null && (saved.origin != target.origin || saved.userId != target.userId || saved.deviceId != target.deviceId)) {
+            return true
+        }
+        return deleteFully(file)
     }
 
     companion object {

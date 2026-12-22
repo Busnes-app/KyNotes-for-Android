@@ -193,6 +193,21 @@ class NotesKeyringCryptoTest {
         assertArrayEquals(createdPriv, staged2!!.keyPair.privateKey)
         staged2!!.close()
 
+        // A 401 the server did not write (no error code) is an outage too: the cached copy still opens.
+        getStatusOverride = 401
+        getBodyOverride = "<html>proxy</html>"
+        val outcomeProxy = NotesKeyringCrypto.verify(
+            api = api,
+            session = session(),
+            scope = scope,
+            subkey = subkey,
+            fence = WriteFence(),
+            loadCachedRecord = { _, _ -> cached },
+            saveCachedRecord = { _, _, _ -> },
+            onVerifiedIdentity = { it.close() },
+        )
+        assertEquals(VerifyOutcome.Verified(0), outcomeProxy)
+
         // Offline cold-start unlock falls back to the cached keyring/1 ciphertext envelope.
         server.stop(0)
         var stagedOffline: HeldIdentity? = null

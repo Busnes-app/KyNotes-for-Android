@@ -4,9 +4,11 @@ import android.content.Context
 import org.json.JSONObject
 import org.kysecurity.notes.core.IdentityCrypto
 import org.kysecurity.notes.core.IdentityKeyPair
+import org.kysecurity.notes.core.deleteFully
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 
 class HeldIdentity(
     val userId: String,
@@ -82,6 +84,20 @@ class IdentityVault(context: Context) {
     @Synchronized
     fun clear() {
         if (file.exists()) file.delete()
+    }
+
+    /** Deletes the identity unless it is sealed to another user. False if it is left behind. */
+    @Synchronized
+    fun clearFor(userId: String): Boolean {
+        if (!file.exists()) return true
+        try {
+            cipher.open(file.readBytes(), aadFor(userId)).fill(0)
+        } catch (_: AEADBadTagException) {
+            return true
+        } catch (_: Exception) {
+            // No one can open it; it goes with the account signing out.
+        }
+        return deleteFully(file)
     }
 
     private fun aadFor(userId: String): ByteArray =

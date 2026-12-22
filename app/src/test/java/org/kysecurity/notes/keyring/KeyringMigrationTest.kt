@@ -18,6 +18,8 @@ import org.kysecurity.notes.core.keyring.lifecycle.FakeApp
 import org.kysecurity.notes.core.keyring.lifecycle.FakeServer
 import org.kysecurity.notes.core.keyring.lifecycle.FakeVault
 import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
+import org.kysecurity.notes.core.keyring.lifecycle.RequestOrder
+import org.kysecurity.notes.core.keyring.lifecycle.SessionCheck
 import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.StoredAccount
 
@@ -64,7 +66,9 @@ class KeyringMigrationTest {
         val d = StandardTestDispatcher(testScheduler)
         val scope = CoroutineScope(d + SupervisorJob())
         val restored = saved(KeyringOriginPolicy.PROD_NOTES_ORIGIN).migratedToKeyring(false).toHostedSession()
-        val lc = KeyringLifecycle(FakeServer(), vault, app, restored, scope, d, d, callbackHosts = setOf("notes.krotri.app"))
+        val server = FakeServer().apply { check = SessionCheck.REVOKED }
+        val lc = KeyringLifecycle(server, vault, app, restored, scope, d, d, callbackHosts = setOf("notes.krotri.app"))
+        lc.start()
         lc.unlock()
         advanceUntilIdle()
         assertTrue("no cached subkey or scope: locked until a keyring sign-in", lc.state.value is KeyringUiState.Locked)
@@ -73,12 +77,19 @@ class KeyringMigrationTest {
         lc.onRejection(
             KeyringOriginPolicy.PROD_NOTES_ORIGIN,
             DeviceCredentialToken.encode("dev-old", "sec-old"),
-            401,
             "device_revoked",
-            "/api/v1/containers",
+            RequestOrder.next(),
         )
         advanceUntilIdle()
+        assertEquals("a pause must not overwrite the saved pairing", 0, app.persistCount)
         assertEquals(listOf("u-1"), app.wipedStores)
         scope.cancel()
+    }
+
+    @Test
+    fun pauseAndLastSuccessSurviveTheSavedSession() {
+        val session = saved(KeyringOriginPolicy.PROD_NOTES_ORIGIN).migratedToKeyring(false).toHostedSession()
+            .copy(paused = true, verifiedAtMs = 42L)
+        assertEquals(session, session.toStoredAccount().toHostedSession())
     }
 }

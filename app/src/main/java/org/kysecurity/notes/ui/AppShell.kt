@@ -125,10 +125,7 @@ fun AppShell(
     noteCache: EncryptedNoteCache,
     trustStore: TrustStore,
     workspaceCoordinator: WorkspaceCoordinator = remember(noteCache) {
-        WorkspaceCoordinator(
-            clearCache = { noteCache.clearSnapshots() },
-            clearDrafts = { noteCache.clearDrafts() },
-        )
+        WorkspaceCoordinator()
     },
     railOnRight: Boolean,
     drafts: Map<DraftKey, PageDraft> = emptyMap(),
@@ -234,11 +231,10 @@ fun AppShell(
     fun persistCache(
         nextSnapshots: List<NotebookSnapshot>,
         engine: NotesSyncEngine,
-        isStillCurrent: () -> Boolean,
     ) {
         if (account.userId.isNotBlank()) {
             trustStore.save(account.origin, account.userId, engine.trust)
-            if (isStillCurrent()) {
+            workspaceCoordinator.writeIfCurrent(sessionEpoch) {
                 noteCache.save(
                     account.origin,
                     account.userId,
@@ -303,7 +299,7 @@ fun AppShell(
                 return finalSnapshots
             }
             try {
-                val outcome = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
+                val outcome = workspaceCoordinator.run(sessionEpoch) {
                     withContext(Dispatchers.IO) {
                         val cached = loadCachedWorkspaceOrThrow()
                         withEngine(cached) { engine ->
@@ -328,7 +324,7 @@ fun AppShell(
                                     savedVersions = partial.savedVersions,
                                     rejectedEdits = partial.rejectedEdits,
                                 )
-                                persistCache(checkpointSnapshots, engine, isStillCurrent)
+                                persistCache(checkpointSnapshots, engine)
                             }
                             val fresh = engine.syncAll(creds)
                             val overlaidFresh = NotesSyncEngine.applyOfflineOverlays(
@@ -337,7 +333,7 @@ fun AppShell(
                                 rejectedEdits = engine.rejectedEditsSnapshot(),
                                 drafts = PageDrafts.afterFlushed(initialDrafts, flush.savedVersions),
                             )
-                            persistCache(overlaidFresh, engine, isStillCurrent)
+                            persistCache(overlaidFresh, engine)
                             SyncOutcome(
                                 snapshots = overlaidFresh,
                                 pendingEdits = engine.pendingEditsSnapshot(),
@@ -838,14 +834,14 @@ fun AppShell(
                         scope.launch {
                             syncStatus = "Creating notebook…"
                             try {
-                                val (nb, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
+                                val (nb, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) {
                                     withContext(Dispatchers.IO) {
                                         val cached = loadCachedWorkspaceOrThrow()
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
                                             val createdNb = engine.createNotebook(creds, name)
                                             val next = base + createdNb
-                                            persistCache(next, engine, isStillCurrent)
+                                            persistCache(next, engine)
                                             Triple(createdNb, next, engine.pendingEditsSnapshot().size)
                                         } ?: error("Encryption identity not unlocked")
                                     }
@@ -877,7 +873,7 @@ fun AppShell(
                                 return@launch
                             }
                             try {
-                                val (sec, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
+                                val (sec, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) {
                                     withContext(Dispatchers.IO) {
                                         val cached = loadCachedWorkspaceOrThrow()
                                         val base = cached?.snapshots ?: snapshots
@@ -888,7 +884,7 @@ fun AppShell(
                                             val next = base.map {
                                                 if (it.notebook.id == containerId) it.copy(sections = it.sections + created) else it
                                             }
-                                            persistCache(next, engine, isStillCurrent)
+                                            persistCache(next, engine)
                                             Triple(created, next, engine.pendingEditsSnapshot().size)
                                         } ?: error("Encryption identity not unlocked")
                                     }
@@ -918,7 +914,7 @@ fun AppShell(
                                 return@launch
                             }
                             try {
-                                val (page, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
+                                val (page, updated, nextPending) = workspaceCoordinator.run(sessionEpoch) {
                                     withContext(Dispatchers.IO) {
                                         val cached = loadCachedWorkspaceOrThrow()
                                         val base = cached?.snapshots ?: snapshots
@@ -935,7 +931,7 @@ fun AppShell(
                                             val next = base.map {
                                                 if (it.notebook.id == containerId) it.copy(pages = it.pages + created) else it
                                             }
-                                            persistCache(next, engine, isStillCurrent)
+                                            persistCache(next, engine)
                                             Triple(created, next, engine.pendingEditsSnapshot().size)
                                         } ?: error("Encryption identity not unlocked")
                                     }
@@ -968,7 +964,7 @@ fun AppShell(
                             var pendingAfterCheckpoint: Int? = null
                             var snapshotsAfterCheckpoint: List<NotebookSnapshot>? = null
                             try {
-                                val (nextSnapshots, nextPending, resultPair) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
+                                val (nextSnapshots, nextPending, resultPair) = workspaceCoordinator.run(sessionEpoch) {
                                     withContext(Dispatchers.IO) {
                                         val cached = loadCachedWorkspaceOrThrow()
                                         val base = cached?.snapshots ?: snapshots
@@ -985,7 +981,7 @@ fun AppShell(
                                                         pages = createdCopies,
                                                     )
                                                     snapshotsAfterCheckpoint = withCopies
-                                                    persistCache(withCopies, engine, isStillCurrent)
+                                                    persistCache(withCopies, engine)
                                                 },
                                             )
                                             when (outcome) {
@@ -994,7 +990,7 @@ fun AppShell(
                                                         if (s.notebook.id != containerId) s
                                                         else s.copy(pages = s.pages.map { if (it.id == edited.id) outcome.page else it })
                                                     }
-                                                    persistCache(updated, engine, isStillCurrent)
+                                                    persistCache(updated, engine)
                                                     Triple(updated, engine.pendingEditsSnapshot().size, null to outcome.page.version)
                                                 }
                                                 is PageSaveOutcome.RecoveredConflict -> {
@@ -1007,7 +1003,7 @@ fun AppShell(
                                                         containerId = containerId,
                                                         pages = outcome.conflictCopies,
                                                     )
-                                                    persistCache(updated, engine, isStillCurrent)
+                                                    persistCache(updated, engine)
                                                     Triple(
                                                         updated,
                                                         engine.pendingEditsSnapshot().size,
@@ -1019,7 +1015,7 @@ fun AppShell(
                                                         if (s.notebook.id != containerId) s
                                                         else s.copy(pages = s.pages.map { if (it.id == edited.id) edited else it })
                                                     }
-                                                    persistCache(updated, engine, isStillCurrent)
+                                                    persistCache(updated, engine)
                                                     Triple(
                                                         updated,
                                                         engine.pendingEditsSnapshot().size,
@@ -1057,7 +1053,7 @@ fun AppShell(
                             try {
                                 val currentDrafts = latestDraftsState.value
                                 val dismissedDraftKeys = mutableListOf<DraftKey>()
-                                val (updated, nextPending) = workspaceCoordinator.run(sessionEpoch) { isStillCurrent ->
+                                val (updated, nextPending) = workspaceCoordinator.run(sessionEpoch) {
                                     withContext(Dispatchers.IO) {
                                         val cached = loadCachedWorkspaceOrThrow()
                                         val base = cached?.snapshots ?: snapshots
@@ -1095,7 +1091,7 @@ fun AppShell(
                                                     else s.copy(pages = s.pages.filterNot { it.id == pageId })
                                                 }
                                             }
-                                            persistCache(next, engine, isStillCurrent)
+                                            persistCache(next, engine)
                                             next to engine.pendingEditsSnapshot().size
                                         } ?: error("Encryption identity not unlocked")
                                     }

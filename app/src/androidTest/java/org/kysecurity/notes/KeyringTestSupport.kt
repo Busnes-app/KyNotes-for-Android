@@ -75,7 +75,7 @@ internal class RecordingPort(private val outcome: VerifyOutcome = VerifyOutcome.
         persisted = session
     }
 
-    override fun clearSession() {
+    override fun clearSession(session: HostedSession) {
         persisted = null
     }
 
@@ -94,8 +94,18 @@ internal class RecordingPort(private val outcome: VerifyOutcome = VerifyOutcome.
         published = null
     }
 
-    override fun wipeLocalStores(session: HostedSession) {
-        wipedStores++
+    private var recorded = 0
+
+    override fun recordWipe(session: HostedSession) {
+        recorded++
+    }
+
+    override fun finishWipes(eraseSubkey: () -> Boolean): Boolean {
+        if (recorded == 0) return true
+        if (!eraseSubkey()) return false
+        wipedStores += recorded
+        recorded = 0
+        return true
     }
 }
 
@@ -109,7 +119,7 @@ internal fun deviceLifecycle(api: AuthApi, vault: SubkeyVault, port: HostedAppPo
         actorDispatcher = Dispatchers.IO.limitedParallelism(1),
         workDispatcher = Dispatchers.IO,
         callbackHosts = setOf("127.0.0.1", "localhost"),
-    )
+    ).also { it.start() }
 
 internal suspend fun KeyringLifecycle.awaitState(timeoutMs: Long = 10_000, pred: (KeyringUiState) -> Boolean): KeyringUiState =
     withTimeout(timeoutMs) {

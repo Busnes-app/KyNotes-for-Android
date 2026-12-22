@@ -165,7 +165,7 @@ class KeyringSubkeyStore(
 
     override fun discard(ownerId: String) = layout.discard(ownerId)
 
-    override fun wipe() = layout.wipe()
+    override fun wipe(): Boolean = layout.wipe()
 
     override fun savePendingFlow(flow: PendingNativeFlow): Unit = pendingLock.withLock {
         runCatching { clearPendingFlowLocked() }

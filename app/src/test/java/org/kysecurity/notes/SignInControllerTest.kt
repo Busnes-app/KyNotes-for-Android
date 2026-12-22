@@ -15,6 +15,7 @@ import org.junit.Test
 import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.AuthenticatedRejection
 import org.kysecurity.notes.core.PairUri
+import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.notes.keyring.ServerMode
 import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.StoredAccount
@@ -146,7 +147,7 @@ class SignInControllerTest {
     }
 
     @Test
-    fun deniedStagingOriginClearsRestoredSessionAndBlocksPairingBeforeNetwork() {
+    fun deniedStagingOriginClosesRestoredSessionWithoutDeletingItAndBlocksPairingBeforeNetwork() {
         val hits = AtomicInteger(0)
         server.createContext("/api/v1/devices/register") { ex ->
             hits.incrementAndGet()
@@ -156,7 +157,7 @@ class SignInControllerTest {
         }
         server.start()
 
-        val cleared = CountDownLatch(1)
+        val cleared = AtomicInteger(0)
         val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
         val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val controller = SignInController(
@@ -178,17 +179,19 @@ class SignInControllerTest {
                 )
             },
             saveSession = {},
-            clearSession = { cleared.countDown() },
+            clearSession = { cleared.incrementAndGet() },
+            clearIdentity = { cleared.incrementAndGet() },
             advertisesKeyring = { _, _ -> ServerMode.DENIED },
             ioDispatcher = Dispatchers.IO,
             scope = appScope,
         )
-        assertTrue(cleared.await(5, TimeUnit.SECONDS))
         val deadline = System.currentTimeMillis() + 3000
         while (controller.account.value != null && System.currentTimeMillis() < deadline) {
             Thread.sleep(10)
         }
         assertNull(controller.account.value)
+        assertEquals("a server answer never deletes the saved session or keys", 0, cleared.get())
+        controller.clearError()
 
         val tok = "eyJzdWIiOiJ1c3JfMDEyMyIsImV4cCI6MTkwMDAwMDAwMH0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         controller.pairDevice(PairUri(origin = origin, token = tok, pin = null))
@@ -383,5 +386,52 @@ class SignInControllerTest {
             "unclassified account must surface retry/sign-out UI instead of spinning forever",
             controller.restoredCheckFailed.value,
         )
+    }
+
+    private fun ordinaryController(
+        saved: AtomicReference<StoredAccount?>,
+        wipeAccount: (StoredAccount) -> Boolean,
+        finishWipes: () -> Boolean = { true },
+    ) = SignInController(
+        authApi = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true),
+        loadSession = { saved.get() },
+        saveSession = { saved.set(it) },
+        clearSession = { saved.set(null) },
+        wipeAccount = wipeAccount,
+        finishWipes = finishWipes,
+        advertisesKeyring = { _, _ -> ServerMode.UNKNOWN },
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    )
+
+    private val ordinaryAccount = StoredAccount(
+        origin = "https://notes.selfhosted.test", pin = null, authMode = AuthMode.PAIRED_DEVICE, userId = "usr-1",
+        username = "alice", role = "paired device", sessionCookie = "", csrfToken = "", deviceId = "dev-1",
+        deviceSecret = "sec-1", deviceFingerprint = "fp-1", devicePrivateKeyB64 = "priv-1",
+    )
+
+    @Test
+    fun ordinarySignOutStopsIfItsWipeCannotBeRecordedAndReportsAnUnfinishedOne() {
+        val saved = AtomicReference<StoredAccount?>(ordinaryAccount)
+        var recordable = false
+        val controller = ordinaryController(saved, wipeAccount = { if (recordable) false else throw java.io.IOException("disk full") })
+        controller.signOut()
+        assertEquals("dev-1", controller.account.value?.deviceId)
+        assertEquals(KeyringLifecycle.SIGN_OUT_FAILED, controller.error.value)
+
+        recordable = true
+        controller.signOut()
+        assertNull(controller.account.value)
+        assertEquals(KeyringLifecycle.WIPE_UNFINISHED, controller.error.value)
+    }
+
+    @Test
+    fun signInWaitsForAnUnfinishedWipe() {
+        val saved = AtomicReference<StoredAccount?>(null)
+        val controller = ordinaryController(saved, wipeAccount = { true }, finishWipes = { false })
+        controller.signInWithPassword("https://notes.selfhosted.test", "alice", "pw".toCharArray())
+        val deadline = System.currentTimeMillis() + 3000
+        while (controller.busy.value && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        assertEquals(KeyringLifecycle.WIPE_UNFINISHED, controller.error.value)
+        assertNull(saved.get())
     }
 }

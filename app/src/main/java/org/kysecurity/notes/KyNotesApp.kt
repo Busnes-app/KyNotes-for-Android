@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.kysecurity.notes.core.AccountWiper
 import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.AuthenticatedRejection
 import org.kysecurity.notes.core.DraftKey
@@ -18,6 +19,7 @@ import org.kysecurity.notes.core.IdentityKeyPair
 import org.kysecurity.notes.core.NotesClient
 import org.kysecurity.notes.core.PageDraft
 import org.kysecurity.notes.core.PageDrafts
+import org.kysecurity.notes.core.WipeTarget
 import org.kysecurity.notes.core.WorkspaceCoordinator
 import org.kysecurity.notes.core.keyring.AppLinkPreflightResult
 import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
@@ -51,6 +53,7 @@ import org.kysecurity.notes.storage.PreferencesStore
 import org.kysecurity.notes.storage.SessionStore
 import org.kysecurity.notes.storage.StoredAccount
 import org.kysecurity.notes.storage.TrustStore
+import java.io.File
 import java.lang.ref.WeakReference
 
 data class ScopedDrafts(
@@ -99,6 +102,7 @@ class KyNotesApp : Application() {
         private set
     lateinit var workspaceCoordinator: WorkspaceCoordinator
         private set
+    private lateinit var wiper: AccountWiper
     @Volatile
     lateinit var keyring: KeyringLifecycle
         private set
@@ -124,11 +128,8 @@ class KyNotesApp : Application() {
         noteCache = EncryptedNoteCache(this)
         trustStore = TrustStore(this)
         preferencesStore = PreferencesStore(this)
-        workspaceCoordinator = WorkspaceCoordinator(
-            clearCache = { noteCache.clearSnapshots() },
-            clearDrafts = { noteCache.clearDrafts() },
-            cleanupScope = appScope,
-        )
+        workspaceCoordinator = WorkspaceCoordinator()
+        wiper = AccountWiper(File(noBackupFilesDir, "pending_wipes.json"), ::erase)
         authApi = DeviceTls.authApi()
         notesClient = NotesClient(authApi)
         // Local on purpose: only the lifecycle may reach the subkey vault.
@@ -147,7 +148,25 @@ class KyNotesApp : Application() {
                 )
             },
         )
-        install(vault, sessionStore.load()?.restorableFor(BuildConfig.IS_STAGING))
+        // A sign-out cut short by a crash finishes in the lifecycle's start; its session never comes back.
+        val saved = sessionStore.load()?.takeUnless { wiper.covers(it.origin, it.userId, it.deviceId) }
+        install(vault, saved?.restorableFor(BuildConfig.IS_STAGING))
+    }
+
+    private fun recordWipe(account: StoredAccount) =
+        wiper.record(WipeTarget(account.origin, account.userId, account.deviceId, account.hostedKeyring))
+
+    /** Deletes everything stored for one account and nothing of any other. False if something is left. */
+    private fun erase(target: WipeTarget): Boolean {
+        workspaceCoordinator.invalidateForWipe()
+        _scopedDrafts.update { if (it.scope == target.origin to target.userId) ScopedDrafts() else it }
+        _draftPersistenceError.value = null
+        return listOf(
+            sessionStore.clearFor(target),
+            noteCache.clear(target.origin, target.userId),
+            keyringIdentityCache.clear(target.origin, target.userId),
+            identityVault.clearFor(target.userId),
+        ).all { it }
     }
 
     private fun install(
@@ -187,7 +206,6 @@ class KyNotesApp : Application() {
             actorDispatcher = Dispatchers.IO.limitedParallelism(1),
             workDispatcher = Dispatchers.IO,
             callbackHosts = callbackHosts,
-            sessionPaths = SESSION_PATHS,
             stagingEnabled = BuildConfig.IS_STAGING,
             allowLoopbackHttp = allowLoopbackHttp,
         )
@@ -201,6 +219,13 @@ class KyNotesApp : Application() {
             },
             saveIdentity = { identityVault.save(it) },
             clearIdentity = { identityVault.clear() },
+            wipeAccount = { account ->
+                recordWipe(account)
+                ordinary.clear()
+                wiper.finish { false }
+            },
+            // Only the lifecycle may delete the cached subkey: if that is what is left, ask it to.
+            finishWipes = { wiper.finish { false }.also { if (!it) keyring.checkAccess() } },
             hosted = keyringOwner,
             isHostedKeyringOrigin = { origin ->
                 KeyringOriginPolicy.isPinnedHostedOrigin(origin, BuildConfig.IS_STAGING)
@@ -215,27 +240,28 @@ class KyNotesApp : Application() {
                 host != null && AndroidAppLinkPreflight.check(this, host) is AppLinkPreflightResult.Verified
             },
         )
+        // Last: from here on the lifecycle calls into the port, which uses signInController.
+        keyring.start()
     }
 
     private val keyringOwner = object : HostedSessionOwner {
         override fun onRejection(rejection: AuthenticatedRejection) = keyring.onRejection(
             origin = rejection.origin,
             token = rejection.credentialToken,
-            statusCode = rejection.statusCode,
             errorCode = rejection.errorCode,
-            path = rejection.path,
+            order = rejection.order,
         )
+
+        override fun onSuccess(origin: String, credentialToken: String, order: Long) =
+            keyring.onSuccess(origin, credentialToken, order)
 
         override fun signOut() = keyring.signOut()
 
         override fun adopt(account: StoredAccount) {
             ordinary.closeForKeyring(
                 markKeyring = { preferencesStore.keyringOrigins.remember(account.origin) },
-                wipe = {
-                    clearDraftsOnSignOut()
-                    workspaceCoordinator.invalidateAndClear()
-                    identityVault.clear()
-                },
+                // Closed, not wiped: the server's settings alone never delete notes, drafts or keys.
+                stop = { workspaceCoordinator.invalidate() },
             )
             keyring.adoptSession(account.toHostedSession())
         }
@@ -246,14 +272,18 @@ class KyNotesApp : Application() {
             preferencesStore.keyringOrigins.remember(session.origin)
             val stored = session.toStoredAccount()
             sessionStore.save(stored)
-            signInController.publishHostedAccount(stored)
+            // Bookkeeping alone must not make the open screens reload.
+            val shown = signInController.account.value
+                ?.copy(keyringPaused = stored.keyringPaused, keyringVerifiedAtMs = stored.keyringVerifiedAtMs)
+            if (shown != stored) signInController.publishHostedAccount(stored)
         }
 
-        override fun clearSession() {
-            if (signInController.account.value?.hostedKeyring == false) return
+        private fun accountOf(session: HostedSession): StoredAccount? = signInController.account.value
+            ?.takeIf { it.hostedKeyring && it.toHostedSession().identity == session.identity }
+
+        override fun clearSession(session: HostedSession) {
             clearStagedHostedIdentity()
-            sessionStore.clear()
-            signInController.publishHostedAccount(null)
+            if (accountOf(session) != null) signInController.publishHostedAccount(null)
         }
 
         override suspend fun verify(
@@ -292,16 +322,9 @@ class KyNotesApp : Application() {
             workspaceCoordinator.invalidate()
         }
 
-        override fun wipeLocalStores(session: HostedSession) {
-            // Only drop a staged identity belonging to the wiped session: during an account switch
-            // commitSession() wipes the previous account after the incoming account's identity has
-            // already been verified and staged for prepare().
-            clearStagedHostedIdentityIf(session.identity)
-            identityVault.clear()
-            keyringIdentityCache.clear(session.origin, session.profile.id)
-            clearDraftsOnSignOut()
-            workspaceCoordinator.invalidateAndClear()
-        }
+        override fun recordWipe(session: HostedSession) = recordWipe(accountOf(session) ?: session.toStoredAccount())
+
+        override fun finishWipes(eraseSubkey: () -> Boolean): Boolean = wiper.finish(eraseSubkey)
     }
 
     private fun setStagedHostedIdentity(next: Pair<SessionIdentity, HeldIdentity>) {
@@ -322,19 +345,6 @@ class KyNotesApp : Application() {
 
     private fun clearStagedHostedIdentity() {
         takeStagedHostedIdentity()?.second?.close()
-    }
-
-    private fun clearStagedHostedIdentityIf(identity: SessionIdentity) {
-        val removed = synchronized(stagedLock) {
-            val cur = stagedHostedIdentity
-            if (cur != null && cur.first == identity) {
-                stagedHostedIdentity = null
-                cur
-            } else {
-                null
-            }
-        }
-        removed?.second?.close()
     }
 
     private fun accountIdentityKey(account: StoredAccount): String =
@@ -498,13 +508,11 @@ class KyNotesApp : Application() {
         val scope = origin to userId
         appScope.launch {
             try {
-                workspaceCoordinator.runDraft(epoch) { isStillCurrent ->
-                    if (isStillCurrent()) {
-                        val snapshot = _scopedDrafts.value
-                        val toSave = if (snapshot.scope == scope) snapshot.drafts else emptyMap()
-                        noteCache.saveDrafts(origin, userId, toSave)
-                        _draftPersistenceError.value = null
-                    }
+                workspaceCoordinator.writeDrafts(epoch) {
+                    // Another account's drafts are in memory now: leave this one's file as it is.
+                    val snapshot = _scopedDrafts.value.takeIf { it.scope == scope } ?: return@writeDrafts
+                    noteCache.saveDrafts(origin, userId, snapshot.drafts)
+                    _draftPersistenceError.value = null
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -514,13 +522,5 @@ class KyNotesApp : Application() {
                 }
             }
         }
-    }
-
-    companion object {
-        private val SESSION_PATHS = setOf(
-            "/api/v1/sync/pending",
-            "/api/v1/me/identity",
-            "/api/v1/auth/sso/keyring-binding",
-        )
     }
 }

@@ -55,10 +55,9 @@ class KeyringLifecycleTest {
             actorDispatcher = d,
             workDispatcher = d,
             callbackHosts = setOf("notes.example.test"),
-            sessionPaths = setOf("/api/v1/sync/pending", "/api/v1/me/identity"),
             stagingEnabled = staging,
             clockMs = { nowMs },
-        ).also { advanceUntilIdle() }
+        ).also { it.start(); advanceUntilIdle() }
     }
 
     private fun request(
@@ -89,8 +88,17 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
     }
 
-    private fun KeyringLifecycle.reject(token: String, status: Int, code: String?, path: String = "/api/v1/containers/nb1") =
-        onRejection(Fx.ORIGIN, token, status, code, path)
+    private fun KeyringLifecycle.reject(token: String, code: String?, order: Long = RequestOrder.next()) =
+        onRejection(Fx.ORIGIN, token, code, order)
+
+    /** Nothing was deleted: session, cached key and stores are all still there. */
+    private fun assertKept(stores: List<String> = listOf("drafts")) {
+        assertNotNull(vault.active)
+        assertEquals(0, vault.wipes)
+        assertEquals(0, app.clears)
+        assertTrue(app.wipedStores.isEmpty())
+        assertEquals(stores, app.store.filter { it in stores })
+    }
 
     @Test
     fun signInPublishesOnlyAtReadyAndClosesTheVerificationFence() = runTest {
@@ -133,7 +141,7 @@ class KeyringLifecycleTest {
         assertEquals(1, app.publishCount)
         assertArrayEquals(Fx.subkey, app.verifiedSubkeys.single())
 
-        lc.reject("tok-0", 401, "session_expired")
+        lc.reject("tok-0", "session_expired")
         advanceUntilIdle()
         assertNull(app.published)
         assertEquals(1, app.unpublishCount)
@@ -155,6 +163,7 @@ class KeyringLifecycleTest {
 
     @Test
     fun revocationDuringVerificationLeavesNothingPersisted() = runTest {
+        server.check = SessionCheck.REVOKED
         vault.seed()
         app.store += "old-state"
         app.verifyGate = CompletableDeferred()
@@ -163,7 +172,7 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
         assertEquals(listOf("old-state", "opened:notes-u1"), app.store)
 
-        lc.reject("tok-0", 401, "device_revoked")
+        lc.reject("tok-0", "device_revoked")
         advanceUntilIdle()
         assertEquals(listOf("notes-u1"), app.wipedStores)
         assertTrue(app.store.isEmpty())
@@ -180,13 +189,14 @@ class KeyringLifecycleTest {
 
     @Test
     fun revocationDuringSaveDiscardsTheSaveAndCommitsNothing() = runTest {
+        server.check = SessionCheck.REVOKED
         vault.seed()
         val gate = CompletableDeferred<Unit>().also { vault.sealGates += it }
         val lc = lifecycle(restored = Fx.session("tok-0"))
         signIn(lc)
         assertEquals(KeyringUiState.Unlocking, lc.state.value)
 
-        lc.reject("tok-0", 401, "device_revoked")
+        lc.reject("tok-0", "device_revoked")
         advanceUntilIdle()
         gate.complete(Unit)
         advanceUntilIdle()
@@ -200,28 +210,33 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun revocationJustBeforeTheCommitEventDropsTheCommit() = runTest {
+    fun aSignInThatFinishesBeforeTheOldRevocationIsConfirmedStands() = runTest {
+        server.check = SessionCheck.REVOKED
+        server.checkGate = CompletableDeferred()
         vault.seed()
         val gate = CompletableDeferred<Unit>().also { vault.sealGates += it }
         val lc = lifecycle(restored = Fx.session("tok-0"))
         signIn(lc)
-        lc.reject("tok-0", 401, "device_revoked")
+        lc.reject("tok-0", "device_revoked")
         gate.complete(Unit)
         advanceUntilIdle()
+        server.checkGate!!.complete(Unit)
+        advanceUntilIdle()
 
-        assertNull(vault.active)
-        assertNull(app.persisted)
-        assertEquals(0, app.publishCount)
-        assertTrue(lc.state.value !is KeyringUiState.Ready)
+        assertEquals("the old session's answer never touches the new one", KeyringUiState.Ready(2), lc.state.value)
+        assertEquals("tok-new-1", app.persisted!!.token)
+        assertFalse(app.persisted!!.paused)
+        assertTrue(app.wipedStores.isEmpty())
     }
 
     @Test
     fun revocationJustAfterTheCommitWipesTheNewSession() = runTest {
+        server.check = SessionCheck.REVOKED
         val lc = lifecycle()
         signIn(lc)
         assertEquals(KeyringUiState.Ready(2), lc.state.value)
 
-        lc.reject("tok-new-1", 401, "device_revoked")
+        lc.reject("tok-new-1", "device_revoked")
         advanceUntilIdle()
         assertNull(vault.active)
         assertNull(app.persisted)
@@ -378,64 +393,205 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun expiredThenUnknown401StillWipesSubkeyAndThenRevokedEscalatesToTier1() = runTest {
+    fun noRefusalOrOutageDeletesAnything() = runTest {
+        for (code in listOf("unauthenticated", "session_expired", "device_expired", "device_revoked", "some_proxy", null)) {
+            for (check in SessionCheck.entries - SessionCheck.REVOKED) {
+                vault.seed()
+                app.store.clear()
+                app.store += "drafts"
+                app.published = null
+                server.check = check
+                val lc = lifecycle(restored = Fx.session("tok-0"))
+                lc.unlock()
+                advanceUntilIdle()
+                lc.reject("tok-0", code)
+                advanceUntilIdle()
+                assertKept()
+                val refused = check == SessionCheck.EXPIRED || check == SessionCheck.UNAUTHENTICATED ||
+                    (check != SessionCheck.VALID && code in listOf("session_expired", "device_expired", "device_revoked"))
+                assertEquals("$code then $check", !refused, lc.state.value is KeyringUiState.Ready)
+            }
+        }
+    }
+
+    @Test
+    fun refusalPausesDurablyAndOutlastsOutagesAndRestartsUntilANewerSuccess() = runTest {
         vault.seed()
         app.store += "drafts"
         val lc = lifecycle(restored = Fx.session("tok-0"))
-        lc.reject("tok-0", 401, "session_expired")
+        lc.unlock()
         advanceUntilIdle()
-        assertNull(app.persisted)
-        assertNotNull(vault.active)
-        assertEquals(listOf("drafts"), app.store)
+        lc.reject("tok-0", "session_expired")
+        advanceUntilIdle()
+        assertTrue(server.checkCalls > 1)
+        assertEquals(KeyringLifecycle.PAUSED_REFUSED, (lc.state.value as KeyringUiState.Locked).reason)
+        assertNull(app.published)
+        assertTrue("the pause is saved", app.persisted!!.paused)
 
-        lc.reject("tok-0", 401, null)
+        val relaunch = lifecycle(restored = app.persisted)
+        relaunch.unlock()
         advanceUntilIdle()
-        assertNull(vault.active)
-        assertTrue(app.wipedStores.isEmpty())
+        assertEquals(KeyringLifecycle.PAUSED_REFUSED, (relaunch.state.value as KeyringUiState.Locked).reason)
 
-        lc.reject("tok-0", 401, "device_revoked")
+        server.check = SessionCheck.VALID
+        relaunch.checkAccess()
         advanceUntilIdle()
-        assertEquals(listOf("notes-u1"), app.wipedStores)
-        assertTrue(app.store.isEmpty())
+        assertEquals(KeyringUiState.Ready(2), relaunch.state.value)
+        assertFalse(app.persisted!!.paused)
+        assertKept()
     }
 
     @Test
-    fun stepUp401AndResourceOnly403DoNotWipeSession() = runTest {
+    fun aRouteThatRefusesDevicesNeverInterruptsAHealthySession() = runTest {
         vault.seed()
         server.check = SessionCheck.VALID
         val lc = lifecycle(restored = Fx.session("tok-0"))
-        lc.reject("tok-0", 401, "step_up_required", path = "/api/v1/me/identity")
+        lc.unlock()
         advanceUntilIdle()
-        assertNotNull("401 step_up_required is not a rejection", vault.active)
-        assertEquals(0, app.clears)
+        val unpublished = app.unpublishCount
+        repeat(3) {
+            lc.reject("tok-0", "unauthenticated")
+            advanceUntilIdle()
+        }
+        assertEquals(3, server.checkCalls)
+        assertEquals(unpublished, app.unpublishCount)
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+    }
+
+    @Test
+    fun answersAreJudgedInTheOrderTheirRequestsStarted() = runTest {
+        vault.seed()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        val older = RequestOrder.next()
+        lc.onSuccess(Fx.ORIGIN, "tok-0", RequestOrder.next())
+        lc.reject("tok-0", "session_expired", order = older)
+        advanceUntilIdle()
+        assertTrue("a refusal older than a success is stale", lc.state.value is KeyringUiState.Ready)
+
+        // The check starts, the server then refuses a later request, and only then answers "valid".
+        server.checkGate = CompletableDeferred()
+        server.checks += listOf(SessionCheck.VALID, SessionCheck.UNAUTHENTICATED)
+        lc.reject("tok-0", "some_proxy")
+        advanceUntilIdle()
+        lc.reject("tok-0", "session_expired")
+        advanceUntilIdle()
+        server.checkGate!!.complete(Unit)
+        advanceUntilIdle()
+        assertTrue("an older success never lifts a newer refusal", lc.state.value is KeyringUiState.Locked)
+        assertTrue(app.persisted!!.paused)
+    }
+
+    @Test
+    fun accessPausesOnlyAfter24HoursOfOutageAndComesBackWithTheServer() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        nowMs += KeyringLifecycle.ACCESS_GRACE_MS - 1
+        lc.checkAccess()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
         assertEquals(0, server.checkCalls)
 
-        lc.reject("tok-0", 403, null, path = "/api/v1/containers/nb-secret")
+        nowMs += 1
+        lc.checkAccess()
         advanceUntilIdle()
-        assertNotNull(vault.active)
-        assertEquals(0, app.clears)
+        assertEquals(KeyringLifecycle.PAUSED_OUTAGE, (lc.state.value as KeyringUiState.Locked).reason)
 
-        lc.reject("tok-0", 403, null, path = "/api/v1/sync/pending")
+        val relaunch = lifecycle(restored = Fx.session("tok-0"))
+        relaunch.unlock()
         advanceUntilIdle()
-        assertNull("session-route 403 is at least Tier 2", vault.active)
+        assertEquals(KeyringLifecycle.PAUSED_OUTAGE, (relaunch.state.value as KeyringUiState.Locked).reason)
+        assertKept()
+
+        server.check = SessionCheck.VALID
+        relaunch.checkAccess()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), relaunch.state.value)
+        assertEquals(nowMs, app.persisted!!.verifiedAtMs)
     }
 
     @Test
-    fun diagnosticCanRaiseButNeverRescue() = runTest {
+    fun sessionSavedBeforeSuccessTimesStartsItsGracePeriodOnceNotOnEveryStart() = runTest {
+        lifecycle(restored = Fx.session("tok-0").copy(verifiedAtMs = 0L))
+        assertEquals(nowMs, app.persisted!!.verifiedAtMs)
+    }
+
+    @Test
+    fun revocationWithoutConfirmationPausesAndIsConfirmedAfterARestart() = runTest {
         vault.seed()
-        server.check = SessionCheck.VALID
+        app.store += "drafts"
         val lc = lifecycle(restored = Fx.session("tok-0"))
-        lc.reject("tok-0", 401, null)
+        lc.reject("tok-0", "device_revoked")
         advanceUntilIdle()
-        assertEquals(1, server.checkCalls)
+        assertKept()
+
+        server.check = SessionCheck.REVOKED
+        val relaunch = lifecycle(restored = app.persisted)
+        relaunch.unlock()
+        advanceUntilIdle()
+        assertEquals(listOf("notes-u1"), app.wipedStores)
         assertNull(vault.active)
         assertNull(app.persisted)
+    }
 
+    @Test
+    fun wipeThatCannotBeRecordedDeletesNothingAndStopsTheSignOut() = runTest {
         vault.seed()
-        server.check = SessionCheck.REVOKED
-        val lc2 = lifecycle(restored = Fx.session("tok-1"))
-        lc2.reject("tok-1", 401, null)
+        app.store += "drafts"
+        app.recordError = java.io.IOException("disk full")
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.signOut()
         advanceUntilIdle()
+        assertEquals(KeyringLifecycle.SIGN_OUT_FAILED, (lc.state.value as KeyringUiState.Locked).reason)
+        assertKept()
+        assertTrue(server.logouts.isEmpty())
+
+        app.recordError = null
+        lc.signOut()
+        advanceUntilIdle()
+        assertEquals(listOf("notes-u1"), app.wipedStores)
+        assertEquals(KeyringUiState.Idle, lc.state.value)
+    }
+
+    @Test
+    fun unfinishedWipeIsShownBlocksSignInAndFinishesAfterARestart() = runTest {
+        vault.seed()
+        vault.wipeFails = true
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.signOut()
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.WIPE_UNFINISHED, (lc.state.value as KeyringUiState.Locked).reason)
+
+        assertTrue(lc.beginSignIn(request()))
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.WIPE_UNFINISHED, (lc.state.value as KeyringUiState.Locked).reason)
+        assertEquals("no sign-in may share storage with an unfinished wipe", 0, server.startCount)
+
+        val stillStuck = lifecycle()
+        assertEquals(KeyringLifecycle.WIPE_UNFINISHED, (stillStuck.state.value as KeyringUiState.Locked).reason)
+        vault.wipeFails = false
+        lifecycle()
+        assertEquals(listOf("notes-u1"), app.wipedStores)
+        assertNull(vault.active)
+    }
+
+    @Test
+    fun nothingRunsBeforeStart() = runTest {
+        val d = StandardTestDispatcher(testScheduler)
+        val lc = KeyringLifecycle(
+            server, vault, app, Fx.session("tok-0"), CoroutineScope(d + SupervisorJob()).also { scopes += it }, d, d,
+            callbackHosts = setOf("notes.example.test"),
+        )
+        lc.signOut()
+        advanceUntilIdle()
+        assertEquals(0, vault.reconciled)
+        lc.start()
+        advanceUntilIdle()
+        assertEquals(1, vault.reconciled)
         assertEquals(listOf("notes-u1"), app.wipedStores)
     }
 
@@ -527,7 +683,7 @@ class KeyringLifecycleTest {
         lc.unlock()
         advanceUntilIdle()
         assertTrue(lc.state.value is KeyringUiState.Locked)
-        assertNull(vault.active)
+        assertNotNull(vault.active)
         assertEquals(0, app.verifyCalls)
 
         val unverified = lifecycle(restored = Fx.session("tok-u").copy(unverifiedBuild = true))
@@ -600,11 +756,13 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun differentAccountOnReauthWipesTheOldAccountsStores() = runTest {
+    fun differentAccountOnReauthLeavesTheOldAccountsStoresAlone() = runTest {
+        app.store += "drafts"
         val lc = lifecycle(restored = Fx.session("tok-0", userId = "someone-else"))
         signIn(lc)
         assertEquals(KeyringUiState.Ready(2), lc.state.value)
-        assertEquals(listOf("someone-else"), app.wipedStores)
+        assertTrue(app.wipedStores.isEmpty())
+        assertTrue("drafts" in app.store)
     }
 
     @Test

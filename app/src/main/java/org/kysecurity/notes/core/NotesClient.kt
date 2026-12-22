@@ -334,7 +334,8 @@ class NotesClient(private val authApi: AuthApi) {
         )
         requireOk(res)
         val json = parseObject(res.body)
-        val arr = json.optJSONArray("changes") ?: JSONArray()
+        val arr = json.optJSONArray("changes")
+            ?: throw ApiException(502, "invalid_response", "Server returned no change list")
         val changes = (0 until arr.length()).map { i ->
             val obj = arr.getJSONObject(i)
             RemoteChange(
@@ -381,7 +382,8 @@ class NotesClient(private val authApi: AuthApi) {
             maxResponseBytes = MAX_OBJECT_BYTES,
         )
         requireOk(res)
-        val ver = res.headers["x-kynotes-version"]?.toLongOrNull() ?: 0L
+        val ver = res.headers["x-kynotes-version"]?.toLongOrNull()
+            ?: throw ApiException(502, "invalid_response", "Server returned no object version")
         val gen = res.headers["x-kynotes-key-generation"]?.toLongOrNull() ?: 0L
         val savedAt = res.headers["x-kynotes-saved-at"] ?: ""
         return RemoteObjectRead(bytes = res.bodyBytes, version = ver, keyGeneration = gen, savedAt = savedAt)
@@ -419,8 +421,11 @@ class NotesClient(private val authApi: AuthApi) {
         }
         requireOk(res)
         val json = parseObject(res.body)
+        // Without the new version nothing shows the edit was stored: keep it queued and retry.
+        val version = json.optLong("version", 0L)
+        if (version <= 0L) throw ApiException(502, "invalid_response", "Server did not confirm the save")
         return SaveObjectResult.Saved(
-            version = json.optLong("version", baseVersion + 1),
+            version = version,
             commitReceipt = json.optString("commitReceipt", ""),
         )
     }
@@ -743,11 +748,12 @@ class NotesClient(private val authApi: AuthApi) {
 
     private fun requireOk(res: AuthApi.RawResponse) {
         if (res.status in 200..299) return
-        val err = try {
-            JSONObject(res.body).optJSONObject("error")
-        } catch (_: JSONException) {
-            null
+        val body = runCatching { JSONObject(res.body) }.getOrNull()
+        // Not the server's own answer, such as a proxy's 404 page: treat it as an outage.
+        if (body?.has("error") != true && res.status in 400..499 && res.status != 429) {
+            throw ApiException(502, "unreadable_answer", "Server returned HTTP ${res.status}")
         }
+        val err = body?.optJSONObject("error")
         val code = err?.optString("code", "")?.ifBlank { null }
         val message = err?.optString("message", "")?.ifBlank { null } ?: "Server returned HTTP ${res.status}"
         throw ApiException(res.status, code, message)

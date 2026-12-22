@@ -18,6 +18,7 @@ import org.kysecurity.notes.core.Section
 import org.kysecurity.notes.core.SectionGroup
 import org.kysecurity.notes.core.TrustState
 import org.kysecurity.notes.core.TrustStateCodec
+import org.kysecurity.notes.core.deleteFully
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
@@ -267,24 +268,14 @@ class EncryptedNoteCache internal constructor(
         }
     }
 
+    /** Deletes one account's cache and drafts, and the pre-account legacy file. False if any is left. */
     @Synchronized
-    fun clearSnapshots() {
-        dir.listFiles()?.filterNot { it.name.startsWith(DRAFTS_FILE_PREFIX) }?.forEach { it.delete() }
-        if (legacyFile != null && legacyFile.exists()) {
-            legacyFile.delete()
-        }
-    }
-
-    @Synchronized
-    fun clearDrafts() {
-        dir.listFiles()?.filter { it.name.startsWith(DRAFTS_FILE_PREFIX) }?.forEach { it.delete() }
-        unreadableDraftScopes.clear()
-    }
-
-    @Synchronized
-    fun clear() {
-        clearSnapshots()
-        clearDrafts()
+    fun clear(origin: String, userId: String): Boolean {
+        val normOrigin = normalizeOrigin(origin)
+        val files = listOf(fileFor(normOrigin, userId), draftsFileFor(normOrigin, userId))
+            .flatMap { listOf(it, File(dir, "${it.name}.tmp")) } + listOfNotNull(legacyFile)
+        unreadableDraftScopes.remove(normOrigin to userId)
+        return files.map(::deleteFully).all { it }
     }
 
     private fun normalizeOrigin(origin: String): String = origin.trim().trimEnd('/').lowercase()

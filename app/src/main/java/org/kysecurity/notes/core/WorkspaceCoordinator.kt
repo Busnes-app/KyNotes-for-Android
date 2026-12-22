@@ -1,127 +1,62 @@
 package org.kysecurity.notes.core
 
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Serializes workspace cache/engine transactions and fences them against sign-out.
+ * Serializes workspace cache/engine transactions and fences them against pauses and wipes.
  *
- * When [invalidateAndClear] runs on sign-out, the session epoch advances immediately so any
- * already-running blocking operation skips persisting back to the disposable cache, and the
- * pending clear executes under the same mutex after any in-flight critical section finishes
- * and before any subsequent session reads or writes the cache.
+ * Writes to the local stores go through [writeIfCurrent] and [writeDrafts], which share one lock
+ * with [invalidate] and [invalidateForWipe]. Once either returns, no write it fences off can land,
+ * so a wipe may delete the files at once, even while a slow sync is still in flight.
  */
-class WorkspaceCoordinator(
-    private val clearCache: () -> Unit,
-    private val clearDrafts: () -> Unit = clearCache,
-    private val cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-) {
+class WorkspaceCoordinator {
     private val mutex = Mutex()
     private val draftMutex = Mutex()
-    private val epoch = AtomicLong(0L)
-    private val pendingClearEpoch = AtomicLong(0L)
-    private var clearedEpoch: Long = 0L
-    private var clearedDraftEpoch: Long = 0L
+    private val writes = Any()
 
-    fun currentEpoch(): Long = epoch.get()
+    @Volatile
+    private var epoch = 0L
+    private var wipedEpoch = 0L
 
-    fun isCurrent(expectedEpoch: Long): Boolean = epoch.get() == expectedEpoch
+    fun currentEpoch(): Long = epoch
+
+    fun isCurrent(expectedEpoch: Long): Boolean = epoch == expectedEpoch
 
     /**
-     * Runs [block] serialized against other workspace operations and sign-out clears.
-     * Returns `null` without executing [block] (or discards its result after clearing the cache)
-     * when [expectedEpoch] no longer matches [currentEpoch].
+     * Runs [block] serialized against other workspace operations. Returns `null` without executing
+     * [block] (or discards its result) when [expectedEpoch] no longer matches [currentEpoch].
      */
     suspend fun <T> run(
         expectedEpoch: Long,
         block: suspend (isStillCurrent: () -> Boolean) -> T,
-    ): T? = mutex.withLock {
-        drainClearLocked()
-        if (epoch.get() != expectedEpoch) return@withLock null
-        try {
-            val result = block { epoch.get() == expectedEpoch }
-            if (epoch.get() != expectedEpoch) null else result
-        } finally {
-            drainClearLocked()
-        }
-    }
+    ): T? = mutex.withLock { runCurrent(expectedEpoch, block) }
 
-    /**
-     * Runs local draft persistence on an independent mutex so slow network sync/save operations
-     * never delay draft durability, while still fencing against sign-out clears.
-     */
+    /** [run] on an independent mutex, so a slow network sync never delays draft loading. */
     suspend fun <T> runDraft(
         expectedEpoch: Long,
         block: suspend (isStillCurrent: () -> Boolean) -> T,
-    ): T? = draftMutex.withLock {
-        drainDraftClearLocked()
-        if (epoch.get() != expectedEpoch) return@withLock null
-        try {
-            val result = block { epoch.get() == expectedEpoch }
-            if (epoch.get() != expectedEpoch) null else result
-        } finally {
-            drainDraftClearLocked()
-        }
+    ): T? = draftMutex.withLock { runCurrent(expectedEpoch, block) }
+
+    private suspend fun <T> runCurrent(expectedEpoch: Long, block: suspend (() -> Boolean) -> T): T? {
+        if (!isCurrent(expectedEpoch)) return null
+        val result = block { isCurrent(expectedEpoch) }
+        return if (isCurrent(expectedEpoch)) result else null
     }
 
-    /**
-     * Invalidates all outstanding workspace operations immediately without wiping local caches
-     * or offline drafts (used when a hosted session leaves Ready on Tier 2/3 or D1 policy change).
-     */
-    fun invalidate(): Long = epoch.incrementAndGet()
-
-    /**
-     * Invalidates all outstanding workspace operations immediately and schedules serialized
-     * cache and draft clearing after any currently executing critical sections complete.
-     */
-    fun invalidateAndClear(): Long {
-        val next = epoch.incrementAndGet()
-        pendingClearEpoch.accumulateAndGet(next, ::maxOf)
-        cleanupScope.launch {
-            drainPendingDraftClear()
-        }
-        cleanupScope.launch {
-            drainPendingClear()
-        }
-        return next
+    /** Writes the workspace cache unless the session ended or paused since [expectedEpoch]. */
+    fun writeIfCurrent(expectedEpoch: Long, write: () -> Unit): Boolean = synchronized(writes) {
+        isCurrent(expectedEpoch).also { if (it) write() }
     }
 
-    /**
-     * Suspends until any scheduled sign-out clear has completed under both mutexes.
-     */
-    suspend fun drainPendingClear() {
-        draftMutex.withLock {
-            drainDraftClearLocked()
-        }
-        mutex.withLock {
-            drainClearLocked()
-        }
+    /** Writes unsent drafts unless a wipe began since [expectedEpoch]: a pause must not lose the last edit. */
+    fun writeDrafts(expectedEpoch: Long, write: () -> Unit): Boolean = synchronized(writes) {
+        (expectedEpoch >= wipedEpoch).also { if (it) write() }
     }
 
-    private suspend fun drainPendingDraftClear() {
-        draftMutex.withLock {
-            drainDraftClearLocked()
-        }
-    }
+    /** Ends all outstanding workspace operations; local caches and drafts stay. */
+    fun invalidate(): Long = synchronized(writes) { ++epoch }
 
-    private fun drainClearLocked() {
-        val target = pendingClearEpoch.get()
-        if (clearedEpoch < target) {
-            clearCache()
-            clearedEpoch = target
-        }
-    }
-
-    private fun drainDraftClearLocked() {
-        val target = pendingClearEpoch.get()
-        if (clearedDraftEpoch < target) {
-            clearDrafts()
-            clearedDraftEpoch = target
-        }
-    }
+    /** [invalidate], and drops draft writes still on their way too. Call before deleting the files. */
+    fun invalidateForWipe(): Long = synchronized(writes) { (++epoch).also { wipedEpoch = it } }
 }

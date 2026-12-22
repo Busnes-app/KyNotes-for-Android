@@ -35,6 +35,7 @@ internal object Fx {
         deviceName = "Android",
         account = account,
         keyringState = "ready",
+        verifiedAtMs = 1_700_000_000_000L,
     )
 }
 
@@ -50,7 +51,8 @@ internal class FakeServer : KeyringServer {
     var bindingOrg = Fx.ORG
     var advertOverride: KeyringAdvert? = Fx.advert
     var advertCalls = 0
-    var check = SessionCheck.UNAUTHENTICATED
+    var check = SessionCheck.TRANSIENT_ERROR
+    val checks = ArrayDeque<SessionCheck>()
     var checkGate: CompletableDeferred<Unit>? = null
     var checkCalls = 0
     var profileGate: CompletableDeferred<Unit>? = null
@@ -98,7 +100,7 @@ internal class FakeServer : KeyringServer {
     override suspend fun checkSession(origin: String, token: String, pin: String?): SessionCheck {
         checkCalls++
         checkGate?.await()
-        return check
+        return checks.removeFirstOrNull() ?: check
     }
 
     override suspend fun logout(origin: String, token: String, pin: String?) {
@@ -134,6 +136,7 @@ internal class FakeVault : SubkeyVault {
     val commits = mutableListOf<String>()
     val discarded = mutableListOf<String>()
     var wipes = 0
+    var wipeFails = false
     var sealGates = ArrayDeque<CompletableDeferred<Unit>>()
     var sealError: Exception? = null
     var openGate: CompletableDeferred<Unit>? = null
@@ -197,10 +200,12 @@ internal class FakeVault : SubkeyVault {
         plain.remove(ownerId)
     }
 
-    override fun wipe() {
+    override fun wipe(): Boolean {
         wipes++
+        if (wipeFails) return false
         active = null
         plain.clear()
+        return true
     }
 
     override fun savePendingFlow(flow: PendingNativeFlow) {
@@ -225,6 +230,9 @@ internal class FakeApp : HostedAppPort {
     var clears = 0
     val store = mutableListOf<String>()
     val wipedStores = mutableListOf<String>()
+    var recordError: Exception? = null
+    var storesStuck = false
+    val recordedWipes = mutableListOf<HostedSession>()
     var published: HostedSession? = null
     var publishCount = 0
     var backgroundRunning = false
@@ -248,8 +256,8 @@ internal class FakeApp : HostedAppPort {
         persistCount++
     }
 
-    override fun clearSession() {
-        persisted = null
+    override fun clearSession(session: HostedSession) {
+        check(session in recordedWipes) { "session cleared before its wipe was recorded" }
         clears++
     }
 
@@ -289,8 +297,18 @@ internal class FakeApp : HostedAppPort {
         unpublishCount++
     }
 
-    override fun wipeLocalStores(session: HostedSession) {
-        wipedStores += session.profile.id
+    override fun recordWipe(session: HostedSession) {
+        recordError?.let { throw it }
+        recordedWipes += session
+    }
+
+    override fun finishWipes(eraseSubkey: () -> Boolean): Boolean {
+        if (recordedWipes.isEmpty()) return true
+        if (!eraseSubkey() || storesStuck) return false
+        recordedWipes.forEach { wipedStores += it.profile.id }
+        recordedWipes.clear()
+        persisted = null
         store.clear()
+        return true
     }
 }

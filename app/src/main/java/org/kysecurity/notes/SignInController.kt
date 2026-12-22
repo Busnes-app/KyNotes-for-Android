@@ -22,6 +22,7 @@ import org.kysecurity.notes.core.PairUri
 import org.kysecurity.notes.core.ReviewExchangeResult
 import org.kysecurity.notes.core.ReviewFailure
 import org.kysecurity.notes.core.ReviewPairing
+import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.notes.core.persistSignIn
 import org.kysecurity.notes.keyring.ServerMode
 import org.kysecurity.notes.storage.AuthMode
@@ -35,6 +36,7 @@ import java.util.Base64
  */
 interface HostedSessionOwner {
     fun onRejection(rejection: AuthenticatedRejection)
+    fun onSuccess(origin: String, credentialToken: String, order: Long) = Unit
     fun signOut()
 
     /** A hosted session obtained another way (QR pairing or restored server flip). */
@@ -52,6 +54,14 @@ class SignInController(
     private val clearSession: () -> Unit,
     private val saveIdentity: (HeldIdentity) -> Unit = {},
     private val clearIdentity: () -> Unit = {},
+    /** Records and runs the wipe of an ordinary account. Throws if it could not be recorded; false if unfinished. */
+    private val wipeAccount: (StoredAccount) -> Boolean = {
+        clearSession()
+        clearIdentity()
+        true
+    },
+    /** Finishes earlier wipes. A new sign-in waits for it, so it never shares storage with one. */
+    private val finishWipes: () -> Boolean = { true },
     private val hosted: HostedSessionOwner? = null,
     private val isHostedKeyringOrigin: (String) -> Boolean = { false },
     private val isAppLinkVerified: (String) -> Boolean = { false },
@@ -93,7 +103,10 @@ class SignInController(
     private var sessionGeneration = 0L
 
     init {
-        hosted?.let { owner -> authApi.onAuthenticatedRejection = owner::onRejection }
+        hosted?.let { owner ->
+            authApi.onAuthenticatedRejection = owner::onRejection
+            authApi.onAuthenticatedSuccess = owner::onSuccess
+        }
         if (_account.value != null) {
             validateRestoredSession()
         }
@@ -115,7 +128,7 @@ class SignInController(
     /**
      * Re-checks a restored ordinary session against its server's `/api/v1/auth/sso-config` on
      * every start: if the server now requires keyring, hands it to the lifecycle; if denied
-     * (e.g. production origin on staging), clears it; if ordinary, marks it classified.
+     * (e.g. production origin on staging), closes it but leaves it on disk; if ordinary, marks it classified.
      */
     fun validateRestoredSession() {
         val restored = synchronized(sessionMutationLock) { _account.value } ?: return
@@ -148,8 +161,7 @@ class SignInController(
                 }
                 ServerMode.DENIED -> {
                     sessionGeneration++
-                    runCatching { clearSession() }
-                    runCatching { clearIdentity() }
+                    _error.value = DeniedOriginException().message
                     _account.value = null
                 }
                 ServerMode.ORDINARY -> {
@@ -184,6 +196,7 @@ class SignInController(
         _error.value = null
         scope.launch(ioDispatcher) {
             try {
+                requireWipesFinished()
                 val preMode = advertisesKeyring(origin, null)
                 if (preMode == ServerMode.DENIED) {
                     throw DeniedOriginException()
@@ -339,7 +352,10 @@ class SignInController(
         }
     }
 
+    private fun requireWipesFinished() = check(finishWipes()) { KeyringLifecycle.WIPE_UNFINISHED }
+
     private fun completeDevicePairing(pairUri: PairUri) {
+        requireWipesFinished()
         val startGen = synchronized(sessionMutationLock) { sessionGeneration }
         val preMode = if (isHostedKeyringOrigin(pairUri.origin)) {
             ServerMode.KEYRING
@@ -384,6 +400,7 @@ class SignInController(
         synchronized(sessionMutationLock) {
             if (sessionGeneration != startGen) return
             if (stored.hostedKeyring && hosted != null) {
+                saveSession(stored)
                 sessionGeneration++
                 _awaitingSsoPair.value = false
                 _restoredCheckFailed.value = false
@@ -421,12 +438,18 @@ class SignInController(
             }
             if (previous?.authMode == AuthMode.DEMO) {
                 _account.value = null
-            } else {
-                clearSession()
-                clearIdentity()
+            } else if (previous != null) {
+                val wiped = try {
+                    wipeAccount(previous)
+                } catch (_: Exception) {
+                    _error.value = KeyringLifecycle.SIGN_OUT_FAILED
+                    return
+                }
+                if (!wiped) _error.value = KeyringLifecycle.WIPE_UNFINISHED
                 _account.value = null
+            } else {
+                hosted?.signOut()
             }
-            if (previous == null) hosted?.signOut()
         }
         if (previous?.authMode == AuthMode.DEMO) {
             return

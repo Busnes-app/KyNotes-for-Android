@@ -1,13 +1,11 @@
 package org.kysecurity.notes.storage
 
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -111,10 +109,9 @@ class WorkspaceCacheSecurityTest {
     fun inFlightSaveAfterSignOutCannotRestoreCacheAndCrossOriginSameUserIdStaysIsolated() = runBlocking {
         val root = Files.createTempDirectory("kynotes-cache-test").toFile()
         val cacheDir = File(root, "kynotes_cache").apply { mkdirs() }
-        val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val cache = testCache(cacheDir)
-            val coordinator = WorkspaceCoordinator(clearCache = { cache.clear() }, cleanupScope = cleanupScope)
+            val coordinator = WorkspaceCoordinator()
             val originA = "https://notes-a.example.com"
             val originB = "https://notes-b.example.com"
             val sharedUserId = "usr_01h0000000000000000000042"
@@ -129,17 +126,10 @@ class WorkspaceCacheSecurityTest {
             val saveEntered = CompletableDeferred<Unit>()
             val allowSaveToFinish = CompletableDeferred<Unit>()
             val inFlightSave = async(Dispatchers.IO) {
-                coordinator.run(epochA) { isStillCurrent ->
+                coordinator.run(epochA) {
                     saveEntered.complete(Unit)
                     allowSaveToFinish.await()
-                    // Even if a racing write lands right before coordinator exit, the coordinator
-                    // must wipe it before releasing the mutex; and normal callers also check isStillCurrent.
-                    if (isStillCurrent()) {
-                        cache.save(originA, sharedUserId, workspaceA)
-                    } else {
-                        // Simulate worst-case race where save already wrote right as sign-out fired.
-                        cache.save(originA, sharedUserId, workspaceA)
-                    }
+                    assertFalse(coordinator.writeIfCurrent(epochA) { cache.save(originA, sharedUserId, workspaceA) })
                     "saved"
                 }
             }
@@ -147,12 +137,12 @@ class WorkspaceCacheSecurityTest {
             saveEntered.await()
 
             // Sign out while the save is in flight.
-            val epochB = coordinator.invalidateAndClear()
+            val epochB = coordinator.invalidateForWipe()
+            assertTrue(cache.clear(originA, sharedUserId))
             allowSaveToFinish.complete(Unit)
 
             // In-flight save must be invalidated (returns null) and leave no cache behind.
             assertNull(inFlightSave.await())
-            coordinator.drainPendingClear()
 
             assertNull("Origin A cache must remain cleared after in-flight save completes", cache.load(originA, sharedUserId))
             assertNull("Origin B same-userId login must not see Origin A snapshots/pending edits", cache.load(originB, sharedUserId))
@@ -163,7 +153,6 @@ class WorkspaceCacheSecurityTest {
             }
             assertNull(loadedForB)
         } finally {
-            cleanupScope.cancel()
             root.deleteRecursively()
         }
     }
@@ -264,7 +253,9 @@ class WorkspaceCacheSecurityTest {
             assertTrue(process2Cache.loadDrafts(originB, userId).isEmpty())
 
             // Sign-out clear removes persisted drafts as well.
-            process2Cache.clear()
+            process2Cache.saveDrafts(originB, userId, mapOf(key1 to draft1))
+            assertTrue(process2Cache.clear(originA, userId))
+            assertEquals("another account's drafts stay", 1, process2Cache.loadDrafts(originB, userId).size)
             assertTrue(process2Cache.loadDrafts(originA, userId).isEmpty())
         } finally {
             root.deleteRecursively()
@@ -275,14 +266,9 @@ class WorkspaceCacheSecurityTest {
     fun draftPersistenceIsNotBlockedByInFlightSyncAndStillFencesSignOut() = runBlocking {
         val root = Files.createTempDirectory("kynotes-draft-mutex-test").toFile()
         val cacheDir = File(root, "kynotes_cache").apply { mkdirs() }
-        val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val cache = testCache(cacheDir)
-            val coordinator = WorkspaceCoordinator(
-                clearCache = { cache.clearSnapshots() },
-                clearDrafts = { cache.clearDrafts() },
-                cleanupScope = cleanupScope,
-            )
+            val coordinator = WorkspaceCoordinator()
             val origin = "https://notes.example.com"
             val userId = "usr_01h0000000000000000000088"
             val key = DraftKey("cnt_01h0000000000000000000001", "obj_01h0000000000000000000001")
@@ -301,35 +287,28 @@ class WorkspaceCacheSecurityTest {
             syncEntered.await()
 
             // Draft write MUST complete immediately while syncJob still holds the workspace mutex.
-            val wroteDraft = coordinator.runDraft(epoch) { isStillCurrent ->
-                if (isStillCurrent()) cache.saveDrafts(origin, userId, mapOf(key to draft))
-                true
-            }
-            assertEquals(true, wroteDraft)
+            assertTrue(coordinator.writeDrafts(epoch) { cache.saveDrafts(origin, userId, mapOf(key to draft)) })
             assertEquals("Typed during sync", cache.loadDrafts(origin, userId)[key]?.title)
 
-            // Sign-out invalidates both and clears Session A's drafts immediately under draftMutex,
-            // while syncJob is still in flight on the workspace mutex.
-            val epochB = coordinator.invalidateAndClear()
+            // A pause ends the sync but must not lose the last edit still on its way to disk.
+            coordinator.invalidate()
+            val lastEdit = draft.copy(title = "Typed just before the pause")
+            assertTrue(coordinator.writeDrafts(epoch) { cache.saveDrafts(origin, userId, mapOf(key to lastEdit)) })
+            assertEquals(lastEdit.title, cache.loadDrafts(origin, userId)[key]?.title)
+
+            // Sign-out deletes at once, while the old sync is still in flight, and only that account.
+            val epochB = coordinator.invalidateForWipe()
+            assertTrue(cache.clear(origin, userId))
+            assertFalse(coordinator.writeDrafts(epoch) { cache.saveDrafts(origin, userId, mapOf(key to draft)) })
             val userB = "usr_01h0000000000000000000089"
             val draftB = PageDraft("Session B draft", NoteDocument.fromPlainText("Must survive"), 1L, 1L)
-            val wroteDraftB = coordinator.runDraft(epochB) { isStillCurrent ->
-                if (isStillCurrent()) cache.saveDrafts(origin, userB, mapOf(key to draftB))
-                true
-            }
-            assertEquals(true, wroteDraftB)
-            // Session A's draft was cleared by clearDrafts() before Session B wrote.
-            assertTrue(cache.loadDrafts(origin, userId).isEmpty())
+            assertTrue(coordinator.writeDrafts(epochB) { cache.saveDrafts(origin, userB, mapOf(key to draftB)) })
 
-            // Now let Session A's slow sync finish and drain clearSnapshots(): Session B's draft
-            // MUST NOT be deleted by clearSnapshots().
             allowSyncFinish.complete(Unit)
             assertNull(syncJob.await())
-            coordinator.drainPendingClear()
             assertTrue(cache.loadDrafts(origin, userId).isEmpty())
             assertEquals("Session B draft", cache.loadDrafts(origin, userB)[key]?.title)
         } finally {
-            cleanupScope.cancel()
             root.deleteRecursively()
         }
     }
