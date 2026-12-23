@@ -1355,7 +1355,9 @@ class NotesSyncEngine(
         val members = try {
             client.listMembers(creds, containerId)
         } catch (e: ApiException) {
-            if (e.verdict == 404 || e.verdict == 405) {
+            // Every tagged server since the first (v0.4.2) has this route, so only its own 404 means "no members".
+            // An answer from a proxy must not: the trusted stewards depend on this list.
+            if (e.verdict == 404) {
                 emptyList()
             } else {
                 throw e

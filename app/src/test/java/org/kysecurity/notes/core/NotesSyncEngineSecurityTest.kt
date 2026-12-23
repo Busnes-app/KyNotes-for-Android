@@ -1569,7 +1569,57 @@ class NotesSyncEngineSecurityTest {
     }
 
     @Test
-    fun transientMembersFailureOnFirstSyncDoesNotLockOutSharedOwnerSteward() {
+    fun transientMembersFailureOnFirstSyncDoesNotLockOutSharedOwnerSteward() =
+        membersFailureChangesNoStewards(503, "application/json", """{"error":"service unavailable"}""")
+
+    @Test
+    fun aProxysNotFoundPageForMembersFailsTheSyncAndChangesNoStewards() {
+        membersFailureChangesNoStewards(404, "text/plain", "404 page not found")
+    }
+
+    @Test
+    fun methodNotAllowedForMembersFailsTheSyncAndChangesNoStewards() {
+        membersFailureChangesNoStewards(405, "application/json", """{"error":"method not allowed"}""")
+    }
+
+    @Test
+    fun theServersOwnNotFoundForMembersIsAnEmptyList() {
+        val userId = Ids.mint("usr", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val envelopesRead = java.util.concurrent.atomic.AtomicInteger()
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val (status, body) = when (path) {
+                "/api/v1/containers" -> 200 to JSONArray().put(
+                    JSONObject().put("id", containerId).put("kind", "team").put("metaCiphertext", "")
+                        .put("metaVersion", 1L).put("changeSeq", 1L).put("keyGeneration", 1L).put("sharedGeneration", 1L),
+                ).toString()
+                "/api/v1/containers/$containerId/members" -> 404 to """{"error":"not found"}"""
+                "/api/v1/containers/$containerId/envelopes" -> {
+                    envelopesRead.incrementAndGet()
+                    200 to "[]"
+                }
+                "/api/v1/containers/$containerId/changes" ->
+                    200 to """{"hasMore":false,"nextCursor":"","changes":[]}"""
+                else -> 200 to "[]"
+            }
+            val b = body.toByteArray(StandardCharsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(status, b.size.toLong())
+            ex.responseBody.use { it.write(b) }
+        }
+        server.start()
+
+        val trust = TrustState()
+        val identity = IdentityCrypto.generatePqIdentity(random = rng)
+        NotesSyncEngine(client, userId, Ids.mint("dev", rng), "org_test_members_404", identity, trust, rng).use { engine ->
+            engine.syncAll(SessionCredentials(origin, null, "sess", "csrf"))
+        }
+        assertTrue("The sync must go on past the empty member list", envelopesRead.get() > 0)
+        assertEquals(setOf(userId), trust.containers[containerId]?.authorizedStewards)
+    }
+
+    private fun membersFailureChangesNoStewards(failStatus: Int, failType: String, failBody: String) {
         val orgId = "org_test_members_retry"
         val ownerUserId = Ids.mint("usr", rng)
         val ownerDeviceId = Ids.mint("dev", rng)
@@ -1639,9 +1689,9 @@ class NotesSyncEngineSecurityTest {
                 method == "GET" && path == "/api/v1/containers/$containerId/members" -> {
                     if (failMembersOnce) {
                         failMembersOnce = false
-                        val b = """{"error":"service unavailable"}""".toByteArray(StandardCharsets.UTF_8)
-                        ex.responseHeaders.add("Content-Type", "application/json")
-                        ex.sendResponseHeaders(503, b.size.toLong())
+                        val b = failBody.toByteArray(StandardCharsets.UTF_8)
+                        ex.responseHeaders.add("Content-Type", failType)
+                        ex.sendResponseHeaders(failStatus, b.size.toLong())
                         ex.responseBody.use { it.write(b) }
                     } else {
                         val b = JSONArray()
@@ -1711,9 +1761,9 @@ class NotesSyncEngineSecurityTest {
             try {
                 engine.syncAll(creds)
             } catch (e: ApiException) {
-                failedFirst = e.status == 503
+                failedFirst = e.status == failStatus
             }
-            assertTrue("Transient 503 on listMembers must propagate", failedFirst)
+            assertTrue("A failed listMembers ($failStatus) must propagate", failedFirst)
             assertTrue(
                 "Stewards must not be locked to local user alone after transient members failure",
                 trust.containers[containerId]?.stewardsEstablished != true,
@@ -1726,6 +1776,15 @@ class NotesSyncEngineSecurityTest {
             assertEquals("Team Roadmap", snap.pages.single().title)
             assertTrue(trust.containers[containerId]?.stewardsEstablished == true)
             assertTrue(ownerUserId in trust.containers[containerId]!!.authorizedStewards)
+
+            // The same answer on an established notebook fails the sync too and moves nothing.
+            val floor = trust.containers[containerId]
+            val pins = trust.pinnedStewards.toMap()
+            failMembersOnce = true
+            assertEquals(failStatus, runCatching { engine.syncAll(creds) }.exceptionOrNull().let { (it as? ApiException)?.status })
+            assertEquals(floor, trust.containers[containerId])
+            assertEquals(pins, trust.pinnedStewards.toMap())
+            assertEquals("Team Roadmap", engine.syncAll(creds).single().pages.single().title)
         }
     }
 
