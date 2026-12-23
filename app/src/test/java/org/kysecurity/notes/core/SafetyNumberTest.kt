@@ -6,7 +6,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** ky-primitives kt/testdata/safety-number.json, copied verbatim; CI fails if the copy drifts. */
+/** ky-primitives kt/testdata/safety-number.json, copied verbatim; CI compares it with the commit pinned in ci.yml. */
 class SafetyNumberTest {
     private val vectors = JSONObject(
         requireNotNull(javaClass.classLoader?.getResourceAsStream("kt/safety-number.json")).use { it.readBytes().decodeToString() },
