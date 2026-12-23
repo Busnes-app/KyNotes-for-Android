@@ -1,15 +1,22 @@
 package org.kysecurity.notes.storage
 
 import android.content.Context
+import org.json.JSONException
 import org.json.JSONObject
 import org.kysecurity.notes.BuildConfig
+import org.kysecurity.notes.core.WipeTarget
+import org.kysecurity.notes.core.deleteDurably
+import org.kysecurity.notes.core.deleteWithTemp
 import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
+import org.kysecurity.notes.core.keyring.lifecycle.PhoneTime
+import org.kysecurity.notes.core.writeDurably
 import org.kysecurity.notes.keyring.KeyringOriginMemory
 import org.kysecurity.notes.ui.ThemeMode
 import org.kysecurity.notes.ui.ThemeSelection
 import org.kysecurity.notes.ui.Themes
 import java.io.File
 import java.nio.charset.StandardCharsets
+import javax.crypto.AEADBadTagException
 
 enum class AuthMode { SESSION, PAIRED_DEVICE, DEMO }
 
@@ -36,23 +43,46 @@ data class StoredAccount(
     val keyringState: String = "",
     /** Set once the server's settings showed it is not a keyring server; until then no identity opens. */
     val keyringClassified: Boolean = false,
+    /** Hosted session the server refused: locked, nothing deleted, until a newer success or sign-in. */
+    val keyringPaused: Boolean = false,
+    /** When the server last accepted the hosted session. */
+    val keyringVerified: PhoneTime? = null,
 )
 
 /** Stores the active account credentials sealed under an Android Keystore AES-256-GCM key. */
-class SessionStore(context: Context) {
-    private val file = File(context.filesDir, "kynotes_session.sealed")
-    private val cipher = KeystoreCipher(KEY_ALIAS)
+class SessionStore internal constructor(
+    private val file: File,
+    private val sealBytes: (ByteArray, ByteArray) -> ByteArray,
+    private val openBytes: (ByteArray, ByteArray) -> ByteArray,
+    /** While it exists, the saved session starts paused: see [shut]. In another directory than [file]. */
+    private val shutNote: File,
+    /** Deletes the key that seals [file] and nothing else. True only if it is gone. */
+    private val dropKey: () -> Boolean = { false },
+) {
+    private constructor(file: File, cipher: KeystoreCipher, shutNote: File) : this(
+        file, cipher::seal, cipher::open, shutNote, dropKey = { cipher.deleteKey(); !cipher.hasKey() },
+    )
+
+    constructor(context: Context) : this(
+        File(context.filesDir, "kynotes_session.sealed"),
+        KeystoreCipher(KEY_ALIAS),
+        File(context.noBackupFilesDir, "kynotes_session.shut"),
+    )
+
+    private fun open(): JSONObject {
+        val raw = openBytes(file.readBytes(), AAD)
+        return try {
+            JSONObject(String(raw, StandardCharsets.UTF_8))
+        } finally {
+            raw.fill(0)
+        }
+    }
 
     @Synchronized
     fun load(): StoredAccount? {
         if (!file.exists()) return null
         return try {
-            val raw = cipher.open(file.readBytes(), AAD)
-            val json = try {
-                JSONObject(String(raw, StandardCharsets.UTF_8))
-            } finally {
-                raw.fill(0)
-            }
+            val json = open()
             val mode = AuthMode.valueOf(json.getString("authMode"))
             if (mode == AuthMode.DEMO) return null
             StoredAccount(
@@ -77,6 +107,15 @@ class SessionStore(context: Context) {
                 keyringClientId = json.optString("keyringClientId", ""),
                 keyringState = json.optString("keyringState", ""),
                 keyringClassified = json.optBoolean("keyringClassified", false),
+                keyringPaused = json.optBoolean("keyringPaused", false) || shutNote.exists(),
+                // A session saved by an older version has only the wall clock, which confirms nothing.
+                keyringVerified = if (json.has("keyringVerifiedElapsedMs") && json.has("keyringVerifiedBoot")) {
+                    PhoneTime(
+                        json.getLong("keyringVerifiedAtMs"), json.getLong("keyringVerifiedElapsedMs"), json.getInt("keyringVerifiedBoot"),
+                    )
+                } else {
+                    null
+                },
             )
         } catch (_: Exception) {
             null
@@ -108,24 +147,55 @@ class SessionStore(context: Context) {
             .put("keyringClientId", account.keyringClientId)
             .put("keyringState", account.keyringState)
             .put("keyringClassified", account.keyringClassified)
+            .put("keyringPaused", account.keyringPaused)
+            .put("keyringVerifiedAtMs", account.keyringVerified?.wallMs)
+            .put("keyringVerifiedElapsedMs", account.keyringVerified?.elapsedMs)
+            .put("keyringVerifiedBoot", account.keyringVerified?.boot)
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
-            val sealed = cipher.seal(plaintext, AAD)
-            val tmp = File(file.parentFile, "${file.name}.tmp")
-            tmp.writeBytes(sealed)
-            if (!tmp.renameTo(file)) {
-                file.writeBytes(sealed)
-                tmp.delete()
-            }
+            writeDurably(file, sealBytes(plaintext, AAD))
+            // The session now says itself whether it is paused. A note that stays only asks the server first.
+            shutNote.delete()
         } finally {
             plaintext.fill(0)
         }
     }
 
+    /** False if the saved session is still there. */
     @Synchronized
-    fun clear() {
-        if (file.exists()) file.delete()
+    fun clear(): Boolean = deleteWithTemp(file).also { if (it) shutNote.delete() }
+
+    /**
+     * For a refusal that can't be saved: the saved session doesn't know of it. Deletes that session
+     * or, if it won't go, leaves a note that makes it start paused, until [save] works again. The
+     * note needs no Keystore. If the disk takes neither, the session's key goes: no one can open the
+     * session then, and the next start needs a sign-in. Notes, drafts and the identity have keys of
+     * their own. False if none of the three certainly worked.
+     */
+    @Synchronized
+    fun shut(): Boolean = deleteDurably(file) ||
+        runCatching { writeDurably(shutNote, byteArrayOf()) }.isSuccess ||
+        runCatching(dropKey).getOrDefault(false)
+
+    /**
+     * Deletes the saved session if it is [target]'s, or if no one can ever open it. False if it is
+     * left behind, also while the Keystore can't say whose it is: it may be another account's.
+     */
+    @Synchronized
+    fun clearFor(target: WipeTarget): Boolean {
+        if (file.exists()) {
+            try {
+                val saved = open()
+                val mine = saved.optString("origin") == target.origin && saved.optString("userId") == target.userId &&
+                    saved.optString("deviceId") == target.deviceId
+                if (!mine) return true
+            } catch (e: Exception) {
+                // Every session is sealed under one key and label, so a bad tag means it is damaged.
+                if (!neverOpens(e) && e !is AEADBadTagException && e !is JSONException) return false
+            }
+        }
+        return clear()
     }
 
     companion object {

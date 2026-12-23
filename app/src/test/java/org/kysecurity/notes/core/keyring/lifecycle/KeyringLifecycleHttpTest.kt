@@ -194,8 +194,8 @@ class KeyringLifecycleHttpTest {
         workDispatcher = Dispatchers.IO,
         callbackHosts = setOf("127.0.0.1"),
         allowLoopbackHttp = true,
-        clockMs = { nowMs },
-    )
+        clock = { Fx.at(nowMs) },
+    ).also { it.start() }
 
     private fun request(
         advert: KeyringAdvert?,

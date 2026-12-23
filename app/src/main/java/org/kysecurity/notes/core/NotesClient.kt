@@ -147,7 +147,14 @@ class NotesClient(private val authApi: AuthApi) {
         )
         requireOk(res)
         val arr = parseArray(res.body)
-        return (0 until arr.length()).map { parseContainer(arr.getJSONObject(it)) }
+        val containers = (0 until arr.length()).map { i ->
+            parseContainer(
+                arr.optJSONObject(i)?.takeIf { it.optString("id", "").isNotBlank() }
+                    ?: throw ApiException(502, "invalid_response", "Server returned an invalid notebook list"),
+            )
+        }
+        res.accept()
+        return containers
     }
 
     fun createContainer(creds: SessionCredentials, kind: String = "workbook"): RemoteContainer {
@@ -228,7 +235,7 @@ class NotesClient(private val authApi: AuthApi) {
             headers = creds.authHeaders(includeCsrf = false),
             pin = creds.pin,
         )
-        if (res.status == 404) return null
+        if (res.status == 404 && authApi.isServersOwn(res)) return null
         requireOk(res)
         val json = parseObject(res.body)
         return ServerIdentityRecord(
@@ -334,7 +341,8 @@ class NotesClient(private val authApi: AuthApi) {
         )
         requireOk(res)
         val json = parseObject(res.body)
-        val arr = json.optJSONArray("changes") ?: JSONArray()
+        val arr = json.optJSONArray("changes")
+            ?: throw ApiException(502, "invalid_response", "Server returned no change list")
         val changes = (0 until arr.length()).map { i ->
             val obj = arr.getJSONObject(i)
             RemoteChange(
@@ -344,6 +352,7 @@ class NotesClient(private val authApi: AuthApi) {
                 deleted = obj.optBoolean("deleted", false),
             )
         }
+        res.accept()
         return RemoteChangesPage(
             changes = changes,
             nextCursor = json.optString("nextCursor", since),
@@ -381,7 +390,8 @@ class NotesClient(private val authApi: AuthApi) {
             maxResponseBytes = MAX_OBJECT_BYTES,
         )
         requireOk(res)
-        val ver = res.headers["x-kynotes-version"]?.toLongOrNull() ?: 0L
+        val ver = res.headers["x-kynotes-version"]?.toLongOrNull()
+            ?: throw ApiException(502, "invalid_response", "Server returned no object version")
         val gen = res.headers["x-kynotes-key-generation"]?.toLongOrNull() ?: 0L
         val savedAt = res.headers["x-kynotes-saved-at"] ?: ""
         return RemoteObjectRead(bytes = res.bodyBytes, version = ver, keyGeneration = gen, savedAt = savedAt)
@@ -409,7 +419,7 @@ class NotesClient(private val authApi: AuthApi) {
             headers = headers,
             pin = creds.pin,
         )
-        if (res.status == 409) {
+        if (res.status == 409 && authApi.isServersOwn(res)) {
             val json = parseObject(res.body)
             val conflictId = json.optString("conflictId", "")
             val currentVer = json.optLong("currentVersion", baseVersion)
@@ -419,8 +429,12 @@ class NotesClient(private val authApi: AuthApi) {
         }
         requireOk(res)
         val json = parseObject(res.body)
+        // Without the new version nothing shows the edit was stored: keep it queued and retry.
+        val version = json.optLong("version", 0L)
+        if (version <= 0L) throw ApiException(502, "invalid_response", "Server did not confirm the save")
+        res.accept()
         return SaveObjectResult.Saved(
-            version = json.optLong("version", baseVersion + 1),
+            version = version,
             commitReceipt = json.optString("commitReceipt", ""),
         )
     }
@@ -433,7 +447,7 @@ class NotesClient(private val authApi: AuthApi) {
             headers = creds.authHeaders(includeCsrf = true),
             pin = creds.pin,
         )
-        if (res.status == 404) return
+        if (res.status == 404 && authApi.isServersOwn(res)) return
         requireOk(res)
     }
 
@@ -743,11 +757,10 @@ class NotesClient(private val authApi: AuthApi) {
 
     private fun requireOk(res: AuthApi.RawResponse) {
         if (res.status in 200..299) return
-        val err = try {
-            JSONObject(res.body).optJSONObject("error")
-        } catch (_: JSONException) {
-            null
+        if (!authApi.isServersOwn(res)) {
+            throw ApiException(res.status, null, "Server returned HTTP ${res.status}", fromServer = false)
         }
+        val err = JSONObject(res.body).optJSONObject("error")
         val code = err?.optString("code", "")?.ifBlank { null }
         val message = err?.optString("message", "")?.ifBlank { null } ?: "Server returned HTTP ${res.status}"
         throw ApiException(res.status, code, message)

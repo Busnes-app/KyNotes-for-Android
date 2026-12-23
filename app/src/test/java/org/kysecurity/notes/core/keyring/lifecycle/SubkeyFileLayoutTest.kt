@@ -17,8 +17,9 @@ class SubkeyFileLayoutTest {
     private class Aliases : SubkeyAliases {
         val live = LinkedHashSet<String>()
         var legacyDeleted = 0
+        var stuck = false
         override fun delete(ownerId: String) {
-            live.remove(ownerId)
+            if (!stuck) live.remove(ownerId)
         }
         override fun ownerIds(): List<String> = live.toList()
         override fun deleteLegacy() {
@@ -127,5 +128,15 @@ class SubkeyFileLayoutTest {
         assertTrue(aliases.live.isEmpty())
         assertTrue(names().isEmpty())
         assertTrue(aliases.legacyDeleted > 0)
+    }
+
+    @Test
+    fun wipeReportsAKeyThatCouldNotBeDeleted() {
+        val layout = SubkeyFileLayout(dir(), aliases)
+        save(layout, 1)
+        aliases.stuck = true
+        assertEquals(false, layout.wipe())
+        aliases.stuck = false
+        assertTrue(layout.wipe())
     }
 }

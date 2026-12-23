@@ -4,10 +4,12 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import org.kysecurity.notes.core.keyring.KeyringBinding
 import org.kysecurity.notes.core.keyring.KeyringProtocol
+import org.kysecurity.notes.core.keyring.lifecycle.RequestOrder
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -123,14 +125,16 @@ object DeviceCredentialToken {
 /**
  * Event emitted by [AuthApi] whenever a device-authenticated HTTP call receives a `401` or `403`
  * response (excluding `403 legacy_key`, `403 reauthentication_required`, and `401/403 step_up_required`).
- * Observed centrally by `SignInController` / `KeyringLifecycle` to enforce spec §4 three-tier fail-closed handling.
+ * Observed centrally by `SignInController` / `KeyringLifecycle`, which decide whether it pauses the session.
  */
 data class AuthenticatedRejection(
     val origin: String,
     val credentialToken: String,
     val statusCode: Int,
+    /** Null when the answer was not the server's own, such as a proxy's error page. */
     val errorCode: String?,
-    val path: String,
+    /** [RequestOrder] taken when the request started. */
+    val order: Long,
 )
 
 /** A server this build may never contact, such as production from a staging build. */
@@ -140,7 +144,12 @@ class ApiException(
     val status: Int,
     val code: String?,
     override val message: String,
-) : IOException(message)
+    /** False when something in between answered, such as a proxy's 404 page. [status] is still what it said. */
+    val fromServer: Boolean = true,
+) : IOException(message) {
+    /** The status to act on: an answer that is not the server's own is an outage, so it never drops or moves an edit. */
+    val verdict: Int get() = if (fromServer) status else 502
+}
 
 /**
  * Pure-JVM HTTP client for KyNotes-server authentication, native keyring handoff, and device pairing endpoints.
@@ -160,12 +169,16 @@ class AuthApi(
     @Volatile
     var onAuthenticatedRejection: ((AuthenticatedRejection) -> Unit)? = null
 
+    /** Invoked on device-authenticated JSON successes, with the request's [RequestOrder]. */
+    @Volatile
+    var onAuthenticatedSuccess: ((origin: String, credentialToken: String, order: Long) -> Unit)? = null
+
     fun notifyAuthenticatedRejection(
         origin: String,
         credentialToken: String,
         statusCode: Int,
         errorCode: String?,
-        path: String = "",
+        order: Long,
     ) {
         if (credentialToken.isEmpty()) return
         if (statusCode != 401 && statusCode != 403) return
@@ -178,7 +191,7 @@ class AuthApi(
                 credentialToken = credentialToken,
                 statusCode = statusCode,
                 errorCode = errorCode,
-                path = path,
+                order = order,
             ),
         )
     }
@@ -461,9 +474,11 @@ class AuthApi(
             headers = deviceAuthHeaders(deviceId, deviceSecret),
             pin = pin,
         )
-        if (res.status == 404) return null
+        if (res.status == 404 && isServersOwn(res)) return null
         if (res.status !in 200..299) throw toApiException(res)
-        return parseIdentityRecord(parseJson(res.body))
+        val record = parseIdentityRecord(parseJson(res.body))
+        if (record.publicKeyBase64.isNotBlank() && record.wrapAlg.isNotBlank()) res.accept()
+        return record
     }
 
     /**
@@ -502,8 +517,10 @@ class AuthApi(
     }
 
     /**
-     * Diagnostic device-credential check (`GET /api/v1/sync/pending`, `RequireDevice`) with
-     * `notifyRejection = false` so it never recurses into [onAuthenticatedRejection].
+     * Diagnostic device-credential check with `notify = false` so it never recurses into
+     * [onAuthenticatedRejection]. Asks `GET /api/v1/sync/pending` and, only if that says the device
+     * was revoked, `GET /api/v1/me/identity`: one endpoint alone never confirms a revocation. An
+     * answer that is not the server's own JSON is an outage, whatever its status.
      */
     fun checkDeviceSessionStatus(
         rawOrigin: String,
@@ -512,28 +529,31 @@ class AuthApi(
         pin: String? = null,
     ): SessionCheckStatus {
         val origin = requireOrigin(rawOrigin)
-        return try {
-            val res = sendRaw(
-                rawOrigin = origin,
-                method = "GET",
-                path = "/api/v1/sync/pending",
-                headers = deviceAuthHeaders(deviceId, deviceSecret),
-                pin = pin,
-                notifyRejection = false,
-            )
+        val headers = deviceAuthHeaders(deviceId, deviceSecret)
+        fun ask(path: String): SessionCheckStatus = try {
+            val res = sendRaw(origin, "GET", path, headers = headers, pin = pin, notify = false)
             when {
-                res.status in 200..299 -> SessionCheckStatus.VALID
-                res.status == 401 || res.status == 403 -> when (extractErrorCode(res.body)) {
-                    "device_revoked", "session_revoked" -> SessionCheckStatus.REVOKED
-                    "session_expired", "device_expired" -> SessionCheckStatus.EXPIRED
-                    else -> SessionCheckStatus.UNAUTHENTICATED
+                res.status == 200 && path == PENDING_PATH && isPendingList(res) -> SessionCheckStatus.VALID
+                res.status != 401 && res.status != 403 -> SessionCheckStatus.TRANSIENT_ERROR
+                else -> when (serverErrorCode(res.headers, res.body)) {
+                    "device_revoked" -> SessionCheckStatus.REVOKED
+                    // An ended session says nothing about the device: a new sign-in opens everything again.
+                    "session_revoked", "session_expired", "device_expired" -> SessionCheckStatus.EXPIRED
+                    "unauthenticated" -> SessionCheckStatus.UNAUTHENTICATED
+                    else -> SessionCheckStatus.TRANSIENT_ERROR
                 }
-                else -> SessionCheckStatus.TRANSIENT_ERROR
             }
         } catch (_: Exception) {
             SessionCheckStatus.TRANSIENT_ERROR
         }
+        val first = ask(PENDING_PATH)
+        return if (first == SessionCheckStatus.REVOKED) ask("/api/v1/me/identity") else first
     }
+
+    /** The server always answers this route with a plain array, `[]` or items that carry a `containerId`. */
+    private fun isPendingList(res: RawResponse): Boolean = isJson(res.headers) &&
+        runCatching { JSONArray(res.body).let { a -> (0 until a.length()).all { a.getJSONObject(it).has("containerId") } } }
+            .getOrDefault(false)
 
     /** Exchanges a store-reviewer code at the compiled-in demo review helper with no device credentials. */
     fun exchangeReviewCode(
@@ -599,7 +619,7 @@ class AuthApi(
             headers = mapOf("Cookie" to "kynotes_session=$sessionCookie"),
             pin = pin,
         )
-        if (res.status == 404) return null
+        if (res.status == 404 && isServersOwn(res)) return null
         if (res.status !in 200..299) throw toApiException(res)
         return parseIdentityRecord(parseJson(res.body))
     }
@@ -745,6 +765,8 @@ class AuthApi(
         val bodyBytes: ByteArray,
         val headers: Map<String, String>,
         val cookies: Map<String, String>,
+        /** Reports this answer as a success of the session. Call it only once the endpoint has checked the answer. */
+        val accept: () -> Unit = {},
     )
 
     private val clients = ConcurrentHashMap<String, OkHttpClient>()
@@ -759,8 +781,9 @@ class AuthApi(
         headers: Map<String, String> = emptyMap(),
         pin: String? = null,
         maxResponseBytes: Int = MAX_RESPONSE_BYTES,
-        notifyRejection: Boolean = true,
+        notify: Boolean = true,
     ): RawResponse {
+        val order = RequestOrder.next()
         val origin = requireOrigin(rawOrigin)
         require(path.startsWith("/") && !path.startsWith("//") && "://" !in path) {
             "API path must be relative to origin"
@@ -790,17 +813,20 @@ class AuthApi(
             }
             val cookies = parseSetCookieValues(response.headers.values("Set-Cookie"))
             val bodyStr = String(bytes, StandardCharsets.UTF_8)
-            if (notifyRejection && (response.code == 401 || response.code == 403)) {
+            var acceptSuccess: () -> Unit = {}
+            if (notify) {
                 val devId = headers.entries.firstOrNull { it.key.equals(HEADER_DEVICE_ID, ignoreCase = true) }?.value.orEmpty()
                 val devSecret = headers.entries.firstOrNull { it.key.equals(HEADER_DEVICE_SECRET, ignoreCase = true) }?.value.orEmpty()
                 val credToken = DeviceCredentialToken.encode(devId, devSecret)
-                if (credToken.isNotEmpty()) {
+                if (credToken.isNotEmpty() && response.code in 200..299 && isJson(flatHeaders)) {
+                    acceptSuccess = { onAuthenticatedSuccess?.invoke(origin, credToken, order) }
+                } else if (credToken.isNotEmpty() && (response.code == 401 || response.code == 403)) {
                     notifyAuthenticatedRejection(
                         origin = origin,
                         credentialToken = credToken,
                         statusCode = response.code,
-                        errorCode = extractErrorCode(bodyStr),
-                        path = path.substringBefore('?'),
+                        errorCode = serverErrorCode(flatHeaders, bodyStr),
+                        order = order,
                     )
                 }
             }
@@ -810,6 +836,7 @@ class AuthApi(
                 bodyBytes = bytes,
                 headers = flatHeaders,
                 cookies = cookies,
+                accept = acceptSuccess,
             )
         }
     }
@@ -874,10 +901,16 @@ class AuthApi(
         throw ApiException(502, "invalid_json", "Server returned malformed JSON")
     }
 
-    private fun extractErrorCode(body: String): String? = try {
-        val root = JSONObject(body)
-        val nested = root.optJSONObject("error")?.optString("code", "")?.ifBlank { null }
-        nested ?: root.optString("code", "").ifBlank { null }
+    private fun isJson(headers: Map<String, String>): Boolean =
+        headers["content-type"].orEmpty().substringBefore(';').trim().equals("application/json", ignoreCase = true)
+
+    /** Whether an error answer was written by the server itself: JSON with an `error`. */
+    internal fun isServersOwn(res: RawResponse): Boolean =
+        isJson(res.headers) && runCatching { JSONObject(res.body).has("error") }.getOrDefault(false)
+
+    /** The `error.code` of the server's own JSON answer; null for anything else, a top-level `code` included. */
+    private fun serverErrorCode(headers: Map<String, String>, body: String): String? = if (!isJson(headers)) null else try {
+        JSONObject(body).optJSONObject("error")?.optString("code", "")?.ifBlank { null }
     } catch (_: JSONException) {
         null
     }
@@ -895,7 +928,7 @@ class AuthApi(
             ?: root?.optString("message", "")?.ifBlank { null }
             ?: root?.optString("error", "")?.takeIf { nested == null && it.isNotBlank() }
             ?: "Server returned HTTP ${res.status}"
-        return ApiException(status = res.status, code = code, message = message)
+        return ApiException(status = res.status, code = code, message = message, fromServer = isServersOwn(res))
     }
 
     private fun parseSetCookieValues(values: List<String>): Map<String, String> {
@@ -917,6 +950,7 @@ class AuthApi(
         const val HOSTED_ORIGIN = "https://notes.krotri.app"
         const val HEADER_DEVICE_ID = "X-Kynotes-Device-Id"
         const val HEADER_DEVICE_SECRET = "X-Kynotes-Device-Secret"
+        private const val PENDING_PATH = "/api/v1/sync/pending"
         private const val MAX_RESPONSE_BYTES = 1024 * 1024
     }
 }

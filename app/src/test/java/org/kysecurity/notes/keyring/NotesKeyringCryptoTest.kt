@@ -22,7 +22,15 @@ import org.kysecurity.notes.core.keyring.lifecycle.KeyringAccount
 import org.kysecurity.notes.core.keyring.lifecycle.KeyringProfile
 import org.kysecurity.notes.core.keyring.lifecycle.VerifyOutcome
 import org.kysecurity.notes.core.keyring.lifecycle.WriteFence
+import org.kysecurity.notes.core.keyring.lifecycle.SubkeyAliases
+import org.kysecurity.notes.core.keyring.lifecycle.SubkeyFileLayout
+import org.kysecurity.notes.core.DraftKey
+import org.kysecurity.notes.core.NoteDocument
+import org.kysecurity.notes.core.PageDraft
+import org.kysecurity.notes.storage.EncryptedNoteCache
 import org.kysecurity.notes.storage.HeldIdentity
+import org.kysecurity.notes.storage.KeyringIdentityCache
+import org.kysecurity.notes.storage.TestSeal
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.util.Base64
@@ -193,6 +201,30 @@ class NotesKeyringCryptoTest {
         assertArrayEquals(createdPriv, staged2!!.keyPair.privateKey)
         staged2!!.close()
 
+        // A refusal the server did not write is an outage too: the cached copy still opens.
+        // The server's own refusal is final, cached copy or not.
+        fun refused(status: Int, body: String): VerifyOutcome {
+            getStatusOverride = status
+            getBodyOverride = body
+            return NotesKeyringCrypto.verify(
+                api = api,
+                session = session(),
+                scope = scope,
+                subkey = subkey,
+                fence = WriteFence(),
+                loadCachedRecord = { _, _ -> cached },
+                saveCachedRecord = { _, _, _ -> },
+                onVerifiedIdentity = { it.close() },
+            )
+        }
+        for (status in listOf(401, 403)) {
+            for (proxy in listOf("<html>proxy</html>", """{"code":"unauthorized"}""", """{"error":"Forbidden"}""")) {
+                assertEquals("$status $proxy", VerifyOutcome.Verified(0), refused(status, proxy))
+            }
+            val own = refused(status, """{"error":{"code":"unauthenticated","message":"authentication required"}}""")
+            assertTrue("$status by the server: $own", own is VerifyOutcome.Failed)
+        }
+
         // Offline cold-start unlock falls back to the cached keyring/1 ciphertext envelope.
         server.stop(0)
         var stagedOffline: HeldIdentity? = null
@@ -215,7 +247,7 @@ class NotesKeyringCryptoTest {
     @Test
     fun legacyKey403FailsClosedWithoutFallbackOrRejectionWipe() = runBlocking {
         getStatusOverride = 403
-        getBodyOverride = """{"code":"legacy_key","error":"legacy password-wrapped identity"}"""
+        getBodyOverride = """{"error":{"code":"legacy_key","message":"legacy password-wrapped identity"}}"""
         var staged: HeldIdentity? = null
         val outcome = NotesKeyringCrypto.verify(
             api = api,
@@ -236,7 +268,7 @@ class NotesKeyringCryptoTest {
     @Test
     fun stepUpRequired401ReturnsStepUpWithoutTier2Rejection() = runBlocking {
         putStatusOverride = 401
-        putBodyOverride = """{"code":"step_up_required","error":"recent authentication required"}"""
+        putBodyOverride = """{"error":{"code":"step_up_required","message":"recent authentication required"}}"""
         var staged: HeldIdentity? = null
         val outcome = NotesKeyringCrypto.verify(
             api = api,
@@ -284,5 +316,56 @@ class NotesKeyringCryptoTest {
         assertTrue("Closed fence must fail verification; got $outcome", outcome is VerifyOutcome.Failed)
         assertTrue(!saved)
         assertNull(staged)
+    }
+
+    @Test
+    fun anotherHostedSignInReplacesTheCachedKeyAndTheNextOneOpensTheDraftsAgain() = runBlocking {
+        val root = java.nio.file.Files.createTempDirectory("kynotes-switch").toFile()
+        try {
+            val seal = TestSeal()
+            val notes = EncryptedNoteCache(java.io.File(root, "notes").apply { mkdirs() }, null, seal::seal, seal::open)
+            val identities = KeyringIdentityCache(java.io.File(root, "identities"))
+            val aliases = object : SubkeyAliases {
+                val live = LinkedHashSet<String>()
+                override fun delete(ownerId: String) { live.remove(ownerId) }
+                override fun ownerIds() = live.toList()
+                override fun deleteLegacy() = Unit
+            }
+            val subkeys = SubkeyFileLayout(java.io.File(root, "subkeys"), aliases)
+            fun cacheSubkey(key: ByteArray) = java.util.UUID.randomUUID().toString().also {
+                aliases.live += it
+                subkeys.commit(it, byteArrayOf(1), key)
+            }
+            suspend fun open(): ByteArray {
+                var public = ByteArray(0)
+                val outcome = NotesKeyringCrypto.verify(
+                    api = api, session = session(), scope = scope, subkey = subkeys.readActive()!!.third.copyOf(), fence = WriteFence(),
+                    loadCachedRecord = identities::load, saveCachedRecord = identities::save,
+                    onVerifiedIdentity = { held -> held.use { public = it.keyPair.publicKey.copyOf() } },
+                )
+                assertEquals(VerifyOutcome.Verified(0), outcome)
+                return public
+            }
+            val page = DraftKey("cnt_01h0000000000000000000001", "obj_01h0000000000000000000001")
+            val alice = session().profile.id
+
+            val firstOwner = cacheSubkey(subkey)
+            val before = open()
+            notes.saveDrafts(origin, alice, mapOf(page to PageDraft("Not sent yet", NoteDocument.fromPlainText("Mine"), 1L, 1L)))
+
+            // Bob signs in on the same phone: his subkey takes the only slot, and hers is deleted.
+            cacheSubkey(ByteArray(32) { 9 })
+            assertTrue(firstOwner !in aliases.live)
+            assertTrue(!subkeys.readActive()!!.third.contentEquals(subkey))
+            assertTrue(notes.loadDrafts(origin, "usr-notes-2").isEmpty())
+
+            // Her next sign-in hands the same subkey over again, and the server still has her identity.
+            cacheSubkey(subkey)
+            assertArrayEquals(before, open())
+            assertEquals("no new identity was made", 1, putCount.get())
+            assertEquals("Mine", notes.loadDrafts(origin, alice)[page]?.document?.toPlainText())
+        } finally {
+            root.deleteRecursively()
+        }
     }
 }

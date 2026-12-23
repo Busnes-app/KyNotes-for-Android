@@ -17,9 +17,17 @@ import java.security.MessageDigest
  * Stored separately from [EncryptedNoteCache] so ordinary sign-out wipes disposable note plaintext
  * without discarding rollback floors or established steward approvals.
  */
-class TrustStore(context: Context) {
-    private val dir = File(context.filesDir, "kynotes_trust").apply { mkdirs() }
-    private val cipher = KeystoreCipher(KEY_ALIAS)
+class TrustStore internal constructor(
+    private val dir: File,
+    private val sealBytes: (ByteArray, ByteArray) -> ByteArray,
+    private val openBytes: (ByteArray, ByteArray) -> ByteArray,
+) {
+    private constructor(dir: File, cipher: KeystoreCipher) : this(dir, cipher::seal, cipher::open)
+
+    constructor(context: Context) : this(
+        File(context.filesDir, "kynotes_trust").apply { mkdirs() },
+        KeystoreCipher(KEY_ALIAS),
+    )
 
     @Synchronized
     fun load(origin: String, userId: String): TrustState {
@@ -28,7 +36,7 @@ class TrustStore(context: Context) {
         val file = fileFor(normOrigin, userId)
         if (!file.exists()) return TrustState()
         val raw = try {
-            cipher.open(file.readBytes(), aadFor(normOrigin, userId))
+            openBytes(file.readBytes(), aadFor(normOrigin, userId))
         } catch (e: Exception) {
             throw GeneralSecurityException("Stored trust pins could not be decrypted", e)
         }
@@ -56,7 +64,7 @@ class TrustStore(context: Context) {
             .toString()
         val plaintext = wrapper.toByteArray(StandardCharsets.UTF_8)
         try {
-            val sealed = cipher.seal(plaintext, aadFor(normOrigin, userId))
+            val sealed = sealBytes(plaintext, aadFor(normOrigin, userId))
             val target = fileFor(normOrigin, userId)
             val tmp = File(dir, "${target.name}.tmp")
             var replaced = false

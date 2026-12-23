@@ -27,6 +27,11 @@ internal object Fx {
     val scope = KeyringSubkeyScope(ISSUER, ORG, SUB, CLIENT, KEYRING_VERSION, 1)
     val profile = KeyringProfile("notes-u1", "alice", "Alice", "user", "notes-org1", "ready")
 
+    const val START_MS = 1_700_000_000_000L
+
+    /** The phone's clocks at [wallMs] when nobody has set or restarted it. */
+    fun at(wallMs: Long) = PhoneTime(wallMs, wallMs - START_MS + 3_600_000L, boot = 7)
+
     fun session(token: String, userId: String = "notes-u1") = HostedSession(
         origin = ORIGIN,
         pin = null,
@@ -35,6 +40,7 @@ internal object Fx {
         deviceName = "Android",
         account = account,
         keyringState = "ready",
+        verified = at(START_MS),
     )
 }
 
@@ -50,11 +56,13 @@ internal class FakeServer : KeyringServer {
     var bindingOrg = Fx.ORG
     var advertOverride: KeyringAdvert? = Fx.advert
     var advertCalls = 0
-    var check = SessionCheck.UNAUTHENTICATED
+    var check = SessionCheck.TRANSIENT_ERROR
+    val checks = ArrayDeque<SessionCheck>()
     var checkGate: CompletableDeferred<Unit>? = null
     var checkCalls = 0
     var profileGate: CompletableDeferred<Unit>? = null
     var profileResult = Fx.profile
+    val userId get() = profileResult.id
     val logouts = mutableListOf<String>()
 
     override suspend fun advert(origin: String, pin: String?): KeyringAdvert? {
@@ -84,7 +92,7 @@ internal class FakeServer : KeyringServer {
     ): NativeExchange {
         exchangeError?.let { throw it }
         tokenCount++
-        return NativeExchange("tok-new-$tokenCount", "notes-u1", "notes-org1", handoffExpected)
+        return NativeExchange("tok-new-$tokenCount", userId, "notes-org1", handoffExpected)
     }
 
     override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile {
@@ -98,7 +106,7 @@ internal class FakeServer : KeyringServer {
     override suspend fun checkSession(origin: String, token: String, pin: String?): SessionCheck {
         checkCalls++
         checkGate?.await()
-        return check
+        return checks.removeFirstOrNull() ?: check
     }
 
     override suspend fun logout(origin: String, token: String, pin: String?) {
@@ -134,6 +142,7 @@ internal class FakeVault : SubkeyVault {
     val commits = mutableListOf<String>()
     val discarded = mutableListOf<String>()
     var wipes = 0
+    var wipeFails = false
     var sealGates = ArrayDeque<CompletableDeferred<Unit>>()
     var sealError: Exception? = null
     var openGate: CompletableDeferred<Unit>? = null
@@ -197,10 +206,12 @@ internal class FakeVault : SubkeyVault {
         plain.remove(ownerId)
     }
 
-    override fun wipe() {
+    override fun wipe(): Boolean {
         wipes++
+        if (wipeFails) return false
         active = null
         plain.clear()
+        return true
     }
 
     override fun savePendingFlow(flow: PendingNativeFlow) {
@@ -222,9 +233,14 @@ internal class FakeApp : HostedAppPort {
     var persisted: HostedSession? = null
     var persistCount = 0
     var persistError: Exception? = null
+    var dropError: Exception? = null
     var clears = 0
     val store = mutableListOf<String>()
     val wipedStores = mutableListOf<String>()
+    var recordError: Exception? = null
+    var storesStuck = false
+    var listUnreadable = false
+    val recordedWipes = mutableListOf<HostedSession>()
     var published: HostedSession? = null
     var publishCount = 0
     var backgroundRunning = false
@@ -248,8 +264,14 @@ internal class FakeApp : HostedAppPort {
         persistCount++
     }
 
-    override fun clearSession() {
+    override fun dropSavedSession(session: HostedSession): Boolean {
+        dropError?.let { throw it }
         persisted = null
+        return true
+    }
+
+    override fun clearSession(session: HostedSession) {
+        check(session in recordedWipes) { "session cleared before its wipe was recorded" }
         clears++
     }
 
@@ -289,8 +311,21 @@ internal class FakeApp : HostedAppPort {
         unpublishCount++
     }
 
-    override fun wipeLocalStores(session: HostedSession) {
-        wipedStores += session.profile.id
-        store.clear()
+    override fun recordWipe(session: HostedSession) {
+        recordError?.let { throw it }
+        recordedWipes += session
     }
+
+    override fun finishWipes(eraseSubkey: () -> Boolean): Boolean {
+        if (listUnreadable) return false
+        if (recordedWipes.isEmpty()) return true
+        if (!eraseSubkey() || storesStuck) return false
+        recordedWipes.forEach { wipedStores += it.profile.id }
+        recordedWipes.clear()
+        persisted = null
+        store.clear()
+        return true
+    }
+
+    override fun wipesUnreadable() = listUnreadable
 }

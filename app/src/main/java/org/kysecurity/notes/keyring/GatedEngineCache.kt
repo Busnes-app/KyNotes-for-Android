@@ -39,11 +39,11 @@ class GatedEngineCache<E : Any>(private val close: (E) -> Unit) {
         old?.let(close)
     }
 
-    fun closeForKeyring(markKeyring: () -> Unit, wipe: () -> Unit) = lock.withLock {
+    fun closeForKeyring(markKeyring: () -> Unit, stop: () -> Unit) = lock.withLock {
         val old = entry?.second
         entry = null
         markKeyring()
         old?.let(close)
-        wipe()
+        stop()
     }
 }

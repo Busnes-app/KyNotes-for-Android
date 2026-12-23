@@ -31,6 +31,16 @@ data class KeyringAccount(
 
 data class SessionIdentity(val origin: String, val token: String)
 
+/** The phone's clocks, read together. */
+data class PhoneTime(
+    /** The wall clock, which the person can set. */
+    val wallMs: Long,
+    /** Since the phone started, asleep or not; nobody can set it. */
+    val elapsedMs: Long,
+    /** Which start of the phone [elapsedMs] counts from. */
+    val boot: Int,
+)
+
 /** A hosted keyring session. Only [KeyringLifecycle] creates, persists or clears one. */
 data class HostedSession(
     val origin: String,
@@ -42,6 +52,10 @@ data class HostedSession(
     val unverifiedBuild: Boolean = false,
     val account: KeyringAccount? = null,
     val keyringState: String = "",
+    /** The server refused this session: locked, with everything kept, until a newer success. */
+    val paused: Boolean = false,
+    /** When the server last accepted this session; null if never or not known, which keeps it locked. */
+    val verified: PhoneTime? = null,
 ) {
     val identity: SessionIdentity get() = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token)
 }
@@ -74,7 +88,11 @@ interface KeyringServer {
     /** `null` when the binding expired or was already claimed. */
     suspend fun claimBinding(origin: String, token: String, pin: String?): KeyringBinding?
 
-    /** Diagnostic call. Must not report its own 401/403 back to [KeyringLifecycle.onRejection]. */
+    /**
+     * [SessionCheck.REVOKED] only if two different endpoints both said so; an answer that is not
+     * the server's own is [SessionCheck.TRANSIENT_ERROR]. Must not report its own 401/403 back to
+     * [KeyringLifecycle.onRejection].
+     */
     suspend fun checkSession(origin: String, token: String, pin: String?): SessionCheck
 
     /** Must not report its own 401/403 back to [KeyringLifecycle.onRejection]. */
@@ -99,7 +117,15 @@ sealed class VerifyOutcome {
  */
 interface HostedAppPort {
     fun persistSession(session: HostedSession)
-    fun clearSession()
+
+    /**
+     * Deletes the saved copy of [session] and nothing else or, if it won't go, makes it start
+     * paused or unreadable for good. False if it could still open after a restart.
+     */
+    fun dropSavedSession(session: HostedSession): Boolean
+
+    /** Drops [session] from the running app, if it is still the live one. Its files go in [finishWipes]. */
+    fun clearSession(session: HostedSession)
 
     /**
      * Verifies, restores or provisions the app's E2EE identity from [subkey] in an isolated
@@ -120,8 +146,17 @@ interface HostedAppPort {
     /** Closes the published state and stops sync; no write survives the return. */
     fun unpublish()
 
-    /** Tier 1: deletes the decrypted local stores of [session]'s account. Called after [unpublish]. */
-    fun wipeLocalStores(session: HostedSession)
+    /** Durably notes that [session]'s saved session, keys and stores must go. Throws if it could not. */
+    fun recordWipe(session: HostedSession)
+
+    /**
+     * Runs every noted wipe, each limited to its own account, and forgets the finished ones.
+     * [eraseSubkey] deletes the cached subkey. Returns false while any is unfinished.
+     */
+    fun finishWipes(eraseSubkey: () -> Boolean): Boolean
+
+    /** The list of noted wipes is damaged for good, so [finishWipes] can never succeed. */
+    fun wipesUnreadable(): Boolean = false
 }
 
 sealed class SubkeyLoadStart {
@@ -171,7 +206,9 @@ interface SubkeyVault {
 
     /** Deletes one uncommitted save's own artifacts; never the active cache. */
     fun discard(ownerId: String)
-    fun wipe()
+
+    /** Returns false if anything could not be deleted. */
+    fun wipe(): Boolean
 
     fun savePendingFlow(flow: PendingNativeFlow)
     fun loadPendingFlow(nowMs: Long): PendingNativeFlow?

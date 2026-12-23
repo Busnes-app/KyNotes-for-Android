@@ -37,6 +37,7 @@ import org.kysecurity.notes.core.keyring.KeyringProtocol
 import org.kysecurity.notes.core.keyring.KeyringSubkeyScope
 import org.kysecurity.notes.core.keyring.KeyringUiState
 import org.kysecurity.notes.core.keyring.PendingNativeFlow
+import org.kysecurity.notes.core.keyring.lifecycle.RequestOrder
 import org.kysecurity.notes.core.keyring.lifecycle.SignInRequest
 import org.kysecurity.notes.core.keyring.lifecycle.SubkeyLoadStart
 import org.kysecurity.notes.core.keyring.lifecycle.SubkeyOpenResult
@@ -51,11 +52,12 @@ import java.io.InputStreamReader
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Hardware/emulator device proof exercising:
  * 1. Real Android Keystore (`KeyringSubkeyStore`: `noBackupFilesDir`, StrongBox/TEE,
- *    `setUnlockedDeviceRequired(true)`, canonical JSON AAD, scope mismatch wipe).
+ *    `setUnlockedDeviceRequired(true)`, canonical JSON AAD, another account's key kept).
  * 2. Pending-flow cleanup & durable tombstone across restarts even if delete fails.
  * 3. Real installed Chrome & Firefox cert-pinned Custom Tabs discovery (`CustomTabsBrowserResolver`)
  *    plus spoofed-cert refusal.
@@ -84,7 +86,7 @@ class KeyringDeviceProofTest {
     }
 
     @Test
-    fun keystoreSubkeyStoreRoundTripsInNoBackupFilesDirAndWipesOnScopeMismatch() = runBlocking {
+    fun keystoreSubkeyStoreRoundTripsInNoBackupFilesDirAndKeepsAnotherAccountsKey() = runBlocking {
         val scope = KeyringSubkeyScope(
             issuer = "https://id.staging.krotri.app",
             orgId = "org-device-1",
@@ -125,9 +127,8 @@ class KeyringDeviceProofTest {
         lc.unlock()
         val locked = lc.awaitState { it is KeyringUiState.Locked }
         assertTrue(locked is KeyringUiState.Locked)
-        assertFalse("scope mismatch must wipe cached subkey file", expectedFile.exists())
-        assertFalse(store.hasCachedSubkey())
-        assertEquals(emptyList<String>(), keyringArtifacts(context))
+        assertTrue("another account's cached key stays", expectedFile.exists())
+        assertTrue(store.hasCachedSubkey())
         assertNull(port.verifiedSubkey)
     }
 
@@ -244,6 +245,7 @@ class KeyringDeviceProofTest {
 
     @Test
     fun endToEndLifecycleFlowAgainstLoopbackFakeServerOnDevice() = runBlocking {
+        val refusal = AtomicReference("session_expired")
         val subkey = ByteArray(32) { (0x31 + it).toByte() }
         val keyringVersion = "9c4c2f90-7b1a-4d1e-8f5a-0b2c3d4e5f6a"
         val nonce = "device-nonce-77"
@@ -312,11 +314,13 @@ class KeyringDeviceProofTest {
                                 .put("nonce", nonce)
                                 .put("keyring_pk", lastPk)
                                 .toString()
-                            else -> """{"error":"not found"}"""
+                            else -> """{"error":{"code":"${refusal.get()}","message":"refused"}}"""
                         }
+                        val refused = path.endsWith("/sync/pending") || path.endsWith("/me/identity")
+                        val status = if (refused) "401 Unauthorized" else "200 OK"
                         val respBytes = respJson.toByteArray(StandardCharsets.UTF_8)
                         val out = s.getOutputStream()
-                        val headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${respBytes.size}\r\nConnection: close\r\n\r\n"
+                        val headers = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${respBytes.size}\r\nConnection: close\r\n\r\n"
                         out.write(headers.toByteArray(StandardCharsets.US_ASCII))
                         out.write(respBytes)
                         out.flush()
@@ -386,10 +390,12 @@ class KeyringDeviceProofTest {
             assertNull("the seed is single-use", store.loadPendingFlow(System.currentTimeMillis()))
 
             val tok = DeviceCredentialToken.encode("dev-native-1", "sec-native-1")
-            lc.onRejection(origin, tok, 401, "session_expired", "/api/v1/containers")
-            awaitTrue { port.persisted == null }
+            lc.onRejection(origin, tok, "session_expired", RequestOrder.next())
+            awaitTrue { port.persisted?.paused == true }
             assertTrue(store.hasCachedSubkey())
-            lc.onRejection(origin, tok, 401, "device_revoked", "/api/v1/containers")
+            assertEquals(0, port.wipedStores)
+            refusal.set("device_revoked")
+            lc.checkAccess()
             awaitTrue { port.wipedStores == 1 }
             assertFalse(store.hasCachedSubkey())
             assertEquals(emptyList<String>(), keyringArtifacts(context))

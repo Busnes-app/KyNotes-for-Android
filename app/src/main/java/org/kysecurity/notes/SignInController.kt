@@ -22,6 +22,7 @@ import org.kysecurity.notes.core.PairUri
 import org.kysecurity.notes.core.ReviewExchangeResult
 import org.kysecurity.notes.core.ReviewFailure
 import org.kysecurity.notes.core.ReviewPairing
+import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.notes.core.persistSignIn
 import org.kysecurity.notes.keyring.ServerMode
 import org.kysecurity.notes.storage.AuthMode
@@ -35,6 +36,7 @@ import java.util.Base64
  */
 interface HostedSessionOwner {
     fun onRejection(rejection: AuthenticatedRejection)
+    fun onSuccess(origin: String, credentialToken: String, order: Long) = Unit
     fun signOut()
 
     /** A hosted session obtained another way (QR pairing or restored server flip). */
@@ -52,6 +54,15 @@ class SignInController(
     private val clearSession: () -> Unit,
     private val saveIdentity: (HeldIdentity) -> Unit = {},
     private val clearIdentity: () -> Unit = {},
+    /** Durably notes that an ordinary account's data must go; [finishWipes] deletes it. Throws if it could not. */
+    private val recordWipe: (StoredAccount) -> Unit = {
+        clearSession()
+        clearIdentity()
+    },
+    /** Runs every recorded wipe; false while one is unfinished. A new sign-in waits for it, so it never shares storage with one. */
+    private val finishWipes: () -> Boolean = { true },
+    /** The list of wipes is damaged for good; the error then says how to get out of it. */
+    private val wipesUnreadable: () -> Boolean = { false },
     private val hosted: HostedSessionOwner? = null,
     private val isHostedKeyringOrigin: (String) -> Boolean = { false },
     private val isAppLinkVerified: (String) -> Boolean = { false },
@@ -93,7 +104,10 @@ class SignInController(
     private var sessionGeneration = 0L
 
     init {
-        hosted?.let { owner -> authApi.onAuthenticatedRejection = owner::onRejection }
+        hosted?.let { owner ->
+            authApi.onAuthenticatedRejection = owner::onRejection
+            authApi.onAuthenticatedSuccess = owner::onSuccess
+        }
         if (_account.value != null) {
             validateRestoredSession()
         }
@@ -115,10 +129,10 @@ class SignInController(
     /**
      * Re-checks a restored ordinary session against its server's `/api/v1/auth/sso-config` on
      * every start: if the server now requires keyring, hands it to the lifecycle; if denied
-     * (e.g. production origin on staging), clears it; if ordinary, marks it classified.
+     * (e.g. production origin on staging), closes it but leaves it on disk; if ordinary, marks it classified.
      */
     fun validateRestoredSession() {
-        val restored = synchronized(sessionMutationLock) { _account.value } ?: return
+        val restored = _account.value ?: return // no lock: this is called on the main thread
         if (restored.authMode == AuthMode.DEMO || restored.hostedKeyring) return
         scope.launch(ioDispatcher) { validation.withLock { validateNow() } }
     }
@@ -148,8 +162,7 @@ class SignInController(
                 }
                 ServerMode.DENIED -> {
                     sessionGeneration++
-                    runCatching { clearSession() }
-                    runCatching { clearIdentity() }
+                    _error.value = DeniedOriginException().message
                     _account.value = null
                 }
                 ServerMode.ORDINARY -> {
@@ -184,6 +197,7 @@ class SignInController(
         _error.value = null
         scope.launch(ioDispatcher) {
             try {
+                requireWipesFinished()
                 val preMode = advertisesKeyring(origin, null)
                 if (preMode == ServerMode.DENIED) {
                     throw DeniedOriginException()
@@ -339,7 +353,12 @@ class SignInController(
         }
     }
 
+    private fun requireWipesFinished() = check(finishWipes()) { wipeProblem(KeyringLifecycle.WIPE_UNFINISHED) }
+
+    private fun wipeProblem(otherwise: String) = if (wipesUnreadable()) KeyringLifecycle.WIPES_UNREADABLE else otherwise
+
     private fun completeDevicePairing(pairUri: PairUri) {
+        requireWipesFinished()
         val startGen = synchronized(sessionMutationLock) { sessionGeneration }
         val preMode = if (isHostedKeyringOrigin(pairUri.origin)) {
             ServerMode.KEYRING
@@ -384,6 +403,7 @@ class SignInController(
         synchronized(sessionMutationLock) {
             if (sessionGeneration != startGen) return
             if (stored.hostedKeyring && hosted != null) {
+                saveSession(stored)
                 sessionGeneration++
                 _awaitingSsoPair.value = false
                 _restoredCheckFailed.value = false
@@ -406,32 +426,46 @@ class SignInController(
         }
     }
 
+    /**
+     * Ends the session off the main thread: recording and running a wipe syncs files and asks the
+     * Keystore. The account stays published until its wipe is recorded, so nothing is lost if the
+     * app stops before that; one stopped after it goes on at the next start. A second tap finds
+     * the account gone and starts no second wipe, and a sign-in waits for the wipe ([requireWipesFinished]).
+     */
     fun signOut() {
-        val previous: StoredAccount?
-        synchronized(sessionMutationLock) {
-            previous = _account.value
-            sessionGeneration++
+        if (_account.value?.authMode == AuthMode.DEMO) {
+            synchronized(sessionMutationLock) { endedLocked() }
+            return
+        }
+        scope.launch(ioDispatcher) { signOutNow() }
+    }
+
+    private fun signOutNow() {
+        val previous = synchronized(sessionMutationLock) {
+            sessionGeneration++ // a check or pairing under way can't bring the session back
             _awaitingSsoPair.value = false
+            val current = _account.value
+            if (current == null) {
+                hosted?.signOut()
+                return // the error stays: it may be about the sign-out that just ended
+            }
             _error.value = null
             _restoredCheckFailed.value = false
-            val delegateToHosted = previous?.hostedKeyring == true && hosted != null
-            if (delegateToHosted) {
+            if (current.hostedKeyring && hosted != null) {
                 hosted.signOut()
                 return
             }
-            if (previous?.authMode == AuthMode.DEMO) {
-                _account.value = null
-            } else {
-                clearSession()
-                clearIdentity()
-                _account.value = null
+            try {
+                recordWipe(current)
+            } catch (_: Exception) {
+                _error.value = wipeProblem(KeyringLifecycle.SIGN_OUT_FAILED)
+                return
             }
-            if (previous == null) hosted?.signOut()
+            endedLocked()
+            current
         }
-        if (previous?.authMode == AuthMode.DEMO) {
-            return
-        }
-        if (previous != null && previous.authMode == AuthMode.SESSION && previous.sessionCookie.isNotEmpty()) {
+        if (!finishWipes()) _error.value = wipeProblem(KeyringLifecycle.WIPE_UNFINISHED)
+        if (previous.authMode == AuthMode.SESSION && previous.sessionCookie.isNotEmpty()) {
             scope.launch(ioDispatcher) {
                 runCatching {
                     authApi.logout(
@@ -443,5 +477,13 @@ class SignInController(
                 }
             }
         }
+    }
+
+    private fun endedLocked() {
+        sessionGeneration++
+        _awaitingSsoPair.value = false
+        _error.value = null
+        _restoredCheckFailed.value = false
+        _account.value = null
     }
 }

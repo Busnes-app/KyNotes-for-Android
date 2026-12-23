@@ -86,8 +86,8 @@ class AuthApiKeyringServer(
 
     override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile = mapped {
         // Validate device credential shape locally; kynotes-server has no device-authenticated
-        // profile route and `/api/v1/sync/pending` must never be called before the lifecycle
-        // reaches Ready (it is used strictly by checkSession() for rejection diagnostics).
+        // profile route and `/api/v1/sync/pending` is only for checkSession(), which the lifecycle
+        // asks after a refusal or once access has gone too long without a success.
         if (DeviceCredentialToken.decode(token) == null) {
             throw KeyringServerException(401, "Missing device credential.", "unauthenticated")
         }
@@ -190,6 +190,8 @@ fun StoredAccount.toHostedSession(): HostedSession {
         unverifiedBuild = keyringUnverifiedBuild,
         account = if (keyringIssuer.isBlank()) null else KeyringAccount(keyringIssuer, keyringOrgId, keyringSubject, keyringClientId),
         keyringState = keyringState,
+        paused = keyringPaused,
+        verified = keyringVerified,
     )
 }
 
@@ -218,6 +220,8 @@ fun HostedSession.toStoredAccount(): StoredAccount {
         keyringSubject = account?.subject.orEmpty(),
         keyringClientId = account?.clientId.orEmpty(),
         keyringState = keyringState,
+        keyringPaused = paused,
+        keyringVerified = verified,
     )
 }
 
@@ -246,8 +250,8 @@ object NotesKeyringCrypto {
             api.myIdentityByDevice(session.origin, deviceId, deviceSecret, session.pin)
         } catch (e: ApiException) {
             if (e.status == 403 && e.code == "legacy_key") return VerifyOutcome.LegacyKey
-            if (e.status == 401 || e.status == 403) return VerifyOutcome.Failed(e.message)
-            // Transient 5xx: fall back to cached keyring/1 ciphertext when unlocking offline.
+            if ((e.status == 401 || e.status == 403) && e.fromServer && e.code != null) return VerifyOutcome.Failed(e.message)
+            // 5xx, or a refusal the server did not write itself: fall back to cached keyring/1 ciphertext when unlocking offline.
             val cached = loadCachedRecord(session.origin, session.profile.id)
                 ?: return VerifyOutcome.Failed(e.message)
             fromServer = false

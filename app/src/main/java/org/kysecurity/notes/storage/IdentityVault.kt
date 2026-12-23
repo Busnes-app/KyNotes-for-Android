@@ -4,9 +4,12 @@ import android.content.Context
 import org.json.JSONObject
 import org.kysecurity.notes.core.IdentityCrypto
 import org.kysecurity.notes.core.IdentityKeyPair
+import org.kysecurity.notes.core.deleteWithTemp
+import org.kysecurity.notes.core.writeDurably
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 
 class HeldIdentity(
     val userId: String,
@@ -23,15 +26,20 @@ class HeldIdentity(
  * Seals the device's unwrapped KyNotes identity key under a hardware-backed Android Keystore
  * AES-256-GCM key (StrongBox when available), bound to [userId] via AAD.
  */
-class IdentityVault(context: Context) {
-    private val file = File(context.filesDir, "kynotes_identity.sealed")
-    private val cipher = KeystoreCipher(KEY_ALIAS)
+class IdentityVault internal constructor(
+    private val file: File,
+    private val sealBytes: (ByteArray, ByteArray) -> ByteArray,
+    private val openBytes: (ByteArray, ByteArray) -> ByteArray,
+) {
+    private constructor(file: File, cipher: KeystoreCipher) : this(file, cipher::seal, cipher::open)
+
+    constructor(context: Context) : this(File(context.filesDir, "kynotes_identity.sealed"), KeystoreCipher(KEY_ALIAS))
 
     @Synchronized
     fun load(expectedUserId: String): HeldIdentity? {
         if (!file.exists()) return null
         return try {
-            val raw = cipher.open(file.readBytes(), aadFor(expectedUserId))
+            val raw = openBytes(file.readBytes(), aadFor(expectedUserId))
             val json = try {
                 JSONObject(String(raw, StandardCharsets.UTF_8))
             } finally {
@@ -67,13 +75,7 @@ class IdentityVault(context: Context) {
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
-            val sealed = cipher.seal(plaintext, aadFor(identity.userId))
-            val tmp = File(file.parentFile, "${file.name}.tmp")
-            tmp.writeBytes(sealed)
-            if (!tmp.renameTo(file)) {
-                file.writeBytes(sealed)
-                tmp.delete()
-            }
+            writeDurably(file, sealBytes(plaintext, aadFor(identity.userId)))
         } finally {
             plaintext.fill(0)
         }
@@ -82,6 +84,23 @@ class IdentityVault(context: Context) {
     @Synchronized
     fun clear() {
         if (file.exists()) file.delete()
+    }
+
+    /**
+     * Deletes the identity unless it is sealed to another user. False if it is left behind, also
+     * while the Keystore can't say whose it is: a passing fault must not cost another account's key.
+     */
+    @Synchronized
+    fun clearFor(userId: String): Boolean {
+        if (!file.exists()) return true
+        try {
+            openBytes(file.readBytes(), aadFor(userId)).fill(0)
+        } catch (_: AEADBadTagException) {
+            return true
+        } catch (e: Exception) {
+            if (!neverOpens(e)) return false
+        }
+        return deleteWithTemp(file)
     }
 
     private fun aadFor(userId: String): ByteArray =

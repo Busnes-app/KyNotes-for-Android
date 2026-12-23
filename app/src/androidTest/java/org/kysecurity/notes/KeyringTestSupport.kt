@@ -1,6 +1,7 @@
 package org.kysecurity.notes
 
 import android.content.Context
+import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -21,6 +22,7 @@ import org.kysecurity.notes.core.keyring.lifecycle.SubkeyVault
 import org.kysecurity.notes.core.keyring.lifecycle.VerifyOutcome
 import org.kysecurity.notes.core.keyring.lifecycle.WriteFence
 import org.kysecurity.notes.keyring.AuthApiKeyringServer
+import org.kysecurity.notes.keyring.phoneTime
 import org.kysecurity.notes.storage.KeyringSubkeyStore
 import java.security.KeyStore
 
@@ -49,6 +51,8 @@ internal fun keyringArtifacts(context: Context): List<String> {
     return files + aliases
 }
 
+internal fun testPhoneTime() = phoneTime(ApplicationProvider.getApplicationContext())
+
 internal fun hostedSession(
     origin: String,
     deviceId: String,
@@ -63,6 +67,7 @@ internal fun hostedSession(
     deviceName = "Android",
     account = scope.account(),
     keyringState = "ready",
+    verified = testPhoneTime(),
 )
 
 internal class RecordingPort(private val outcome: VerifyOutcome = VerifyOutcome.Verified(1)) : HostedAppPort {
@@ -75,7 +80,12 @@ internal class RecordingPort(private val outcome: VerifyOutcome = VerifyOutcome.
         persisted = session
     }
 
-    override fun clearSession() {
+    override fun dropSavedSession(session: HostedSession): Boolean {
+        persisted = null
+        return true
+    }
+
+    override fun clearSession(session: HostedSession) {
         persisted = null
     }
 
@@ -94,8 +104,18 @@ internal class RecordingPort(private val outcome: VerifyOutcome = VerifyOutcome.
         published = null
     }
 
-    override fun wipeLocalStores(session: HostedSession) {
-        wipedStores++
+    private var recorded = 0
+
+    override fun recordWipe(session: HostedSession) {
+        recorded++
+    }
+
+    override fun finishWipes(eraseSubkey: () -> Boolean): Boolean {
+        if (recorded == 0) return true
+        if (!eraseSubkey()) return false
+        wipedStores += recorded
+        recorded = 0
+        return true
     }
 }
 
@@ -109,7 +129,8 @@ internal fun deviceLifecycle(api: AuthApi, vault: SubkeyVault, port: HostedAppPo
         actorDispatcher = Dispatchers.IO.limitedParallelism(1),
         workDispatcher = Dispatchers.IO,
         callbackHosts = setOf("127.0.0.1", "localhost"),
-    )
+        clock = ::testPhoneTime,
+    ).also { it.start() }
 
 internal suspend fun KeyringLifecycle.awaitState(timeoutMs: Long = 10_000, pred: (KeyringUiState) -> Boolean): KeyringUiState =
     withTimeout(timeoutMs) {

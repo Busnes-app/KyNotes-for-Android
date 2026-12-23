@@ -62,12 +62,15 @@ class SubkeyFileLayout(
         deleteOwner(ownerId)
     }
 
-    fun wipe() {
+    /** Returns false if any file or key is left. */
+    fun wipe(): Boolean {
         activeFile.delete()
         syncDir()
         ownedFileIds().forEach(::deleteOwner)
         aliases.ownerIds().forEach { runCatching { aliases.delete(it) } }
         deleteLegacy()
+        return !activeFile.exists() && ownedFileIds().isEmpty() && LEGACY_FILES.none { File(dir, it).exists() } &&
+            runCatching { aliases.ownerIds().isEmpty() }.getOrDefault(false)
     }
 
     /** Startup recovery. Runs before any save can be in flight. */

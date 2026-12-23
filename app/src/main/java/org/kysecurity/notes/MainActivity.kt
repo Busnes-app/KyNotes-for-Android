@@ -35,6 +35,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.delay
 import org.kysecurity.notes.core.DemoColleagueKeys
 import org.kysecurity.notes.core.SsoConfig
 import org.kysecurity.notes.core.keyring.BrowserAllowList
@@ -53,6 +54,8 @@ import org.kysecurity.notes.ui.KyNotesTheme
 import org.kysecurity.notes.ui.LiveColleagueKeys
 import org.kysecurity.notes.ui.SettingsScreen
 import org.kysecurity.notes.ui.SignInScreen
+
+private const val ACCESS_CHECK_EVERY_MS = 15 * 60 * 1000L
 
 class MainActivity : ComponentActivity() {
     private var scannedPairUri by mutableStateOf<String?>(null)
@@ -84,10 +87,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             KyNotesTheme(selection = themeSelection) {
                 val active = app.signInController.account.collectAsState().value
-                val scopedDrafts by app.scopedDrafts.collectAsState()
-                val draftPersistenceError by app.draftPersistenceError.collectAsState()
-                val activeScope = active?.let { it.origin to it.userId }
-                val pageDrafts = if (scopedDrafts.scope == activeScope) scopedDrafts.drafts else emptyMap()
+                val allDrafts by app.drafts.drafts.collectAsState()
+                val draftPersistenceError by app.drafts.persistenceError.collectAsState()
+                val pageDrafts = active?.let { allDrafts[it.origin to it.userId] }.orEmpty()
                 val signInBusy by app.signInController.busy.collectAsState()
                 val signInError by app.signInController.error.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
@@ -124,15 +126,24 @@ class MainActivity : ComponentActivity() {
 
                 val performSignOut: () -> Unit = {
                     showSettings = false
-                    if (active?.hostedKeyring == true) {
-                        app.signInController.signOut()
-                    } else {
-                        app.clearDraftsOnSignOut()
-                        // Invalidate any in-flight workspace save/sync/draft write and serialize
-                        // disposable cache clearing under the workspace lock; preserve durable
-                        // TrustStore pins, steward approvals, and generation floors across sign-out.
-                        app.workspaceCoordinator.invalidateAndClear()
-                        app.signInController.signOut()
+                    // Demo drafts live only in memory; every other account's go with its recorded wipe,
+                    // which keeps TrustStore pins, steward approvals and generation floors.
+                    if (active?.authMode == AuthMode.DEMO) app.clearDemoDrafts()
+                    app.signInController.signOut()
+                }
+
+                // The sign-in screen shows these itself; a signed-in one has nowhere else to.
+                LaunchedEffect(signInError, active != null) {
+                    if (active != null) {
+                        signInError?.let { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() }
+                    }
+                }
+
+                // Ends the grace period of a hosted session that stays open through an outage.
+                LaunchedEffect(app.keyring) {
+                    while (true) {
+                        delay(ACCESS_CHECK_EVERY_MS)
+                        app.keyring.checkAccess()
                     }
                 }
 
@@ -189,7 +200,7 @@ class MainActivity : ComponentActivity() {
                                     railOnRight = onRight
                                 },
                                 onExitDemo = {
-                                    app.clearDraftsOnSignOut()
+                                    app.clearDemoDrafts()
                                     showSettings = false
                                     app.signInController.signOut()
                                 },
@@ -206,20 +217,20 @@ class MainActivity : ComponentActivity() {
                                 railOnRight = railOnRight,
                                 drafts = pageDrafts,
                                 draftPersistenceError = draftPersistenceError,
-                                onRestoreDrafts = { restored ->
-                                    app.restorePersistedDrafts(active.origin, active.userId, restored)
+                                onRestoreDrafts = { epoch, restored ->
+                                    app.drafts.restore(active.origin, active.userId, epoch, restored)
                                 },
                                 onDraftChange = { epoch, key, draft ->
-                                    app.updateDraft(active.origin, active.userId, epoch, key, draft)
+                                    app.drafts.edited(active.origin, active.userId, epoch, key, draft)
                                 },
                                 onDraftSaved = { epoch, key, submitted, savedVersion ->
-                                    app.afterDraftSaved(active.origin, active.userId, epoch, key, submitted, savedVersion)
+                                    app.drafts.saved(active.origin, active.userId, epoch, key, submitted, savedVersion)
                                 },
                                 onDraftDeleted = { epoch, key ->
-                                    app.afterDraftDeleted(active.origin, active.userId, epoch, key)
+                                    app.drafts.deleted(active.origin, active.userId, epoch, key)
                                 },
                                 onDraftsFlushed = { epoch, flushedVersions ->
-                                    app.afterDraftsFlushed(active.origin, active.userId, epoch, flushedVersions)
+                                    app.drafts.flushed(active.origin, active.userId, epoch, flushedVersions)
                                 },
                                 onOpenSettings = { showSettings = true },
                                 onSignOut = performSignOut,
@@ -388,20 +399,20 @@ class MainActivity : ComponentActivity() {
                                 railOnRight = railOnRight,
                                 drafts = pageDrafts,
                                 draftPersistenceError = draftPersistenceError,
-                                onRestoreDrafts = { restored ->
-                                    app.restorePersistedDrafts(active.origin, active.userId, restored)
+                                onRestoreDrafts = { epoch, restored ->
+                                    app.drafts.restore(active.origin, active.userId, epoch, restored)
                                 },
                                 onDraftChange = { epoch, key, draft ->
-                                    app.updateDraft(active.origin, active.userId, epoch, key, draft)
+                                    app.drafts.edited(active.origin, active.userId, epoch, key, draft)
                                 },
                                 onDraftSaved = { epoch, key, submitted, savedVersion ->
-                                    app.afterDraftSaved(active.origin, active.userId, epoch, key, submitted, savedVersion)
+                                    app.drafts.saved(active.origin, active.userId, epoch, key, submitted, savedVersion)
                                 },
                                 onDraftDeleted = { epoch, key ->
-                                    app.afterDraftDeleted(active.origin, active.userId, epoch, key)
+                                    app.drafts.deleted(active.origin, active.userId, epoch, key)
                                 },
                                 onDraftsFlushed = { epoch, flushedVersions ->
-                                    app.afterDraftsFlushed(active.origin, active.userId, epoch, flushedVersions)
+                                    app.drafts.flushed(active.origin, active.userId, epoch, flushedVersions)
                                 },
                                 onOpenSettings = { showSettings = true },
                                 onSignOut = performSignOut,

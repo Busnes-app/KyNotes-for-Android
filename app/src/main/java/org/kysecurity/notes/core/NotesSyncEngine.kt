@@ -507,7 +507,7 @@ class NotesSyncEngine(
         val (key, gen) = try {
             writeKey(creds, containerId)
         } catch (e: ApiException) {
-            if (e.status in 500..599 || e.status == 429) {
+            if (e.verdict in 500..599 || e.verdict == 429) {
                 val edit = PendingEdit(containerId, page.id, payload, page.version, effectiveIdempotencyKey)
                 queuePending(edit)
                 return PageSaveOutcome.QueuedOffline(edit)
@@ -534,7 +534,7 @@ class NotesSyncEngine(
             try {
                 sendSave(key, gen)
             } catch (e: ApiException) {
-                if (e.status == 409 && e.code == "already_exists") {
+                if (e.verdict == 409 && e.code == "already_exists") {
                     val (freshKey, freshGen) = writeKey(creds, containerId, forceRefresh = true)
                     if (freshGen > gen) {
                         sendSave(freshKey, freshGen)
@@ -546,7 +546,7 @@ class NotesSyncEngine(
                 }
             }
         } catch (e: ApiException) {
-            if (e.status in 500..599 || e.status == 429) {
+            if (e.verdict in 500..599 || e.verdict == 429) {
                 val edit = PendingEdit(containerId, page.id, payload, page.version, effectiveIdempotencyKey)
                 queuePending(edit)
                 return PageSaveOutcome.QueuedOffline(edit)
@@ -677,7 +677,7 @@ class NotesSyncEngine(
                     },
                 )
             } catch (e: ApiException) {
-                if (e.status == 403 || e.status == 404 || e.status == 410) {
+                if (e.verdict == 403 || e.verdict == 404 || e.verdict == 410) {
                     val alreadySubmitted = edit.submittedCopyCreated ||
                         pendingEdits.any {
                             it.containerId == edit.containerId && it.objectId == edit.objectId && it.submittedCopyCreated
@@ -690,7 +690,7 @@ class NotesSyncEngine(
                         continue
                     }
                     val recoveryKey = "deleted:${edit.containerId}:${edit.objectId}:${edit.idempotencyKey}"
-                    val attempt = if (e.status == 404 || e.status == 410) {
+                    val attempt = if (e.verdict == 404 || e.verdict == 410) {
                         tryRecoverDeletedPage(
                             creds = creds,
                             containerId = edit.containerId,
@@ -802,7 +802,7 @@ class NotesSyncEngine(
         val remote = try {
             client.readObject(creds, objectId)
         } catch (e: ApiException) {
-            if (e.status == 404 || e.status == 410) return null
+            if (e.verdict == 404 || e.verdict == 410) return null
             throw e
         }
         val floor = trust.containers[containerId] ?: ContainerTrustFloor()
@@ -908,7 +908,7 @@ class NotesSyncEngine(
             return try {
                 sendOnce(contentKey, keyGen)
             } catch (e: ApiException) {
-                if (e.status == 409 && e.code == "already_exists") {
+                if (e.verdict == 409 && e.code == "already_exists") {
                     val (freshKey, freshGen) = writeKey(creds, containerId, forceRefresh = true)
                     if (freshGen > keyGen) {
                         sendOnce(freshKey, freshGen)
@@ -923,7 +923,7 @@ class NotesSyncEngine(
         val saved = try {
             sendCopyWithRetry(upload, initialKey, initialGen)
         } catch (e: ApiException) {
-            if (e.status == 403 || e.status == 404 || e.status == 410) {
+            if (e.verdict == 403 || e.verdict == 404 || e.verdict == 410) {
                 pendingCopyUploads.remove(recoveryKey)
                 onCheckpoint?.invoke()
             }
@@ -1004,8 +1004,8 @@ class NotesSyncEngine(
             RecoveryAttempt.Recovered(copy)
         } catch (e: ApiException) {
             when {
-                e.status == 403 || e.status == 404 || e.status == 410 -> RecoveryAttempt.PreservedLocally
-                e.status in 500..599 || e.status == 429 -> RecoveryAttempt.RetryLater
+                e.verdict == 403 || e.verdict == 404 || e.verdict == 410 -> RecoveryAttempt.PreservedLocally
+                e.verdict in 500..599 || e.verdict == 429 -> RecoveryAttempt.RetryLater
                 else -> throw e
             }
         } catch (_: java.io.IOException) {
@@ -1022,8 +1022,8 @@ class NotesSyncEngine(
             true
         } catch (e: ApiException) {
             when {
-                e.status == 403 || e.status == 404 || e.status == 410 -> true
-                e.status in 500..599 || e.status == 429 -> false
+                e.verdict == 403 || e.verdict == 404 || e.verdict == 410 -> true
+                e.verdict in 500..599 || e.verdict == 429 -> false
                 else -> throw e
             }
         } catch (_: java.io.IOException) {
@@ -1286,7 +1286,7 @@ class NotesSyncEngine(
             val raw = try {
                 client.readObject(creds, oid)
             } catch (e: ApiException) {
-                if (e.status == 404) {
+                if (e.verdict == 404) {
                     unreadable++
                     continue
                 }
@@ -1355,7 +1355,9 @@ class NotesSyncEngine(
         val members = try {
             client.listMembers(creds, containerId)
         } catch (e: ApiException) {
-            if (e.status == 404 || e.status == 405) {
+            // Every tagged server since the first (v0.4.2) has this route, so only its own 404 means "no members".
+            // An answer from a proxy must not: the trusted stewards depend on this list.
+            if (e.verdict == 404) {
                 emptyList()
             } else {
                 throw e
@@ -1370,7 +1372,7 @@ class NotesSyncEngine(
             val pubRecord = try {
                 client.userPublicIdentity(creds, m.userId)
             } catch (e: ApiException) {
-                if (!stewardsEstablished && (e.status in 500..599 || e.status == 429)) {
+                if (!stewardsEstablished && (e.verdict in 500..599 || e.verdict == 429)) {
                     throw e
                 }
                 continue
@@ -1529,7 +1531,7 @@ class NotesSyncEngine(
                 client.attachToObject(creds, pageId, finalized.attachmentId, attachVersion)
                 break
             } catch (e: ApiException) {
-                if (e.status != 409 || attachAttempts >= 2) throw e
+                if (e.verdict != 409 || attachAttempts >= 2) throw e
                 val latestVersion = client.readObject(creds, pageId).version
                 if (latestVersion == attachVersion) throw e
                 attachVersion = latestVersion
