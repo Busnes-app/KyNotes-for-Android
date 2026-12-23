@@ -517,6 +517,29 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun anOverdueSessionIsLockedBeforeTheServerIsAsked() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        server.checkCalls = 0
+        server.checkGate = CompletableDeferred()
+        server.check = SessionCheck.VALID
+        nowMs += KeyringLifecycle.ACCESS_GRACE_MS
+        lc.checkAccess()
+        advanceUntilIdle()
+        assertEquals("the server hasn't answered yet", 1, server.checkCalls)
+        assertEquals(KeyringLifecycle.PAUSED_OUTAGE, (lc.state.value as KeyringUiState.Locked).reason)
+        assertKept()
+
+        server.checkGate!!.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("a valid answer opens it again", KeyringUiState.Ready(2), lc.state.value)
+    }
+
+    @Test
     fun aSessionWithoutARecordedSuccessStaysLockedUntilTheServerAccepts() = runTest {
         vault.seed()
         val lc = lifecycle(restored = Fx.session("tok-0").copy(verifiedAtMs = 0L))

@@ -772,7 +772,9 @@ class KeyringLifecycle(
             if (finishWipes() && waiting) setState(KeyringUiState.Idle)
             return
         }
-        if (held) probe(s, restart = true) else if (_state.value is KeyringUiState.Ready && overdue(s)) probe(s)
+        // Locked before asking: the retries take minutes, and the 24 hours are over now.
+        if (!held && _state.value is KeyringUiState.Ready && overdue(s)) hold(PAUSED_OUTAGE)
+        if (held) probe(s, restart = true)
     }
 
     /** Asks the server about [s], again with growing gaps while it gives no usable answer. */
