@@ -79,6 +79,8 @@ class SignInController(
     private val wipesUnreadable: () -> Boolean = { false },
     /** A session is saved but can't be opened, so nobody knows whose data this phone holds. */
     private val savedUnreadable: () -> Boolean = { false },
+    /** [savedUnreadable], and trying again can't help. Reads the file and the key storage: never on the main thread. */
+    private val savedLostForGood: () -> Boolean = { false },
     /** Durably notes that all accounts' data must go; [finishWipes] deletes it. Throws if that could not be saved. */
     private val recordRemoveAll: () -> Unit = {},
     /** The saved session opens again: starts over with it, in place of this controller. */
@@ -117,6 +119,10 @@ class SignInController(
     /** Nobody can sign in while this is true: see [retryUnreadable] and [removeUnreadable]. */
     val unreadable: StateFlow<Boolean> = _unreadable.asStateFlow()
 
+    private val _savedKeyLost = MutableStateFlow(false)
+    /** [unreadable], and trying again can't help. False until that was looked up. */
+    val savedKeyLost: StateFlow<Boolean> = _savedKeyLost.asStateFlow()
+
     private val _awaitingSsoPair = MutableStateFlow(false)
     val awaitingSsoPair: StateFlow<Boolean> = _awaitingSsoPair.asStateFlow()
 
@@ -146,6 +152,11 @@ class SignInController(
         if (_account.value != null) {
             validateRestoredSession()
             checkRemoval()
+        }
+        if (_unreadable.value) {
+            scope.launch(ioDispatcher) {
+                synchronized(sessionMutationLock) { if (_unreadable.value) _savedKeyLost.value = savedLostForGood() }
+            }
         }
     }
 
@@ -449,7 +460,10 @@ class SignInController(
                     _error.value = null
                     when {
                         !_unreadable.value -> Unit
-                        savedUnreadable() -> stillIs()
+                        savedUnreadable() -> {
+                            _savedKeyLost.value = savedLostForGood()
+                            stillIs()
+                        }
                         else -> {
                             _unreadable.value = false
                             reopen()

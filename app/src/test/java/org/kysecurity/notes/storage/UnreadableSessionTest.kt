@@ -1,8 +1,10 @@
 package org.kysecurity.notes.storage
 
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.test.StandardTestDispatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -48,7 +50,7 @@ class UnreadableSessionTest {
     }
 
     /** One start of the app. */
-    private fun controller(wiper: AccountWiper = wiper()) = SignInController(
+    private fun controller(wiper: AccountWiper = wiper(), io: CoroutineDispatcher = Dispatchers.Unconfined) = SignInController(
         authApi = api,
         loadSession = { sessions.load()?.takeUnless { wiper.covers(it.origin, it.userId, it.deviceId) } },
         saveSession = sessions::save,
@@ -56,10 +58,11 @@ class UnreadableSessionTest {
         finishWipes = { wiper.finish { true } },
         wipesUnreadable = { wiper.unreadable },
         savedUnreadable = { sessions.unreadable && wiper.recorded?.contains(WipeTarget.EVERYTHING) != true },
+        savedLostForGood = { sessions.lostForGood },
         recordRemoveAll = { wiper.record(WipeTarget.EVERYTHING) },
         reopen = { reopened++ },
-        scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
-        ioDispatcher = Dispatchers.Unconfined,
+        scope = CoroutineScope(SupervisorJob() + io),
+        ioDispatcher = io,
     )
 
     private fun saveAlice() {
@@ -79,7 +82,7 @@ class UnreadableSessionTest {
             keyFails = failure
             val c = controller()
             assertTrue(c.unreadable.value)
-            assertEquals("$failure", failure is KeystoreKeyMissingException, sessions.lostForGood)
+            assertEquals("$failure", failure is KeystoreKeyMissingException, c.savedKeyLost.value)
             c.pairDevice(PairUri(origin = "http://127.0.0.1:1", token = "tok", pin = null))
             assertEquals(SignInController.SAVED_UNREADABLE, c.error.value)
             c.signInWithPassword("http://127.0.0.1:1", "bob", "correct horse".toCharArray())
@@ -92,6 +95,25 @@ class UnreadableSessionTest {
             assertKept()
         }
         assertEquals(0, reopened)
+    }
+
+    @Test
+    fun whetherTheKeyIsLostIsLookedUpInTheBackgroundAndAgainOnEachTry() {
+        saveAlice()
+        keyFails = KeystoreKeyMissingException()
+        val io = StandardTestDispatcher()
+        val c = controller(io = io)
+        assertTrue(c.unreadable.value)
+        assertFalse("not looked up by whoever made the controller", c.savedKeyLost.value)
+        io.scheduler.runCurrent()
+        assertTrue(c.savedKeyLost.value)
+
+        keyFails = ProviderException("Keystore is busy")
+        c.retryUnreadable()
+        assertTrue(c.savedKeyLost.value)
+        io.scheduler.runCurrent()
+        assertFalse(c.savedKeyLost.value)
+        assertTrue(c.unreadable.value)
     }
 
     @Test

@@ -98,6 +98,7 @@ class MainActivity : ComponentActivity() {
                 val signInError by app.signInController.error.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
                 val savedUnreadable by app.signInController.unreadable.collectAsState()
+                val savedKeyLost by app.signInController.savedKeyLost.collectAsState()
                 val restoredCheckFailed by app.signInController.restoredCheckFailed.collectAsState()
                 val keyringState by app.keyring.state.collectAsState()
                 val hasCachedSubkey by app.keyring.hasCachedSubkey.collectAsState()
@@ -129,9 +130,12 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                var askSignOut by rememberSaveable { mutableStateOf(false) }
+                // Names the account it asks about, so it never outlives that one and never asks the next.
+                val activeKey = active?.let { "${it.origin}\n${it.userId}\n${it.deviceId}" }
+                var askSignOutOf by rememberSaveable { mutableStateOf<String?>(null) }
+                LaunchedEffect(activeKey) { if (askSignOutOf != activeKey) askSignOutOf = null }
                 val signOutNow: () -> Unit = {
-                    askSignOut = false
+                    askSignOutOf = null
                     showSettings = false
                     // Demo drafts live only in memory; every other account's go with its recorded wipe,
                     // which keeps TrustStore pins, steward approvals and generation floors.
@@ -139,8 +143,8 @@ class MainActivity : ComponentActivity() {
                     app.signInController.signOut()
                 }
                 // Also from the lock screen, whatever closed it: it is the only way for another account to use this phone.
-                val performSignOut: () -> Unit = { if (active?.authMode == AuthMode.DEMO) signOutNow() else askSignOut = true }
-                if (askSignOut && active != null) SignOutDialog(onConfirm = signOutNow, onDismiss = { askSignOut = false })
+                val performSignOut: () -> Unit = { if (active?.authMode == AuthMode.DEMO) signOutNow() else askSignOutOf = activeKey }
+                if (activeKey != null && askSignOutOf == activeKey) SignOutDialog(onConfirm = signOutNow, onDismiss = { askSignOutOf = null })
 
                 // The sign-in screen shows these itself; a signed-in one has nowhere else to.
                 LaunchedEffect(signInError, active != null) {
@@ -183,7 +187,7 @@ class MainActivity : ComponentActivity() {
                         signOutNotice = signOutNotice,
                         onDismissSignOutNotice = { app.owedSignOuts.dismiss() },
                         savedUnreadable = savedUnreadable,
-                        savedKeyLost = savedUnreadable && remember(signInBusy) { app.sessionStore.lostForGood },
+                        savedKeyLost = savedKeyLost,
                         onRetryUnreadable = { app.signInController.retryUnreadable() },
                         onRemoveUnreadable = { app.signInController.removeUnreadable() },
                         onStartKeyringSignIn = { origin, ssoCfg, fresh ->

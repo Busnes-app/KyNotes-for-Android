@@ -284,6 +284,7 @@ class KyNotesApp : Application() {
             wipesUnreadable = { wiper.unreadable },
             // One whose removal is recorded already only waits for that.
             savedUnreadable = { sessionStore.unreadable && wiper.recorded?.contains(WipeTarget.EVERYTHING) != true },
+            savedLostForGood = { sessionStore.lostForGood },
             recordRemoveAll = { wiper.record(WipeTarget.EVERYTHING) },
             reopen = {
                 startWith(sessionStore.load())

@@ -1,5 +1,6 @@
 package org.kysecurity.notes
 
+import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
@@ -16,6 +17,7 @@ import org.junit.runner.RunWith
 import org.kysecurity.notes.core.keyring.KeyringSubkeyScope
 import org.kysecurity.notes.keyring.toStoredAccount
 import org.kysecurity.notes.storage.KeyringSubkeyStore
+import org.kysecurity.notes.storage.StoredAccount
 import java.io.File
 
 /** The sign-in screen while the saved account can't be opened, with the app's real files and Keystore. */
@@ -73,6 +75,31 @@ class UnreadableAccountTest {
     }
 
     @Test
+    fun theSignOutQuestionNeverOutlivesItsAccount() {
+        val account = { id: String -> app.sessionStore.load()!!.copy(userId = id) }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            session.writeBytes(saved)
+            click(retry)
+            awaitGone(remove)
+            for (next in listOf("usr-dev-1", "usr-dev-2")) {
+                publish(account("usr-dev-1"))
+                click(app.getString(R.string.action_sign_out))
+                await(app.getString(R.string.signout_confirm_body))
+
+                publish(null) // the account ends while the question is open
+                await(app.getString(R.string.signin_try_demo))
+                publish(account(next))
+                await(app.getString(R.string.action_sign_out))
+                assertNull("$next is asked nothing", find(app.getString(R.string.signout_confirm_body)))
+            }
+        }
+    }
+
+    private fun publish(account: StoredAccount?) {
+        instrumentation.runOnMainSync { app.signInController.publishHostedAccount(account) }
+    }
+
+    @Test
     fun theOldDataGoesOnlyAfterTheWarning() {
         ActivityScenario.launch(MainActivity::class.java).use {
             click(remove)
@@ -100,7 +127,11 @@ class UnreadableAccountTest {
         return null
     }
 
-    private fun root(): AccessibilityNodeInfo? = instrumentation.uiAutomation.rootInActiveWindow
+    /** The screen as it is now: the copy Android keeps for tests can miss a change. */
+    private fun root(): AccessibilityNodeInfo? = with(instrumentation.uiAutomation) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) clearCache() else serviceInfo = serviceInfo // clears it too
+        rootInActiveWindow
+    }
 
     /** Scrolls the page once; false at its end. */
     private fun scroll(action: Int): Boolean {
@@ -125,7 +156,9 @@ class UnreadableAccountTest {
             if (done()) return
             Thread.sleep(100)
         }
-        error("$what: never happened")
+        val shown = mutableListOf<String>()
+        root()?.let { walk(it) { node -> node.text?.let { text -> shown += text.toString() }; false } }
+        error("$what: never happened. On screen: $shown. Saved: ${session.exists()}, busy: ${app.signInController.busy.value}, error: ${app.signInController.error.value}")
     }
 
     private fun await(text: String) = waitUntil("'$text' appears") { find(text) != null }
