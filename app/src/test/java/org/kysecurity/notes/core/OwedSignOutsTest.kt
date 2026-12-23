@@ -19,6 +19,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.kysecurity.notes.core.keyring.lifecycle.PhoneTime
+import org.kysecurity.notes.core.keyring.lifecycle.SignOutNotSavedException
 import org.kysecurity.notes.storage.TestSeal
 import java.io.IOException
 
@@ -38,6 +39,12 @@ class OwedSignOutsTest {
     private var failsAfterWriting = false
     private var onSend: () -> Unit = {}
     private val sent = mutableListOf<String>()
+
+    /** What the next start of the app finds. */
+    private var wipes: List<WipeTarget>? = emptyList()
+    private var signedIn: Pair<String, String>? = phone.origin to phone.deviceId
+    private var sessionUnread = false
+    private val wipe = WipeTarget(phone.origin, "usr-1", phone.deviceId, hosted = true)
     private val answers = mutableMapOf<String, SignOutAnswer>()
 
     /** One start of the app; it ends with the test at the latest. */
@@ -59,6 +66,7 @@ class OwedSignOutsTest {
         scope = CoroutineScope(backgroundScope.coroutineContext + app),
         dispatcher = StandardTestDispatcher(testScheduler),
         now = { PhoneTime(wallMs = -1, elapsedMs = elapsed + testScheduler.currentTime, boot = boot) },
+        wentThrough = { signOutWentThrough(it, wipes, signedIn, sessionUnread) },
     )
 
     @Test
@@ -231,6 +239,136 @@ class OwedSignOutsTest {
     }
 
     @Test
+    fun theServersPartIsSavedFirstAndSentOnlyOnceTheWipeIsRecorded() = runTest {
+        val list = list()
+        var recorded = 0
+        list.signOut(phone) {
+            recorded++
+            assertEquals(listOf("dev-1"), disk!!.map { it.deviceId })
+            list.retry() // the person comes back to the app right now
+            runCurrent()
+            assertTrue("the phone is still signed in", sent.isEmpty())
+        }
+        assertEquals(1, recorded)
+        runCurrent()
+        assertEquals(listOf("dev-1"), sent)
+
+        list.signOut(phone.copy(deviceSecret = "")) { recorded++ }
+        assertEquals("nothing to tell", 2, recorded)
+    }
+
+    @Test
+    fun aSignOutThatCannotBeSavedHasNotStarted() = runTest {
+        for (break_ in listOf<(Boolean) -> Unit>({ full = it }, { failsAfterWriting = it }, { disk = if (it) null else emptyList() })) {
+            sent.clear()
+            answers.clear()
+            val app = app()
+            val list = list(app)
+            var recorded = 0
+            break_(true)
+            assertThrows(SignOutNotSavedException::class.java) { list.signOut(phone) { recorded++ } }
+            advanceTimeBy(60_000)
+            assertEquals("nothing is deleted", 0, recorded)
+            assertTrue("and the server hears nothing", sent.isEmpty())
+            assertNull(list.notice.value)
+
+            break_(false)
+            advanceTimeBy(10 * 60_000)
+            assertTrue("nothing is left of it", disk!!.isEmpty())
+            answers["dev-1"] = SignOutAnswer.Ended
+            list.signOut(phone) { recorded++ }
+            runCurrent()
+            assertEquals(1, recorded)
+            assertEquals(listOf("dev-1"), sent)
+            assertTrue(disk!!.isEmpty())
+            app.cancel()
+        }
+    }
+
+    @Test
+    fun aWipeThatCannotBeRecordedTakesTheEntryBack() = runTest {
+        val app = app()
+        val list = list(app)
+        val thrown = assertThrows(IOException::class.java) { list.signOut(phone) { throw IOException("no wipe") } }
+        assertEquals("no wipe", thrown.message)
+        assertTrue(disk!!.isEmpty())
+
+        // Taking it back fails as well.
+        assertThrows(IOException::class.java) {
+            list.signOut(phone) {
+                full = true
+                throw IOException("no wipe")
+            }
+        }
+        runCurrent()
+        assertEquals(1, disk!!.size)
+        val left = disk
+        full = false
+        advanceTimeBy(5_001)
+        assertTrue("a later try does it", disk!!.isEmpty())
+        app.cancel()
+
+        disk = left // or the next start
+        list().retry()
+        advanceTimeBy(60 * 60_000)
+        assertTrue(disk!!.isEmpty())
+        assertTrue("the phone is still signed in", sent.isEmpty())
+    }
+
+    /** The app stops while the wipe is being recorded. */
+    private fun TestScope.stopped() {
+        val app = app()
+        var between: List<OwedSignOut>? = null
+        list(app).signOut(phone) { between = disk }
+        app.cancel()
+        disk = between
+        assertFalse(disk!!.single().started)
+    }
+
+    @Test
+    fun aStopBetweenTheTwoWritesIsSettledAtTheNextStart() = runTest {
+        stopped()
+        list().retry()
+        advanceTimeBy(60 * 60_000)
+        assertTrue("still signed in: it goes away", disk!!.isEmpty())
+        assertTrue(sent.isEmpty())
+
+        for (found in listOf<() -> Unit>(
+            { wipes = listOf(wipe) },
+            { wipes = listOf(wipe); sessionUnread = true; signedIn = null },
+            { signedIn = null }, // the wipe has finished
+            { signedIn = phone.origin to "dev-2" },
+        )) {
+            sent.clear()
+            stopped()
+            wipes = emptyList()
+            sessionUnread = false
+            signedIn = phone.origin to phone.deviceId
+            found()
+            val app = app()
+            list(app).retry()
+            runCurrent()
+            assertEquals("the wipe was recorded: the server hears of it", listOf("dev-1"), sent)
+            assertTrue(disk!!.single().started)
+            app.cancel()
+        }
+    }
+
+    @Test
+    fun whileNobodyCanSayWhetherItWentThroughItIsNeitherSentNorDropped() = runTest {
+        for (found in listOf<() -> Unit>({ wipes = null }, { wipes = emptyList(); signedIn = null; sessionUnread = true })) {
+            stopped()
+            found()
+            val app = app()
+            list(app).retry()
+            advanceTimeBy(60 * 60_000)
+            assertFalse(disk!!.single().started)
+            assertTrue(sent.isEmpty())
+            app.cancel()
+        }
+    }
+
+    @Test
     fun aFailedSaveMayHaveReplacedTheFile() = runTest {
         failsAfterWriting = true
         answers["dev-1"] = SignOutAnswer.Ended
@@ -293,7 +431,7 @@ class OwedSignOutsTest {
         var broken: Exception? = null
         val store = OwedSignOutFile(file, seal::seal, { b, aad -> broken?.let { throw it }; seal.open(b, aad) }, { it is IllegalStateException })
         assertTrue(store.load().isEmpty())
-        val entries = listOf(phone.copy(waitedMs = 4, lastElapsedMs = 5, lastBoot = 6, doubt = SignOutDoubt(noRoute = true, 7, 8)), OwedSignOut("https://b.example", null, "dev-2", "s", 9, 10, 11))
+        val entries = listOf(phone.copy(waitedMs = 4, lastElapsedMs = 5, lastBoot = 6, doubt = SignOutDoubt(noRoute = true, 7, 8)), OwedSignOut("https://b.example", null, "dev-2", "s", 9, 10, 11, started = false))
         store.save(entries)
         assertEquals(entries, store.load())
         assertFalse(String(file.readBytes(), Charsets.ISO_8859_1).contains("sec-1"))

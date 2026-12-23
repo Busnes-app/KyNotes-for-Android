@@ -109,7 +109,7 @@ class HostedDeviceAccessTest {
     }
 
     @Test
-    fun aPairedPhoneSignsOutHereAndOwesTheServerItsSignOutFirst() {
+    fun aPairedPhoneRecordsItsSignOutBeforeAnythingIsDeleted() {
         val steps = LinkedBlockingQueue<String>()
         val saved = StoredAccount(
             origin = origin, pin = null, authMode = AuthMode.PAIRED_DEVICE, userId = "usr-1",
@@ -121,15 +121,14 @@ class HostedDeviceAccessTest {
             loadSession = { saved },
             saveSession = {},
             clearSession = {},
-            recordWipe = { steps += "record" },
+            recordSignOut = { steps += "record ${it.deviceId}" },
             finishWipes = { steps += "delete"; true },
-            oweSignOut = { steps += "owe ${it.deviceId}" },
             wipesUnreadable = { false },
             advertisesKeyring = { _, _ -> ServerMode.UNKNOWN },
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
         )
         controller.signOut()
-        assertEquals(listOf("record", "owe dev-1", "delete"), List(3) { steps.poll(5, TimeUnit.SECONDS) })
+        assertEquals(listOf("record dev-1", "delete"), List(2) { steps.poll(5, TimeUnit.SECONDS) })
         assertNull(controller.account.value)
     }
 

@@ -826,7 +826,7 @@ class KeyringLifecycle(
             SessionCheck.EXPIRED, SessionCheck.UNAUTHENTICATED -> if (e.order > successOrder) pause(e.order)
             SessionCheck.REVOKED -> if (e.order > successOrder) {
                 pause(e.order)
-                if (!tearDown(s)) setState(locked(wipeProblem(), s.origin))
+                runCatching { tearDown(s, app::recordWipe) }.onFailure { setState(locked(wipeProblem(), s.origin)) }
             }
         }
     }
@@ -877,19 +877,16 @@ class KeyringLifecycle(
         (_state.value != KeyringUiState.Unlocking || verifying?.let { it.identity != session?.identity } == true)
 
     /**
-     * Records the wipe of [s], then ends the session and runs it. False if it could not be
+     * Records the end of [s], then ends the session and runs its wipe. Throws if it could not be
      * recorded: then nothing was deleted and the session stands.
      */
-    private fun tearDown(s: HostedSession, tellServer: Boolean = false): Boolean {
-        if (runCatching { app.recordWipe(s) }.isFailure) return false
-        // Before anything is deleted, so the server hears of it even if the app stops here.
-        if (tellServer) app.oweSignOut(s)
+    private fun tearDown(s: HostedSession, record: (HostedSession) -> Unit) {
+        record(s)
         bump(settle = null)
         adopt(null)
         setState(KeyringUiState.Idle)
         runCatching { app.clearSession(s) }
         if (!finishWipes()) setState(locked(wipeProblem(), s.origin))
-        return true
     }
 
     /** Runs every recorded wipe. False while one is unfinished; it stays recorded. */
@@ -909,7 +906,13 @@ class KeyringLifecycle(
             setState(if (finishWipes()) KeyringUiState.Idle else KeyringUiState.Locked(reason = wipeProblem()))
             return
         }
-        if (!tearDown(s, tellServer = true)) setState(locked(wipeProblem(SIGN_OUT_FAILED), s.origin))
+        try {
+            tearDown(s, app::recordSignOut)
+        } catch (_: SignOutNotSavedException) {
+            setState(locked(SIGN_OUT_NOT_SAVED, s.origin))
+        } catch (_: Exception) {
+            setState(locked(wipeProblem(SIGN_OUT_FAILED), s.origin))
+        }
     }
 
     // -- Profile refresh --
@@ -1169,6 +1172,7 @@ class KeyringLifecycle(
         const val WIPES_UNREADABLE = "The list of signed-out accounts on this device is damaged, so the app can't delete their data or sign in. " +
             "Clear this app's storage in Android's settings, then sign in again. Notes on the server are safe. Drafts on this device that were not sent are lost."
         const val SIGN_OUT_FAILED = "Could not start signing out. Nothing was deleted. Try again."
+        const val SIGN_OUT_NOT_SAVED = "You're still signed in: the phone couldn't save the sign-out. Free up storage."
 
         /** How long access survives without any success from the server. */
         const val ACCESS_GRACE_MS = 24 * 60 * 60 * 1000L

@@ -11,6 +11,7 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import org.kysecurity.notes.core.keyring.lifecycle.PhoneTime
+import org.kysecurity.notes.core.keyring.lifecycle.SignOutNotSavedException
 import java.io.File
 import java.nio.charset.StandardCharsets
 import javax.crypto.AEADBadTagException
@@ -28,6 +29,8 @@ data class OwedSignOut(
     val lastElapsedMs: Long = 0,
     val lastBoot: Int = -1,
     val doubt: SignOutDoubt? = null,
+    /** False until the wipe is recorded. Until then the phone is signed in and nothing may be sent. */
+    val started: Boolean = true,
 ) {
     val gaveUp: Boolean get() = deviceSecret.isEmpty()
 }
@@ -54,6 +57,19 @@ sealed interface SignOutAnswer {
     /** The server has no such route, or something in between answers for it. Never a confirmation. */
     data class NoRoute(val serverMs: Long?) : SignOutAnswer
     data object Retry : SignOutAnswer
+}
+
+/**
+ * Whether the sign-out behind an entry the last run saved but didn't start went through. [wipes] and
+ * [signedIn] are what this start of the app found, before it changed anything. Null if that can't be
+ * told now: [wipes] is null while the list can't be read, [sessionUnread] is a session that can't be.
+ */
+fun signOutWentThrough(owed: OwedSignOut, wipes: List<WipeTarget>?, signedIn: Pair<String, String>?, sessionUnread: Boolean): Boolean? = when {
+    wipes == null -> null
+    wipes.any { it.origin == owed.origin && it.deviceId == owed.deviceId } -> true
+    sessionUnread -> null
+    // Neither a wipe nor the session: the wipe was recorded and has finished.
+    else -> signedIn != owed.origin to owed.deviceId
 }
 
 /** For the signed-out screen. */
@@ -88,6 +104,7 @@ class OwedSignOutFile(
                     doubt = o.optJSONObject("doubt")?.let {
                         SignOutDoubt(it.getBoolean("noRoute"), it.getLong("serverMs"), it.getLong("waitedMs"))
                     },
+                    started = o.getBoolean("started"),
                 )
             }
         } catch (e: Exception) {
@@ -108,6 +125,7 @@ class OwedSignOutFile(
                 JSONObject().put("origin", e.origin).put("pin", e.pin ?: "").put("deviceId", e.deviceId)
                     .put("deviceSecret", e.deviceSecret).put("waitedMs", e.waitedMs)
                     .put("lastElapsedMs", e.lastElapsedMs).put("lastBoot", e.lastBoot)
+                    .put("started", e.started)
                     .put(
                         "doubt",
                         e.doubt?.let { JSONObject().put("noRoute", it.noRoute).put("serverMs", it.serverMs).put("waitedMs", it.waitedMs) },
@@ -128,10 +146,12 @@ class OwedSignOutFile(
 }
 
 /**
- * Tells servers about sign-outs until they confirm. Everything else of the account is already gone;
- * nothing here ever opens an account again. After [LIMIT_MS] it stops and says so.
+ * Tells servers about sign-outs until they confirm. Nothing here ever opens an account again. After
+ * [LIMIT_MS] it stops and says so.
  *
- * If the list can't be saved, the sign-out goes on all the same, and every later try saves it again.
+ * The person's own sign-out goes through [signOut] and starts only once its entry is saved. [add] is
+ * for a sign-in that ended before it was ever saved: it goes on even if the list can't be saved, and
+ * every later try saves it again.
  *
  * The wait is counted on the clock nobody can set. That may count too little, never too much.
  */
@@ -142,6 +162,8 @@ class OwedSignOuts(
     private val scope: CoroutineScope,
     private val dispatcher: CoroutineDispatcher,
     private val now: () -> PhoneTime,
+    /** [signOutWentThrough], for what an earlier run left. */
+    private val wentThrough: (OwedSignOut) -> Boolean?,
 ) {
     private var entries = emptyList<OwedSignOut>()
 
@@ -160,6 +182,29 @@ class OwedSignOuts(
     fun add(owed: OwedSignOut) {
         if (owed.deviceId.isEmpty() || owed.deviceSecret.isEmpty()) return
         change { list -> if (list.any { it.isSame(owed) }) list else list + owed.copy(waitedMs = 0, doubt = null).triedAt(now()) }
+        retry()
+    }
+
+    /**
+     * Saves [owed], then runs [recordWipe], and only then lets the server hear of it. Throws
+     * [SignOutNotSavedException] or what [recordWipe] threw; the entry is then taken back, and the
+     * phone is still signed in. A stop in between is settled at the next start ([wentThrough]).
+     */
+    fun signOut(owed: OwedSignOut, recordWipe: () -> Unit) {
+        if (owed.deviceId.isEmpty() || owed.deviceSecret.isEmpty()) return recordWipe()
+        val saved = synchronized(this) {
+            change { list -> list.filterNot { it.isSame(owed) } + owed.copy(started = false).triedAt(now()) }
+            onDisk == entries
+        }
+        try {
+            if (!saved) throw SignOutNotSavedException()
+            recordWipe()
+        } catch (e: Exception) {
+            change { list -> list.filterNot { it.isSame(owed) } }
+            retry() // until that is saved too
+            throw e
+        }
+        change { list -> list.map { if (it.isSame(owed)) it.copy(started = true).triedAt(now()) else it } }
         retry()
     }
 
@@ -184,14 +229,16 @@ class OwedSignOuts(
     /** False once nothing is left to tell or to save. */
     private fun tryAll(): Boolean {
         change { it }
-        for (owed in synchronized(this) { entries }.filterNot { it.gaveUp }) {
+        for (owed in synchronized(this) { entries }.filter { it.pending }) {
             val answer = runCatching { send(owed) }.getOrDefault(SignOutAnswer.Retry)
             val time = now()
             synchronized(this) { failed = if (answer == SignOutAnswer.Ended) failed - owed.deviceId else failed + owed.deviceId }
             change { list -> list.mapNotNull { if (it.isSame(owed)) it.after(answer, time) else it } }
         }
-        return synchronized(this) { entries != onDisk || entries.any { !it.gaveUp } }
+        return synchronized(this) { entries != onDisk || entries.any { it.pending } }
     }
+
+    private val OwedSignOut.pending: Boolean get() = started && !gaveUp
 
     private fun OwedSignOut.triedAt(time: PhoneTime) = copy(lastElapsedMs = time.elapsedMs, lastBoot = time.boot)
 
@@ -225,7 +272,14 @@ class OwedSignOuts(
     private fun change(edit: (List<OwedSignOut>) -> List<OwedSignOut>) {
         if (!loaded) {
             runCatching(load).onSuccess { saved ->
-                entries = saved + entries.filter { e -> saved.none { it.isSame(e) } }
+                val settled = saved.mapNotNull { e ->
+                    when (if (e.started) true else wentThrough(e)) {
+                        true -> e.copy(started = true)
+                        false -> null
+                        null -> e // asked again at the next start
+                    }
+                }
+                entries = settled + entries.filter { e -> settled.none { it.isSame(e) } }
                 onDisk = saved
                 loaded = true
             }

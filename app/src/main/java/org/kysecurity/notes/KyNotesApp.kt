@@ -16,6 +16,7 @@ import org.kysecurity.notes.core.NotesClient
 import org.kysecurity.notes.core.OwedSignOut
 import org.kysecurity.notes.core.OwedSignOutFile
 import org.kysecurity.notes.core.OwedSignOuts
+import org.kysecurity.notes.core.signOutWentThrough
 import org.kysecurity.notes.core.WipeTarget
 import org.kysecurity.notes.core.WorkspaceCoordinator
 import org.kysecurity.notes.core.keyring.AppLinkPreflightResult
@@ -134,6 +135,11 @@ class KyNotesApp : Application() {
         notesClient = NotesClient(authApi)
         val owedCipher = KeystoreCipher("org.kysecurity.notes.owed_sign_outs.v1")
         val owedFile = OwedSignOutFile(File(noBackupFilesDir, "owed_sign_outs.sealed"), owedCipher::seal, owedCipher::open, ::neverOpens)
+        // As this start finds them: a sign-out cut short is settled by what was there before anything goes on.
+        val stored = sessionStore.load()
+        val signedIn = stored?.let { it.origin to it.deviceId }
+        val sessionUnread = stored == null && sessionStore.exists
+        val wipes = wiper.recorded
         owedSignOuts = OwedSignOuts(
             load = owedFile::load,
             save = owedFile::save,
@@ -141,6 +147,7 @@ class KyNotesApp : Application() {
             scope = appScope,
             dispatcher = Dispatchers.IO,
             now = { phoneTime(this) },
+            wentThrough = { signOutWentThrough(it, wipes, signedIn, sessionUnread) },
         )
         // Local on purpose: only the lifecycle may reach the subkey vault.
         val vault = KeyringSubkeyStore(
@@ -163,16 +170,15 @@ class KyNotesApp : Application() {
         // that confirmed it. A refusal is kept by the first of four steps that works: saved with the session,
         // the session deleted, a note that pauses it, or its key deleted (SessionStore.shut). If the phone
         // takes none of them, they are tried again on every check and return, and those 24 hours still end it.
-        val stored = sessionStore.load()
         val saved = stored?.takeUnless { wiper.covers(it.origin, it.userId, it.deviceId) }
-        // The crash may have come before the server's part was noted. Nothing is noted twice.
-        if (stored != null && saved == null) oweSignOut(stored)
         install(vault, saved?.restorableFor(BuildConfig.IS_STAGING))
         owedSignOuts.retry()
     }
 
-    private fun oweSignOut(account: StoredAccount) =
-        owedSignOuts.add(OwedSignOut(account.origin, account.pin, account.deviceId, account.deviceSecret))
+    private fun owed(account: StoredAccount) =
+        OwedSignOut(account.origin, account.pin, account.deviceId, account.deviceSecret)
+
+    private fun recordSignOut(account: StoredAccount) = owedSignOuts.signOut(owed(account)) { recordWipe(account) }
 
     private fun recordWipe(account: StoredAccount) =
         wiper.record(WipeTarget(account.origin, account.userId, account.deviceId, account.hostedKeyring))
@@ -240,13 +246,12 @@ class KyNotesApp : Application() {
             },
             saveIdentity = { identityVault.save(it) },
             clearIdentity = { identityVault.clear() },
-            recordWipe = { account ->
-                recordWipe(account)
+            recordSignOut = { account ->
+                recordSignOut(account)
                 ordinary.clear()
             },
             // Only the lifecycle may delete the cached subkey: if that is what is left, ask it to.
             finishWipes = { wiper.finish { false }.also { if (!it) keyring.checkAccess() } },
-            oweSignOut = ::oweSignOut,
             wipesUnreadable = { wiper.unreadable },
             hosted = keyringOwner,
             isHostedKeyringOrigin = { origin ->
@@ -348,7 +353,9 @@ class KyNotesApp : Application() {
             workspaceCoordinator.invalidate()
         }
 
-        override fun oweSignOut(session: HostedSession) = oweSignOut(session.toStoredAccount())
+        override fun oweSignOut(session: HostedSession) = owedSignOuts.add(owed(session.toStoredAccount()))
+
+        override fun recordSignOut(session: HostedSession) = recordSignOut(accountOf(session) ?: session.toStoredAccount())
 
         override fun recordWipe(session: HostedSession) = recordWipe(accountOf(session) ?: session.toStoredAccount())
 

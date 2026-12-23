@@ -317,6 +317,14 @@ internal class FakeApp : HostedAppPort {
         owedSignOuts += session.token
     }
 
+    var saveError: Exception? = null
+
+    override fun recordSignOut(session: HostedSession) {
+        saveError?.let { throw it }
+        recordWipe(session)
+        owedSignOuts += session.token
+    }
+
     override fun recordWipe(session: HostedSession) {
         recordError?.let { throw it }
         recordedWipes += session

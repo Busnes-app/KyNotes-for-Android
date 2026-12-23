@@ -776,6 +776,38 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun aSignOutTheServerCouldNotBeToldOfHasNotStarted() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        app.saveError = SignOutNotSavedException()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.signOut()
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.SIGN_OUT_NOT_SAVED, (lc.state.value as KeyringUiState.Locked).reason)
+        assertKept()
+        assertTrue(app.owedSignOuts.isEmpty())
+
+        app.saveError = null
+        lc.signOut()
+        advanceUntilIdle()
+        assertEquals(listOf("tok-0"), app.owedSignOuts)
+        assertEquals(listOf("notes-u1"), app.wipedStores)
+        assertEquals(KeyringUiState.Idle, lc.state.value)
+    }
+
+    @Test
+    fun aRevocationTheServerConfirmedNeedsNoRoomForItsPart() = runTest {
+        vault.seed()
+        app.saveError = SignOutNotSavedException()
+        server.check = SessionCheck.REVOKED
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", "device_revoked")
+        advanceUntilIdle()
+        assertEquals(listOf("notes-u1"), app.wipedStores)
+        assertTrue(app.owedSignOuts.isEmpty())
+    }
+
+    @Test
     fun unfinishedWipeIsShownBlocksSignInAndFinishesAfterARestart() = runTest {
         vault.seed()
         vault.wipeFails = true

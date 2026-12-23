@@ -23,6 +23,7 @@ import org.kysecurity.notes.core.ReviewExchangeResult
 import org.kysecurity.notes.core.ReviewFailure
 import org.kysecurity.notes.core.ReviewPairing
 import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
+import org.kysecurity.notes.core.keyring.lifecycle.SignOutNotSavedException
 import org.kysecurity.notes.core.persistSignIn
 import org.kysecurity.notes.keyring.ServerMode
 import org.kysecurity.notes.storage.AuthMode
@@ -54,15 +55,16 @@ class SignInController(
     private val clearSession: () -> Unit,
     private val saveIdentity: (HeldIdentity) -> Unit = {},
     private val clearIdentity: () -> Unit = {},
-    /** Durably notes that an ordinary account's data must go; [finishWipes] deletes it. Throws if it could not. */
-    private val recordWipe: (StoredAccount) -> Unit = {
+    /**
+     * Durably notes what the server has to be told, then that an ordinary account's data must go;
+     * [finishWipes] deletes it. Throws if either could not be saved: the person is then still signed in.
+     */
+    private val recordSignOut: (StoredAccount) -> Unit = {
         clearSession()
         clearIdentity()
     },
     /** Runs every recorded wipe; false while one is unfinished. A new sign-in waits for it, so it never shares storage with one. */
     private val finishWipes: () -> Boolean = { true },
-    /** Tells the server that a paired phone has signed out, and keeps trying until it confirms. */
-    private val oweSignOut: (StoredAccount) -> Unit = {},
     /** The list of wipes is damaged for good; the error then says how to get out of it. */
     private val wipesUnreadable: () -> Boolean = { false },
     private val hosted: HostedSessionOwner? = null,
@@ -458,13 +460,14 @@ class SignInController(
                 return
             }
             try {
-                recordWipe(current)
+                recordSignOut(current)
+            } catch (_: SignOutNotSavedException) {
+                _error.value = KeyringLifecycle.SIGN_OUT_NOT_SAVED
+                return
             } catch (_: Exception) {
                 _error.value = wipeProblem(KeyringLifecycle.SIGN_OUT_FAILED)
                 return
             }
-            // Before anything is deleted, so the server hears of it even if the app stops here.
-            if (current.authMode == AuthMode.PAIRED_DEVICE) oweSignOut(current)
             endedLocked()
             current
         }

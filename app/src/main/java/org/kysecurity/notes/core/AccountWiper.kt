@@ -95,6 +95,10 @@ class AccountWiper(
     val unreadable: Boolean
         @Synchronized get() = runCatching { read() }.exceptionOrNull() is JSONException
 
+    /** Every wipe on the list, or null while it can't be read. */
+    val recorded: List<WipeTarget>?
+        @Synchronized get() = runCatching { read() }.getOrNull()
+
     /** True if this sign-in is due for deletion and must not be restored. */
     @Synchronized
     fun covers(origin: String, userId: String, deviceId: String): Boolean = try {

@@ -5,6 +5,9 @@ import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
 import org.kysecurity.notes.core.keyring.KeyringSubkeyScope
 import org.kysecurity.notes.core.keyring.PendingNativeFlow
 
+/** The phone couldn't save what the server has to be told, so the sign-out hasn't started. */
+class SignOutNotSavedException : java.io.IOException("The sign-out could not be saved.")
+
 /** What a server's public settings say about keyring sign-in. */
 data class KeyringAdvert(
     val hostedMode: Boolean,
@@ -147,10 +150,17 @@ interface HostedAppPort {
     fun unpublish()
 
     /**
-     * Tells the server that this sign-in has ended, and keeps trying until it confirms. Keeps only
+     * Tells the server that this sign-in, which was never saved, has ended, and keeps trying until it confirms. Keeps only
      * what that takes. Never throws and never waits for the server.
      */
     fun oweSignOut(session: HostedSession)
+
+    /**
+     * [recordWipe] for the person's own sign-out: first saves what the server has to be told, and tells
+     * it once the wipe is recorded. Throws if either could not be saved; the phone is then still
+     * signed in ([SignOutNotSavedException] if it was the first).
+     */
+    fun recordSignOut(session: HostedSession)
 
     /** Durably notes that [session]'s saved session, keys and stores must go. Throws if it could not. */
     fun recordWipe(session: HostedSession)
