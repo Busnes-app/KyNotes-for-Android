@@ -7,6 +7,7 @@
 - An edit the server can't take now, because storage is full or the organization is paused, stays queued with the reason shown. It no longer holds up the other edits and the sync.
 - Hosted accounts show no share button: the server makes share links only in the browser. Self-hosted servers and the demo keep it.
 - Settings links accounts on the hosted server to the account page in the browser, where you can delete your Krotri account and everything in all Krotri apps.
+- Removing an attachment that is already gone on the server counts as done instead of showing an error.
 - Unsent drafts are kept per account, so the last edit before a pause or an account switch is saved.
 - Krotri (`play`) operator line now reads "Krotri, built on Ky Technologies." (Krotri is a registered d/b/a; legal pages still name busnes.app LLC).
 - Settings → Colleague keys shows each colleague's fingerprint, the suite's shared v1 safety number (ky-primitives `kt.SafetyNumber`, `kynotes`) and a verified mark, with Mark as verified. A changed colleague key is now shown in a prompt instead of being ignored silently: nothing is opened from it or saved under a notebook key it sealed until you trust it, and the change clears the verified mark.

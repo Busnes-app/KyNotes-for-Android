@@ -652,6 +652,7 @@ class NotesClient(private val authApi: AuthApi) {
             headers = creds.authHeaders(includeCsrf = true),
             pin = creds.pin,
         )
+        if (res.status == 404 && authApi.isServersOwn(res)) return
         requireOk(res)
     }
 
