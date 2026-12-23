@@ -140,6 +140,7 @@ class KyNotesApp : Application() {
             send = { authApi.revokeOwnDevice(it.origin, it.deviceId, it.deviceSecret, it.pin) },
             scope = appScope,
             dispatcher = Dispatchers.IO,
+            now = { phoneTime(this) },
         )
         // Local on purpose: only the lifecycle may reach the subkey vault.
         val vault = KeyringSubkeyStore(

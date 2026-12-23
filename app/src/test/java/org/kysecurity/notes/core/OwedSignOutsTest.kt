@@ -3,6 +3,7 @@ package org.kysecurity.notes.core
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -17,6 +18,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.kysecurity.notes.core.keyring.lifecycle.PhoneTime
 import org.kysecurity.notes.storage.TestSeal
 import java.io.IOException
 
@@ -29,21 +31,34 @@ class OwedSignOutsTest {
     private var disk: List<OwedSignOut>? = emptyList()
     private var full = false
     private val day = 24L * 60 * 60_000
-    private var clock = 1_000_000L
+    private var elapsed = 1_000_000L
+    private var boot = 5
+
+    /** A save that replaces the file and then fails. */
+    private var failsAfterWriting = false
+    private var onSend: () -> Unit = {}
     private val sent = mutableListOf<String>()
     private val answers = mutableMapOf<String, SignOutAnswer>()
 
+    /** One start of the app; it ends with the test at the latest. */
+    private fun TestScope.app() = Job(backgroundScope.coroutineContext.job)
+
     /** Disk null means that it can't be read now; an unset answer means no connection. */
-    private fun TestScope.list(app: Job = Job()) = OwedSignOuts(
+    private fun TestScope.list(app: Job = app()) = OwedSignOuts(
         load = { disk ?: throw IOException("locked") },
-        save = { if (full) throw IOException("full") else disk = it },
+        save = {
+            if (full) throw IOException("full")
+            disk = it
+            if (failsAfterWriting) throw IOException("the folder could not be synced")
+        },
         send = {
             sent += it.deviceId
+            onSend()
             answers[it.deviceId] ?: throw IOException("offline")
         },
         scope = CoroutineScope(backgroundScope.coroutineContext + app),
         dispatcher = StandardTestDispatcher(testScheduler),
-        now = { clock + testScheduler.currentTime },
+        now = { PhoneTime(wallMs = -1, elapsedMs = elapsed + testScheduler.currentTime, boot = boot) },
     )
 
     @Test
@@ -82,64 +97,103 @@ class OwedSignOutsTest {
         assertEquals(listOf("dev-1"), disk!!.map { it.deviceId })
     }
 
-    /** One more try, [days] later by the phone's clock. */
-    private fun TestScope.later(list: OwedSignOuts, days: Long) {
-        clock += days * day
+    /** One more try, [ms] later by the clock that nobody can set. */
+    private fun TestScope.later(list: OwedSignOuts, ms: Long) {
+        elapsed += ms
         list.retry()
         runCurrent()
     }
 
-    @Test
-    fun aPhoneTheServerDoesNotKnowCountsAsEndedOnlyADayLaterByTheServersClock() = runTest {
+    /** The phone starts again and has run for [ms] at the next try. */
+    private fun TestScope.restarted(ms: Long, boot: Int = this@OwedSignOutsTest.boot + 1): OwedSignOuts {
+        this@OwedSignOutsTest.boot = boot
+        elapsed = ms - testScheduler.currentTime
+        return list().also { later(it, 0) }
+    }
+
+    private fun waited() = disk!!.single().waitedMs
+
+    /** Both kinds of answer that count only after a day, and what they lead to. */
+    private fun TestScope.aDoubtTakesADayByBothClocks(answer: (Long?) -> SignOutAnswer, end: () -> Unit) {
         val server = 5_000_000L
-        fun unknown(at: Long?) {
-            answers["dev-1"] = SignOutAnswer.Unknown(at)
-        }
+        val hour = day / 24
         val list = list()
-        unknown(server)
+        fun answers(at: Long?) {
+            answers["dev-1"] = answer(at)
+        }
+        answers(server)
         list.add(phone)
         runCurrent()
-        later(list, days = 40)
-        later(list, days = -40)
-        assertEquals("the phone's clock says nothing about it", 1, disk!!.size)
-        unknown(null)
-        later(list, days = 1)
-        assertEquals("nor does an answer without the time", 1, disk!!.size)
-
-        val restarted = list()
-        unknown(server + day - 1)
-        later(restarted, days = 0)
-        assertEquals("the server's lock after failed tries says the same", 1, disk!!.size)
-        unknown(server + day)
-        later(restarted, days = 0)
-        assertTrue(disk!!.isEmpty())
-        assertNull(restarted.notice.value)
+        answers(server + 2 * day)
+        later(list, hour)
+        assertEquals("only the server's clock went on", "sec-1", disk!!.single().deviceSecret)
+        answers(server + day - 1)
+        later(list, 2 * day)
+        assertEquals("only the phone waited long enough", "sec-1", disk!!.single().deviceSecret)
+        answers(null)
+        later(list, day)
+        assertEquals("an answer without the time", "sec-1", disk!!.single().deviceSecret)
+        answers(server + day)
+        restarted(hour)
+        end()
     }
 
     @Test
-    fun aPhoneClockThatJumpsNeverUsesUpTheWait() = runTest {
-        var list = list()
+    fun aPhoneTheServerDoesNotKnowCountsAsEndedAfterADayByBothClocks() = runTest {
+        aDoubtTakesADayByBothClocks(SignOutAnswer::Unknown) { assertTrue(disk!!.isEmpty()) }
+    }
+
+    @Test
+    fun aServerWithoutTheRouteIsGivenUpAfterADayAndNeverCountsAsConfirmed() = runTest {
+        aDoubtTakesADayByBothClocks(SignOutAnswer::NoRoute) {
+            assertTrue("the person has to remove the phone in the browser", disk!!.single().gaveUp)
+        }
+    }
+
+    @Test
+    fun aDoubtStartsAgainWithAnotherAnswerOrAnEarlierTime() = runTest {
+        val list = list()
+        answers["dev-1"] = SignOutAnswer.NoRoute(9 * day)
         list.add(phone)
         runCurrent()
-        for (jump in listOf(400L, -400L, 90L, -9_000L)) {
-            later(list, jump)
-            list = list() // and the phone starts again
-            later(list, days = 0)
-        }
-        assertEquals("sec-1", disk!!.single().deviceSecret)
-        assertEquals("a jump counts as one day at most, one back as none", 2 * day, disk!!.single().waitedMs)
+        answers["dev-1"] = SignOutAnswer.Unknown(11 * day)
+        later(list, 2 * day)
+        assertEquals(SignOutDoubt(noRoute = false, 11 * day, 2 * day), disk!!.single().doubt)
+        answers["dev-1"] = SignOutAnswer.Unknown(3 * day)
+        later(list, 2 * day)
+        assertEquals(SignOutDoubt(noRoute = false, 3 * day, 4 * day), disk!!.single().doubt)
+    }
+
+    @Test
+    fun theWaitNeverCountsMoreThanWhatIsCertain() = runTest {
+        val list = list()
+        list.add(phone)
+        runCurrent()
+        later(list, 3 * day)
+        assertEquals(3 * day, waited())
+        restarted(ms = 2_000)
+        assertEquals("only since that start", 3 * day + 2_000, waited())
+        restarted(ms = 50 * day)
+        assertEquals("another start, also if it ran longer than the last one", 53 * day + 2_000, waited())
+
+        // This phone doesn't count its starts: a new number at each start of the app.
+        restarted(ms = 51 * day, boot = -7)
+        restarted(ms = 51 * day + 5, boot = -8)
+        assertEquals("the same time isn't counted twice", 54 * day + 2_005, waited())
+        restarted(ms = 10, boot = -9)
+        assertEquals("less than before is a new start", 54 * day + 2_015, waited())
     }
 
     @Test
     fun aListThatCouldNotBeSavedIsSavedByALaterTry() = runTest {
         full = true
-        val app = Job()
+        val app = app()
         val list = list(app)
         list.add(phone)
         runCurrent()
         assertTrue(disk!!.isEmpty())
         full = false
-        list.dismiss() // changes nothing itself
+        advanceTimeBy(5_001)
         assertEquals(listOf("dev-1"), disk!!.map { it.deviceId })
 
         app.cancel() // the app is killed; the next start still knows it
@@ -152,7 +206,7 @@ class OwedSignOutsTest {
         full = false
         advanceTimeBy(5_001)
         assertTrue(disk!!.isEmpty())
-        assertEquals("not sent again for it", 2, sent.size)
+        assertEquals("not sent again for it", 3, sent.size)
     }
 
     @Test
@@ -160,9 +214,9 @@ class OwedSignOutsTest {
         val list = list()
         list.add(phone)
         runCurrent()
-        repeat(89) { later(list, days = 1) }
+        repeat(89) { later(list, day) }
         assertEquals("sec-1", disk!!.single().deviceSecret)
-        later(list, days = 1)
+        later(list, day)
         assertEquals(SignOutNotice(phone.origin, gaveUp = true), list.notice.value)
         assertEquals("", disk!!.single().deviceSecret)
         val tries = sent.size
@@ -177,8 +231,36 @@ class OwedSignOutsTest {
     }
 
     @Test
+    fun aFailedSaveMayHaveReplacedTheFile() = runTest {
+        failsAfterWriting = true
+        answers["dev-1"] = SignOutAnswer.Ended
+        val list = list()
+        list.add(phone)
+        assertEquals("the secret got there all the same", "sec-1", disk!!.single().deviceSecret)
+        onSend = { failsAfterWriting = false } // every save before the answer failed
+        runCurrent()
+        assertTrue("so the confirmation has to delete it", disk!!.isEmpty())
+    }
+
+    @Test
+    fun aDismissedNoteThatCouldNotBeDeletedIsTriedAgain() = runTest {
+        disk = listOf(phone.copy(deviceSecret = ""))
+        val list = list()
+        list.retry()
+        runCurrent()
+        full = true
+        list.dismiss()
+        runCurrent()
+        assertEquals(1, disk!!.size)
+        full = false
+        advanceTimeBy(5_001)
+        assertTrue("it would be back at the next start", disk!!.isEmpty())
+        assertNull(list.notice.value)
+    }
+
+    @Test
     fun aListThatCannotBeReadIsNotWrittenOverAndIsReadLater() = runTest {
-        val old = phone.copy(deviceId = "dev-0", lastMs = clock)
+        val old = phone.copy(deviceId = "dev-0", lastElapsedMs = elapsed, lastBoot = boot)
         disk = null
         val list = list()
         list.add(phone)
@@ -211,7 +293,7 @@ class OwedSignOutsTest {
         var broken: Exception? = null
         val store = OwedSignOutFile(file, seal::seal, { b, aad -> broken?.let { throw it }; seal.open(b, aad) }, { it is IllegalStateException })
         assertTrue(store.load().isEmpty())
-        val entries = listOf(phone.copy(waitedMs = 4, lastMs = 5, unknownSinceMs = 6), OwedSignOut("https://b.example", null, "dev-2", "s", 7, 8))
+        val entries = listOf(phone.copy(waitedMs = 4, lastElapsedMs = 5, lastBoot = 6, doubt = SignOutDoubt(noRoute = true, 7, 8)), OwedSignOut("https://b.example", null, "dev-2", "s", 9, 10, 11))
         store.save(entries)
         assertEquals(entries, store.load())
         assertFalse(String(file.readBytes(), Charsets.ISO_8859_1).contains("sec-1"))

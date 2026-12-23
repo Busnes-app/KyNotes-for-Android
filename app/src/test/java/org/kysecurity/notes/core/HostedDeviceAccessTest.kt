@@ -94,12 +94,15 @@ class HostedDeviceAccessTest {
         for (code in listOf("device_revoked", "device_expired", "session_revoked", "session_expired")) {
             assertEquals(code, SignOutAnswer.Ended, answerTo(refusal(401, code)))
         }
-        val unknown = answerTo(refusal(401, "unauthenticated")) as SignOutAnswer.Unknown
-        assertTrue("the server's own clock", abs(unknown.serverMs!! - System.currentTimeMillis()) < 60_000)
-        // An outage, a proxy's page, or a server without the route confirms nothing.
+        fun isNow(serverMs: Long?) = assertTrue("the server's own clock", abs(serverMs!! - System.currentTimeMillis()) < 60_000)
+        isNow((answerTo(refusal(401, "unauthenticated")) as SignOutAnswer.Unknown).serverMs)
+        for (a in listOf(refusal(404, "not_found"), Answer(404, "404 page not found"), Answer(405))) {
+            isNow((answerTo(a) as SignOutAnswer.NoRoute).serverMs)
+        }
+        // An outage or a proxy's page confirms nothing.
         val unclear = listOf(
             Answer(503), Answer(200, "<html>"), Answer(401, "<html>"), Answer(401, """{"code":"device_revoked"}"""),
-            refusal(401, "something_new"), refusal(404, "not_found"), refusal(403, "device_revoked"), refusal(429, "busy"),
+            refusal(401, "something_new"), refusal(403, "device_revoked"), refusal(429, "busy"),
         )
         for (a in unclear) assertEquals("$a", SignOutAnswer.Retry, answerTo(a))
         assertEquals("not a refusal of a live session", 0, refusals)

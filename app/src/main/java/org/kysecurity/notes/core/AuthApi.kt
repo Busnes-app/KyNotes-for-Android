@@ -635,6 +635,7 @@ class AuthApi(
         return when {
             // The route answers 204; a page some proxy serves with 200 confirms nothing.
             res.status == 204 -> SignOutAnswer.Ended
+            res.status == 404 || res.status == 405 -> SignOutAnswer.NoRoute(serverTimeMs(res.headers))
             res.status != 401 -> SignOutAnswer.Retry
             else -> when (serverErrorCode(res.headers, res.body)) {
                 "device_revoked", "device_expired", "session_revoked", "session_expired" -> SignOutAnswer.Ended

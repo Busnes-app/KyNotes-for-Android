@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import org.kysecurity.notes.core.keyring.lifecycle.PhoneTime
 import java.io.File
 import java.nio.charset.StandardCharsets
 import javax.crypto.AEADBadTagException
@@ -23,13 +24,22 @@ data class OwedSignOut(
     val deviceSecret: String,
     /** How long it has been tried, counted from one try to the next. */
     val waitedMs: Long = 0,
-    /** The phone's clock at the last try. */
-    val lastMs: Long = 0,
-    /** By the server's own clock: since when it says that it doesn't know this phone. */
-    val unknownSinceMs: Long? = null,
+    /** The last try, by the clock nobody can set: since the phone started, and which start that was. */
+    val lastElapsedMs: Long = 0,
+    val lastBoot: Int = -1,
+    val doubt: SignOutDoubt? = null,
 ) {
     val gaveUp: Boolean get() = deviceSecret.isEmpty()
 }
+
+/** The first of the answers that count only once the server has repeated them for a day. */
+data class SignOutDoubt(
+    /** The server lacks the route; otherwise it doesn't know the phone. */
+    val noRoute: Boolean,
+    val serverMs: Long,
+    /** [OwedSignOut.waitedMs] at that answer. */
+    val waitedMs: Long,
+)
 
 sealed interface SignOutAnswer {
     /** The server ended the access, or had ended it before. */
@@ -40,6 +50,9 @@ sealed interface SignOutAnswer {
      * [serverMs] is the server's clock, or null if it didn't say.
      */
     data class Unknown(val serverMs: Long?) : SignOutAnswer
+
+    /** The server has no such route, or something in between answers for it. Never a confirmation. */
+    data class NoRoute(val serverMs: Long?) : SignOutAnswer
     data object Retry : SignOutAnswer
 }
 
@@ -70,8 +83,11 @@ class OwedSignOutFile(
                     deviceId = o.getString("deviceId"),
                     deviceSecret = o.getString("deviceSecret"),
                     waitedMs = o.getLong("waitedMs"),
-                    lastMs = o.getLong("lastMs"),
-                    unknownSinceMs = if (o.has("unknownSinceMs")) o.getLong("unknownSinceMs") else null,
+                    lastElapsedMs = o.getLong("lastElapsedMs"),
+                    lastBoot = o.getInt("lastBoot"),
+                    doubt = o.optJSONObject("doubt")?.let {
+                        SignOutDoubt(it.getBoolean("noRoute"), it.getLong("serverMs"), it.getLong("waitedMs"))
+                    },
                 )
             }
         } catch (e: Exception) {
@@ -91,7 +107,11 @@ class OwedSignOutFile(
             arr.put(
                 JSONObject().put("origin", e.origin).put("pin", e.pin ?: "").put("deviceId", e.deviceId)
                     .put("deviceSecret", e.deviceSecret).put("waitedMs", e.waitedMs)
-                    .put("lastMs", e.lastMs).put("unknownSinceMs", e.unknownSinceMs),
+                    .put("lastElapsedMs", e.lastElapsedMs).put("lastBoot", e.lastBoot)
+                    .put(
+                        "doubt",
+                        e.doubt?.let { JSONObject().put("noRoute", it.noRoute).put("serverMs", it.serverMs).put("waitedMs", it.waitedMs) },
+                    ),
             )
         }
         val raw = arr.toString().toByteArray(StandardCharsets.UTF_8)
@@ -113,7 +133,7 @@ class OwedSignOutFile(
  *
  * If the list can't be saved, the sign-out goes on all the same, and every later try saves it again.
  *
- * No single jump of the phone's clock decides anything: a try adds at most [MAX_STEP_MS] to the wait.
+ * The wait is counted on the clock nobody can set. That may count too little, never too much.
  */
 class OwedSignOuts(
     private val load: () -> List<OwedSignOut>,
@@ -121,11 +141,14 @@ class OwedSignOuts(
     private val send: (OwedSignOut) -> SignOutAnswer,
     private val scope: CoroutineScope,
     private val dispatcher: CoroutineDispatcher,
-    private val now: () -> Long = System::currentTimeMillis,
+    private val now: () -> PhoneTime,
 ) {
     private var entries = emptyList<OwedSignOut>()
 
-    /** What the file holds. Null until it was read; until then it is never written over. */
+    /** Until the file was read it is never written over. */
+    private var loaded = false
+
+    /** What the file holds. Null while that isn't certain: a save that failed may still have replaced it. */
     private var onDisk: List<OwedSignOut>? = null
     private var failed = emptySet<String>()
     private var job: Job? = null
@@ -136,7 +159,7 @@ class OwedSignOuts(
 
     fun add(owed: OwedSignOut) {
         if (owed.deviceId.isEmpty() || owed.deviceSecret.isEmpty()) return
-        change { list -> if (list.any { it.isSame(owed) }) list else list + owed.copy(waitedMs = 0, lastMs = now()) }
+        change { list -> if (list.any { it.isSame(owed) }) list else list + owed.copy(waitedMs = 0, doubt = null).triedAt(now()) }
         retry()
     }
 
@@ -152,7 +175,11 @@ class OwedSignOuts(
         }
     }
 
-    fun dismiss() = change { list -> list.filterNot { it.gaveUp } }
+    fun dismiss() {
+        change { list -> list.filterNot { it.gaveUp } }
+        // Or the note is back at the next start.
+        if (synchronized(this) { entries != onDisk }) retry()
+    }
 
     /** False once nothing is left to tell or to save. */
     private fun tryAll(): Boolean {
@@ -166,15 +193,29 @@ class OwedSignOuts(
         return synchronized(this) { entries != onDisk || entries.any { !it.gaveUp } }
     }
 
-    private fun OwedSignOut.after(answer: SignOutAnswer, time: Long): OwedSignOut? {
-        val waited = waitedMs + (time - lastMs).coerceIn(0, MAX_STEP_MS)
-        val server = (answer as? SignOutAnswer.Unknown)?.serverMs
-        val unknown = listOfNotNull(unknownSinceMs, server).minOrNull()
+    private fun OwedSignOut.triedAt(time: PhoneTime) = copy(lastElapsedMs = time.elapsedMs, lastBoot = time.boot)
+
+    /** The time since the last try that is certain. A negative boot isn't known, so it proves no restart. */
+    private fun OwedSignOut.sinceLastTry(time: PhoneTime): Long {
+        val restarted = time.elapsedMs < lastElapsedMs || (time.boot != lastBoot && time.boot >= 0 && lastBoot >= 0)
+        return if (restarted) time.elapsedMs else time.elapsedMs - lastElapsedMs
+    }
+
+    private fun OwedSignOut.after(answer: SignOutAnswer, time: PhoneTime): OwedSignOut? {
+        val waited = waitedMs + sinceLastTry(time)
+        val noRoute = answer is SignOutAnswer.NoRoute
+        val server = (answer as? SignOutAnswer.Unknown)?.serverMs ?: (answer as? SignOutAnswer.NoRoute)?.serverMs
+        // Another kind of answer, or a time before the first one, starts again.
+        val since = if (server == null) {
+            doubt
+        } else {
+            doubt?.takeIf { it.noRoute == noRoute && server >= it.serverMs } ?: SignOutDoubt(noRoute, server, waited)
+        }
+        val lasted = server != null && since != null && server - since.serverMs >= DOUBT_MS && waited - since.waitedMs >= DOUBT_MS
         return when {
-            answer == SignOutAnswer.Ended -> null
-            server != null && unknown != null && server - unknown >= UNKNOWN_MS -> null
-            waited >= LIMIT_MS -> OwedSignOut(origin, pin = null, deviceId = deviceId, deviceSecret = "")
-            else -> copy(waitedMs = waited, lastMs = time, unknownSinceMs = unknown)
+            answer == SignOutAnswer.Ended || (lasted && !noRoute) -> null
+            lasted || waited >= LIMIT_MS -> OwedSignOut(origin, pin = null, deviceId = deviceId, deviceSecret = "")
+            else -> copy(waitedMs = waited, doubt = since).triedAt(time)
         }
     }
 
@@ -182,14 +223,18 @@ class OwedSignOuts(
 
     @Synchronized
     private fun change(edit: (List<OwedSignOut>) -> List<OwedSignOut>) {
-        if (onDisk == null) {
+        if (!loaded) {
             runCatching(load).onSuccess { saved ->
                 entries = saved + entries.filter { e -> saved.none { it.isSame(e) } }
                 onDisk = saved
+                loaded = true
             }
         }
         entries = edit(entries)
-        if (onDisk != null && onDisk != entries) runCatching { save(entries) }.onSuccess { onDisk = entries }
+        if (loaded && onDisk != entries) {
+            onDisk = null
+            runCatching { save(entries) }.onSuccess { onDisk = entries }
+        }
         _notice.value = (entries.firstOrNull { it.gaveUp } ?: entries.firstOrNull { it.deviceId in failed })
             ?.let { SignOutNotice(it.origin, it.gaveUp) }
     }
@@ -197,10 +242,11 @@ class OwedSignOuts(
     companion object {
         const val LIMIT_MS = 90L * 24 * 60 * 60 * 1000
 
-        /** Longer than the server's lock after failed tries, which answers the same. */
-        const val UNKNOWN_MS = 24L * 60 * 60 * 1000
-
-        const val MAX_STEP_MS = 24L * 60 * 60 * 1000
+        /**
+         * How long a [SignOutDoubt] must last, by the server's `Date` and by our own wait, since either
+         * can be wrong alone. Longer than the server's lock after failed tries, which answers the same.
+         */
+        const val DOUBT_MS = 24L * 60 * 60 * 1000
         private val PAUSES_MS = longArrayOf(5_000, 30_000, 2 * 60_000, 10 * 60_000, 60 * 60_000)
     }
 }
