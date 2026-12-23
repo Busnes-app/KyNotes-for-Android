@@ -276,7 +276,8 @@ class RealServerTest {
         val known = authApi.sendRaw(web.origin, "POST", "/api/v1/devices/self/revoke", notify = false).status !in setOf(404, 405)
         println("server ends a phone's own access: $known")
         authApi.revokeOwnDevice(web.origin, phone.deviceId, phone.deviceSecret)
-        assertEquals(if (known) SessionCheckStatus.REVOKED else SessionCheckStatus.VALID, status(phone))
+        // "device_revoked" is for hosted sign-ins alone; a phone paired by QR code reads as not signed in.
+        assertEquals(if (known) SessionCheckStatus.UNAUTHENTICATED else SessionCheckStatus.VALID, status(phone))
         assertEquals(SessionCheckStatus.VALID, status(other))
     }
 
