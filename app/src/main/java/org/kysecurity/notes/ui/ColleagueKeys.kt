@@ -59,6 +59,7 @@ class LiveColleagueKeys(
         csrfToken = account.csrfToken,
         deviceId = account.deviceId,
         deviceSecret = account.deviceSecret,
+        isCurrent = { coordinator.isCurrent(epoch) },
     )
 
     private suspend fun <T> withEngine(block: (NotesSyncEngine) -> T): T? = coordinator.run(epoch) {

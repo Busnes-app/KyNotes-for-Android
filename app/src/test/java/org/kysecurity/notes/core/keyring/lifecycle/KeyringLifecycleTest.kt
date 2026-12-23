@@ -830,6 +830,20 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun aSignInIsNotSavedWhileAWipeNotedMeanwhileIsUnfinished() = runTest {
+        app.verifyGate = CompletableDeferred()
+        val lc = lifecycle()
+        signIn(lc)
+        app.recordWipe(Fx.session("tok-other", userId = "usr_other"))
+        app.verifyGate!!.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.WIPE_UNFINISHED, (lc.state.value as KeyringUiState.Locked).reason)
+        assertNull(app.persisted)
+        assertTrue(vault.commits.isEmpty())
+        assertEquals("the server is told", 1, app.owedSignOuts.size)
+    }
+
+    @Test
     fun nothingRunsBeforeStart() = runTest {
         val d = StandardTestDispatcher(testScheduler)
         val lc = KeyringLifecycle(

@@ -992,6 +992,6 @@ class AuthApi(
         const val HEADER_DEVICE_ID = "X-Kynotes-Device-Id"
         const val HEADER_DEVICE_SECRET = "X-Kynotes-Device-Secret"
         private const val PENDING_PATH = "/api/v1/sync/pending"
-        private const val MAX_RESPONSE_BYTES = 1024 * 1024
+        internal const val MAX_RESPONSE_BYTES = 1024 * 1024
     }
 }

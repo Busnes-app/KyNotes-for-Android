@@ -122,6 +122,12 @@ interface HostedAppPort {
     fun persistSession(session: HostedSession)
 
     /**
+     * Runs [save], which saves a new sign-in, while no noted wipe is left and none can be noted. Throws
+     * without running it if one is unfinished: that wipe could later take what [save] saves.
+     */
+    fun saveSignIn(save: () -> Unit)
+
+    /**
      * Deletes the saved copy of [session] and nothing else or, if it won't go, makes it start
      * paused or unreadable for good. False if it could still open after a restart.
      */

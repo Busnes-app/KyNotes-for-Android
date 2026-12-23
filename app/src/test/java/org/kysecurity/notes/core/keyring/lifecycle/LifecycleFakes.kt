@@ -264,6 +264,11 @@ internal class FakeApp : HostedAppPort {
         persistCount++
     }
 
+    override fun saveSignIn(save: () -> Unit) {
+        check(recordedWipes.isEmpty()) { KeyringLifecycle.WIPE_UNFINISHED }
+        save()
+    }
+
     override fun dropSavedSession(session: HostedSession): Boolean {
         dropError?.let { throw it }
         persisted = null

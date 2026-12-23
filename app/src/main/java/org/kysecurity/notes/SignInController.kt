@@ -86,6 +86,8 @@ class SignInController(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
     private val beforeRestoredKeyringAdopt: () -> Unit = {},
+    /** A clock nobody can set that goes on while the phone sleeps. */
+    private val elapsedMs: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
     // A restored ordinary session is unclassified until this start's check succeeds: a stored
     // "classified" flag is never trusted on its own, so no ordinary identity opens before the check.
@@ -112,7 +114,12 @@ class SignInController(
     private val sessionMutationLock = Any()
     private var sessionGeneration = 0L
 
-    private val removalCheck = Mutex()
+    /** Guards the three below it. */
+    private val removalLock = Any()
+    private var removalCheckRuns = false
+    private var askAgain = false
+    /** The paired phone the server last accepted, and when. */
+    private var accepted: Pair<String, Long>? = null
 
     init {
         authApi.onAuthenticatedRejection = { rejection ->
@@ -122,6 +129,7 @@ class SignInController(
         hosted?.let { owner -> authApi.onAuthenticatedSuccess = owner::onSuccess }
         if (_account.value != null) {
             validateRestoredSession()
+            checkRemoval()
         }
     }
 
@@ -209,7 +217,7 @@ class SignInController(
         _error.value = null
         scope.launch(ioDispatcher) {
             try {
-                requireWipesFinished()
+                val startGen = readyToSignIn()
                 val preMode = advertisesKeyring(origin, null)
                 if (preMode == ServerMode.DENIED) {
                     throw DeniedOriginException()
@@ -257,6 +265,15 @@ class SignInController(
                     stored to heldIdentity
                 }
                 synchronized(sessionMutationLock) {
+                    try {
+                        check(readyToSignIn() == startGen) { SIGN_IN_INTERRUPTED }
+                    } catch (e: Exception) {
+                        held?.close()
+                        scope.launch(ioDispatcher) {
+                            runCatching { authApi.logout(signedIn.origin, signedIn.sessionCookie, signedIn.csrfToken, null) }
+                        }
+                        throw e
+                    }
                     sessionGeneration++
                     persistSignIn(
                         account = signedIn,
@@ -365,13 +382,25 @@ class SignInController(
         }
     }
 
-    private fun requireWipesFinished() = check(finishWipes()) { wipeProblem(KeyringLifecycle.WIPE_UNFINISHED) }
+    /**
+     * The generation a sign-in starts from. Throws while a recorded wipe is unfinished: it could later
+     * take what the sign-in saves. Asked at the start and again, under the same lock, right before saving.
+     */
+    private fun readyToSignIn(): Long = synchronized(sessionMutationLock) {
+        check(finishWipes()) { wipeProblem(KeyringLifecycle.WIPE_UNFINISHED) }
+        sessionGeneration
+    }
+
+    /** Saves a sign-in the keyring lifecycle completed. Throws, saving nothing, while a recorded wipe is unfinished. */
+    fun saveHostedSignIn(save: () -> Unit) = synchronized(sessionMutationLock) {
+        readyToSignIn()
+        save()
+    }
 
     private fun wipeProblem(otherwise: String) = if (wipesUnreadable()) KeyringLifecycle.WIPES_UNREADABLE else otherwise
 
     private fun completeDevicePairing(pairUri: PairUri) {
-        requireWipesFinished()
-        val startGen = synchronized(sessionMutationLock) { sessionGeneration }
+        val startGen = readyToSignIn()
         val preMode = if (isHostedKeyringOrigin(pairUri.origin)) {
             ServerMode.KEYRING
         } else {
@@ -413,7 +442,14 @@ class SignInController(
             )
         }
         synchronized(sessionMutationLock) {
-            if (sessionGeneration != startGen) return
+            try {
+                check(readyToSignIn() == startGen) { SIGN_IN_INTERRUPTED }
+            } catch (e: Exception) {
+                scope.launch(ioDispatcher) {
+                    runCatching { authApi.revokeOwnDevice(stored.origin, stored.deviceId, stored.deviceSecret, stored.pin) }
+                }
+                throw e
+            }
             if (stored.hostedKeyring && hosted != null) {
                 saveSession(stored)
                 sessionGeneration++
@@ -442,7 +478,7 @@ class SignInController(
      * Ends the session off the main thread: recording and running a wipe syncs files and asks the
      * Keystore. The account stays published until its wipe is recorded, so nothing is lost if the
      * app stops before that; one stopped after it goes on at the next start. A second tap finds
-     * the account gone and starts no second wipe, and a sign-in waits for the wipe ([requireWipesFinished]).
+     * the account gone and starts no second wipe, and a sign-in waits for the wipe ([readyToSignIn]).
      */
     fun signOut() {
         if (_account.value?.authMode == AuthMode.DEMO) {
@@ -453,7 +489,7 @@ class SignInController(
     }
 
     private fun signOutNow() {
-        val previous = synchronized(sessionMutationLock) {
+        val (previous, endedGen) = synchronized(sessionMutationLock) {
             sessionGeneration++ // a check or pairing under way can't bring the session back
             _awaitingSsoPair.value = false
             val current = _account.value
@@ -477,9 +513,9 @@ class SignInController(
                 return
             }
             endedLocked()
-            current
+            current to sessionGeneration
         }
-        if (!finishWipes()) _error.value = wipeProblem(KeyringLifecycle.WIPE_UNFINISHED)
+        if (!finishWipes()) tellIfStillEnded(endedGen, wipeProblem(KeyringLifecycle.WIPE_UNFINISHED))
         if (previous.authMode == AuthMode.SESSION && previous.sessionCookie.isNotEmpty()) {
             scope.launch(ioDispatcher) {
                 runCatching {
@@ -494,43 +530,78 @@ class SignInController(
         }
     }
 
-    /** The keyring lifecycle does this for hosted accounts. */
+    /**
+     * Asks whether the server removed this paired phone: at every start, each time the app comes to the
+     * front and every 15 minutes there, but not within 15 minutes of an answer that all is well. A phone
+     * may send no other request that could be refused. The keyring lifecycle does this for hosted accounts.
+     */
+    fun checkRemoval() {
+        val token = _account.value?.pairedPhoneToken() ?: return
+        val recent = synchronized(removalLock) {
+            accepted?.let { (who, at) -> who == token && elapsedMs() - at in 0 until REMOVAL_CHECK_EVERY_MS } ?: false
+        }
+        if (!recent) startRemovalCheck(refused = false)
+    }
+
     private fun pairedPhoneRefused(rejection: AuthenticatedRejection) {
         if (rejection.statusCode != 401 || rejection.errorCode != "device_revoked") return
-        val refused = _account.value?.takeIf { it.isPairedPhone(rejection) } ?: return
-        scope.launch(ioDispatcher) {
-            if (!removalCheck.tryLock()) return@launch // one is under way
-            try {
-                eraseIfRemoved(refused)
-            } finally {
-                removalCheck.unlock()
+        val current = _account.value ?: return
+        if (current.pairedPhoneToken() != rejection.credentialToken ||
+            KeyringOriginPolicy.normalizeOrigin(current.origin) != KeyringOriginPolicy.normalizeOrigin(rejection.origin)
+        ) {
+            return
+        }
+        startRemovalCheck(refused = true)
+    }
+
+    /** One check at a time. A refusal that arrives during one is followed by another, for the account of that moment. */
+    private fun startRemovalCheck(refused: Boolean) {
+        synchronized(removalLock) {
+            if (removalCheckRuns) {
+                askAgain = askAgain || refused
+                return
             }
+            removalCheckRuns = true
+        }
+        scope.launch(ioDispatcher) {
+            do {
+                runCatching { eraseIfRemoved() }
+                val again = synchronized(removalLock) {
+                    askAgain.also {
+                        askAgain = false
+                        removalCheckRuns = it
+                    }
+                }
+            } while (again)
         }
     }
 
-    private fun StoredAccount.isPairedPhone(rejection: AuthenticatedRejection): Boolean =
-        authMode == AuthMode.PAIRED_DEVICE && !hostedKeyring &&
-            KeyringOriginPolicy.normalizeOrigin(origin) == KeyringOriginPolicy.normalizeOrigin(rejection.origin) &&
-            DeviceCredentialToken.encode(deviceId, deviceSecret) == rejection.credentialToken
+    private fun StoredAccount.pairedPhoneToken(): String? =
+        if (authMode == AuthMode.PAIRED_DEVICE && !hostedKeyring) DeviceCredentialToken.encode(deviceId, deviceSecret) else null
 
     /**
      * Deletes the account of a paired phone, but only once two endpoints say `401 device_revoked`.
-     * If the wipe can't be recorded, nothing is deleted and the next refusal tries again.
+     * If the wipe can't be recorded, nothing is deleted and the next check tries again.
      */
-    private fun eraseIfRemoved(refused: StoredAccount) {
-        val status = authApi.checkDeviceSessionStatus(refused.origin, refused.deviceId, refused.deviceSecret, refused.pin)
+    private fun eraseIfRemoved() {
+        val asked = _account.value ?: return
+        val token = asked.pairedPhoneToken() ?: return
+        val status = authApi.checkDeviceSessionStatus(asked.origin, asked.deviceId, asked.deviceSecret, asked.pin)
+        synchronized(removalLock) { accepted = if (status == SessionCheckStatus.VALID) token to elapsedMs() else null }
         if (status != SessionCheckStatus.REVOKED) return
-        synchronized(sessionMutationLock) {
+        val endedGen = synchronized(sessionMutationLock) {
             val current = _account.value ?: return
-            if (current.hostedKeyring || current.origin != refused.origin || current.deviceId != refused.deviceId ||
-                current.deviceSecret != refused.deviceSecret
-            ) {
-                return
-            }
+            if (current.origin != asked.origin || current.pairedPhoneToken() != token) return
             if (runCatching { recordRemoval(current) }.isFailure) return
             endedLocked()
+            sessionGeneration
         }
-        _error.value = if (finishWipes()) PHONE_REMOVED else wipeProblem(KeyringLifecycle.WIPE_UNFINISHED)
+        tellIfStillEnded(endedGen, if (finishWipes()) PHONE_REMOVED else wipeProblem(KeyringLifecycle.WIPE_UNFINISHED))
+    }
+
+    /** Says how the last account ended, unless somebody has signed in since. */
+    private fun tellIfStillEnded(endedGen: Long, message: String) = synchronized(sessionMutationLock) {
+        if (sessionGeneration == endedGen) _error.value = message
     }
 
     private fun endedLocked() {
@@ -542,6 +613,8 @@ class SignInController(
     }
 
     companion object {
+        private const val REMOVAL_CHECK_EVERY_MS = 15 * 60 * 1000L
+        const val SIGN_IN_INTERRUPTED = "This sign-in was interrupted. Try again."
         const val PHONE_REMOVED = "This phone was removed from your account, so its notes were deleted from this phone. Sign in again to use it."
     }
 }

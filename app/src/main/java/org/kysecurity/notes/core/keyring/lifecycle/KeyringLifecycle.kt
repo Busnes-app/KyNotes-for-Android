@@ -614,9 +614,11 @@ class KeyringLifecycle(
                     return
                 }
                 try {
-                    vault.commit(sealed)
-                    refreshCached()
-                    commitSession(e.session)
+                    app.saveSignIn {
+                        vault.commit(sealed)
+                        refreshCached()
+                        commitSession(e.session)
+                    }
                 } catch (x: Exception) {
                     runCatching { app.unpublish() }
                     vault.discard(e.ownerId)
