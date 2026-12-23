@@ -54,6 +54,7 @@ class UnexpectedAnswerTest {
             Answer(503, "{}") to SessionCheckStatus.TRANSIENT_ERROR,
             Answer(200, "{}") to SessionCheckStatus.TRANSIENT_ERROR,
             refusal("device_revoked").copy(type = "text/html") to SessionCheckStatus.TRANSIENT_ERROR,
+            Answer(401, """{"code":"device_revoked","error":"denied"}""") to SessionCheckStatus.TRANSIENT_ERROR,
         )) {
             answers[identity] = second
             asked.clear()
@@ -71,7 +72,6 @@ class UnexpectedAnswerTest {
             Answer(200, html, "text/html") to SessionCheckStatus.TRANSIENT_ERROR,
             Answer(401, html, "text/html") to SessionCheckStatus.TRANSIENT_ERROR,
             Answer(401, "{}") to SessionCheckStatus.TRANSIENT_ERROR,
-            Answer(401, """{"code":"device_revoked","error":"denied"}""") to SessionCheckStatus.TRANSIENT_ERROR,
             refusal("proxy_denied", 403) to SessionCheckStatus.TRANSIENT_ERROR,
             refusal("session_expired") to SessionCheckStatus.EXPIRED,
             refusal("unauthenticated") to SessionCheckStatus.UNAUTHENTICATED,
