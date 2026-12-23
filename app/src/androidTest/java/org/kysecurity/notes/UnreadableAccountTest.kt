@@ -90,11 +90,32 @@ class UnreadableAccountTest {
     }
 
     // Walks the tree: findAccessibilityNodeInfosByText does not search Compose's virtual nodes.
-    private fun find(text: String): AccessibilityNodeInfo? = instrumentation.uiAutomation.rootInActiveWindow?.let { walk(it, text) }
+    // Only what is on screen is in it, so on a small screen this looks through the whole page.
+    private fun find(text: String): AccessibilityNodeInfo? {
+        root()?.let { walk(it) { node -> node.text?.toString() == text } }?.let { return it }
+        while (scroll(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) Unit
+        do {
+            root()?.let { walk(it) { node -> node.text?.toString() == text } }?.let { return it }
+        } while (scroll(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD))
+        return null
+    }
 
-    private fun walk(node: AccessibilityNodeInfo, text: String): AccessibilityNodeInfo? {
-        if (node.text?.toString() == text) return node
-        for (i in 0 until node.childCount) node.getChild(i)?.let { child -> walk(child, text)?.let { return it } }
+    private fun root(): AccessibilityNodeInfo? = instrumentation.uiAutomation.rootInActiveWindow
+
+    /** Scrolls the page once; false at its end. */
+    private fun scroll(action: Int): Boolean {
+        val page = root()?.let { walk(it) { node -> node.isScrollable && node.actionList.any { a -> a.id == action } } }
+        val moved = page?.performAction(action) == true
+        if (moved) {
+            instrumentation.waitForIdleSync()
+            Thread.sleep(300)
+        }
+        return moved
+    }
+
+    private fun walk(node: AccessibilityNodeInfo, matches: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+        if (matches(node)) return node
+        for (i in 0 until node.childCount) node.getChild(i)?.let { child -> walk(child, matches)?.let { return it } }
         return null
     }
 
