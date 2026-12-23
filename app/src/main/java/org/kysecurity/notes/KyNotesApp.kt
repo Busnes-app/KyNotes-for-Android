@@ -16,7 +16,8 @@ import org.kysecurity.notes.core.NotesClient
 import org.kysecurity.notes.core.OwedSignOut
 import org.kysecurity.notes.core.OwedSignOutFile
 import org.kysecurity.notes.core.OwedSignOuts
-import org.kysecurity.notes.core.signOutWentThrough
+import org.kysecurity.notes.core.SignOutTraces
+import org.kysecurity.notes.core.signOutSettler
 import org.kysecurity.notes.core.WipeTarget
 import org.kysecurity.notes.core.WorkspaceCoordinator
 import org.kysecurity.notes.core.keyring.AppLinkPreflightResult
@@ -135,11 +136,8 @@ class KyNotesApp : Application() {
         notesClient = NotesClient(authApi)
         val owedCipher = KeystoreCipher("org.kysecurity.notes.owed_sign_outs.v1")
         val owedFile = OwedSignOutFile(File(noBackupFilesDir, "owed_sign_outs.sealed"), owedCipher::seal, owedCipher::open, ::neverOpens)
-        // As this start finds them: a sign-out cut short is settled by what was there before anything goes on.
         val stored = sessionStore.load()
-        val signedIn = stored?.let { it.origin to it.deviceId }
-        val sessionUnread = stored == null && sessionStore.exists
-        val wipes = wiper.recorded
+        val atStart = signOutTraces(stored)
         owedSignOuts = OwedSignOuts(
             load = owedFile::load,
             save = owedFile::save,
@@ -147,7 +145,7 @@ class KyNotesApp : Application() {
             scope = appScope,
             dispatcher = Dispatchers.IO,
             now = { phoneTime(this) },
-            wentThrough = { signOutWentThrough(it, wipes, signedIn, sessionUnread) },
+            wentThrough = signOutSettler(atStart) { signOutTraces(sessionStore.load()) },
         )
         // Local on purpose: only the lifecycle may reach the subkey vault.
         val vault = KeyringSubkeyStore(
@@ -174,6 +172,12 @@ class KyNotesApp : Application() {
         install(vault, saved?.restorableFor(BuildConfig.IS_STAGING))
         owedSignOuts.retry()
     }
+
+    private fun signOutTraces(session: StoredAccount?) = SignOutTraces(
+        wipes = wiper.recorded,
+        signedIn = session?.let { it.origin to it.deviceId },
+        sessionUnread = session == null && sessionStore.exists,
+    )
 
     private fun owed(account: StoredAccount) =
         OwedSignOut(account.origin, account.pin, account.deviceId, account.deviceSecret)
