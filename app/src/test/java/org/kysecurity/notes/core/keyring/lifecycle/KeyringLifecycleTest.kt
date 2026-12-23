@@ -579,18 +579,51 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun aPauseThatCouldNotBeSavedComesBackOnTheNextStart() = runTest {
+    fun aPauseThatCannotBeSavedNeverOpensAfterARestartInAnOutage() = runTest {
         vault.seed()
+        app.store += "drafts"
+        val saved = Fx.session("tok-0").also { app.persisted = it }
+        val lc = lifecycle(restored = saved)
+        lc.unlock()
+        advanceUntilIdle()
         app.persistError = java.io.IOException("disk full")
+        lc.reject("tok-0", "session_expired")
+        server.check = SessionCheck.TRANSIENT_ERROR
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_REFUSED, (lc.state.value as KeyringUiState.Locked).reason)
+        assertNull("the older session, which knows of no pause, is gone", app.persisted)
+        assertKept()
+
+        val relaunch = lifecycle(restored = app.persisted)
+        relaunch.unlock()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Idle, relaunch.state.value)
+        assertKept()
+
+        // A success that lifts the pause saves the session again.
+        app.persistError = null
+        server.check = SessionCheck.VALID
+        lc.checkAccess()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertFalse(app.persisted!!.paused)
+    }
+
+    @Test
+    fun aPauseThatCanNeitherBeSavedNorDroppedHoldsAndTheNextStartAsksTheServer() = runTest {
+        vault.seed()
+        app.persistError = java.io.IOException("read-only")
+        app.dropError = java.io.IOException("read-only")
         val lc = lifecycle(restored = Fx.session("tok-0"))
         lc.unlock()
         advanceUntilIdle()
         lc.reject("tok-0", "session_expired")
+        server.check = SessionCheck.TRANSIENT_ERROR
+        advanceUntilIdle()
+        lc.unlock()
         advanceUntilIdle()
         assertEquals(KeyringLifecycle.PAUSED_REFUSED, (lc.state.value as KeyringUiState.Locked).reason)
-        assertNull(app.persisted)
 
-        // The saved session still looks healthy. One question to the server settles it.
         server.check = SessionCheck.EXPIRED
         server.checkCalls = 0
         val relaunch = lifecycle(restored = Fx.session("tok-0"))

@@ -228,6 +228,7 @@ internal class FakeApp : HostedAppPort {
     var persisted: HostedSession? = null
     var persistCount = 0
     var persistError: Exception? = null
+    var dropError: Exception? = null
     var clears = 0
     val store = mutableListOf<String>()
     val wipedStores = mutableListOf<String>()
@@ -256,6 +257,12 @@ internal class FakeApp : HostedAppPort {
         persistError?.let { throw it }
         persisted = session
         persistCount++
+    }
+
+    override fun dropSavedSession(session: HostedSession): Boolean {
+        dropError?.let { throw it }
+        persisted = null
+        return true
     }
 
     override fun clearSession(session: HostedSession) {

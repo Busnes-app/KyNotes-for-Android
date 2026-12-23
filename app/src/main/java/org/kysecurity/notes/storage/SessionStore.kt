@@ -139,10 +139,9 @@ class SessionStore internal constructor(
         }
     }
 
+    /** False if the saved session is still there. */
     @Synchronized
-    fun clear() {
-        if (file.exists()) file.delete()
-    }
+    fun clear(): Boolean = deleteWithTemp(file)
 
     /**
      * Deletes the saved session if it is [target]'s, or if no one can ever open it. False if it is

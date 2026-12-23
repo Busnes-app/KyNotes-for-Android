@@ -108,6 +108,9 @@ sealed class VerifyOutcome {
 interface HostedAppPort {
     fun persistSession(session: HostedSession)
 
+    /** Deletes the saved copy of [session] and nothing else. False if it is still there. */
+    fun dropSavedSession(session: HostedSession): Boolean
+
     /** Drops [session] from the running app, if it is still the live one. Its files go in [finishWipes]. */
     fun clearSession(session: HostedSession)
 

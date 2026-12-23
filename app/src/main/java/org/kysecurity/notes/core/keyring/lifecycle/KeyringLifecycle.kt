@@ -832,7 +832,9 @@ class KeyringLifecycle(
         refusedOrder = maxOf(refusedOrder, order)
         val next = s.copy(paused = true)
         session = next
-        save(next)
+        // The older copy doesn't know of the refusal, and a restart in an outage would open it.
+        // Without one the next start needs a sign-in; the notes, drafts and keys stay.
+        if (!save(next) && next.account != null) runCatching { app.dropSavedSession(next) }
         if (!s.paused || !held) hold(PAUSED_REFUSED)
     }
 
@@ -934,10 +936,10 @@ class KeyringLifecycle(
         probing = false
     }
 
-    /** Best effort: a pause holds in memory even if it could not be saved, and the next start asks the server again. */
-    private fun save(s: HostedSession) {
-        if (s.account == null) return // adopted, not signed in: the caller's record stays as it is
-        runCatching { app.persistSession(s) }.onSuccess { storedSuccessMs = s.verifiedAtMs }
+    /** Best effort: a lost success only pauses access sooner. A pause needs more, see [pause]. */
+    private fun save(s: HostedSession): Boolean {
+        if (s.account == null) return false // adopted, not signed in: the caller's record stays as it is
+        return runCatching { app.persistSession(s) }.onSuccess { storedSuccessMs = s.verifiedAtMs }.isSuccess
     }
 
     private fun goReady(restored: Int) {

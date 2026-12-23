@@ -54,13 +54,12 @@ class SignInController(
     private val clearSession: () -> Unit,
     private val saveIdentity: (HeldIdentity) -> Unit = {},
     private val clearIdentity: () -> Unit = {},
-    /** Records and runs the wipe of an ordinary account. Throws if it could not be recorded; false if unfinished. */
-    private val wipeAccount: (StoredAccount) -> Boolean = {
+    /** Durably notes that an ordinary account's data must go; [finishWipes] deletes it. Throws if it could not. */
+    private val recordWipe: (StoredAccount) -> Unit = {
         clearSession()
         clearIdentity()
-        true
     },
-    /** Finishes earlier wipes. A new sign-in waits for it, so it never shares storage with one. */
+    /** Runs every recorded wipe; false while one is unfinished. A new sign-in waits for it, so it never shares storage with one. */
     private val finishWipes: () -> Boolean = { true },
     /** The list of wipes is damaged for good; the error then says how to get out of it. */
     private val wipesUnreadable: () -> Boolean = { false },
@@ -133,7 +132,7 @@ class SignInController(
      * (e.g. production origin on staging), closes it but leaves it on disk; if ordinary, marks it classified.
      */
     fun validateRestoredSession() {
-        val restored = synchronized(sessionMutationLock) { _account.value } ?: return
+        val restored = _account.value ?: return // no lock: this is called on the main thread
         if (restored.authMode == AuthMode.DEMO || restored.hostedKeyring) return
         scope.launch(ioDispatcher) { validation.withLock { validateNow() } }
     }
@@ -427,38 +426,46 @@ class SignInController(
         }
     }
 
+    /**
+     * Ends the session off the main thread: recording and running a wipe syncs files and asks the
+     * Keystore. The account stays published until its wipe is recorded, so nothing is lost if the
+     * app stops before that; one stopped after it goes on at the next start. A second tap finds
+     * the account gone and starts no second wipe, and a sign-in waits for the wipe ([requireWipesFinished]).
+     */
     fun signOut() {
-        val previous: StoredAccount?
-        synchronized(sessionMutationLock) {
-            previous = _account.value
-            sessionGeneration++
+        if (_account.value?.authMode == AuthMode.DEMO) {
+            synchronized(sessionMutationLock) { endedLocked() }
+            return
+        }
+        scope.launch(ioDispatcher) { signOutNow() }
+    }
+
+    private fun signOutNow() {
+        val previous = synchronized(sessionMutationLock) {
+            sessionGeneration++ // a check or pairing under way can't bring the session back
             _awaitingSsoPair.value = false
+            val current = _account.value
+            if (current == null) {
+                hosted?.signOut()
+                return // the error stays: it may be about the sign-out that just ended
+            }
             _error.value = null
             _restoredCheckFailed.value = false
-            val delegateToHosted = previous?.hostedKeyring == true && hosted != null
-            if (delegateToHosted) {
+            if (current.hostedKeyring && hosted != null) {
                 hosted.signOut()
                 return
             }
-            if (previous?.authMode == AuthMode.DEMO) {
-                _account.value = null
-            } else if (previous != null) {
-                val wiped = try {
-                    wipeAccount(previous)
-                } catch (_: Exception) {
-                    _error.value = wipeProblem(KeyringLifecycle.SIGN_OUT_FAILED)
-                    return
-                }
-                if (!wiped) _error.value = wipeProblem(KeyringLifecycle.WIPE_UNFINISHED)
-                _account.value = null
-            } else {
-                hosted?.signOut()
+            try {
+                recordWipe(current)
+            } catch (_: Exception) {
+                _error.value = wipeProblem(KeyringLifecycle.SIGN_OUT_FAILED)
+                return
             }
+            endedLocked()
+            current
         }
-        if (previous?.authMode == AuthMode.DEMO) {
-            return
-        }
-        if (previous != null && previous.authMode == AuthMode.SESSION && previous.sessionCookie.isNotEmpty()) {
+        if (!finishWipes()) _error.value = wipeProblem(KeyringLifecycle.WIPE_UNFINISHED)
+        if (previous.authMode == AuthMode.SESSION && previous.sessionCookie.isNotEmpty()) {
             scope.launch(ioDispatcher) {
                 runCatching {
                     authApi.logout(
@@ -470,5 +477,13 @@ class SignInController(
                 }
             }
         }
+    }
+
+    private fun endedLocked() {
+        sessionGeneration++
+        _awaitingSsoPair.value = false
+        _error.value = null
+        _restoredCheckFailed.value = false
+        _account.value = null
     }
 }

@@ -210,10 +210,9 @@ class KyNotesApp : Application() {
             },
             saveIdentity = { identityVault.save(it) },
             clearIdentity = { identityVault.clear() },
-            wipeAccount = { account ->
+            recordWipe = { account ->
                 recordWipe(account)
                 ordinary.clear()
-                wiper.finish { false }
             },
             // Only the lifecycle may delete the cached subkey: if that is what is left, ask it to.
             finishWipes = { wiper.finish { false }.also { if (!it) keyring.checkAccess() } },
@@ -272,6 +271,10 @@ class KyNotesApp : Application() {
 
         private fun accountOf(session: HostedSession): StoredAccount? = signInController.account.value
             ?.takeIf { it.hostedKeyring && it.toHostedSession().identity == session.identity }
+
+        // The saved session is this one: only the lifecycle writes hosted sessions, and it is published.
+        override fun dropSavedSession(session: HostedSession): Boolean =
+            accountOf(session) != null && sessionStore.clear()
 
         override fun clearSession(session: HostedSession) {
             clearStagedHostedIdentity()
