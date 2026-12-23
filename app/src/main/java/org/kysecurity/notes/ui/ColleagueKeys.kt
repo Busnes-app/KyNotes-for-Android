@@ -67,7 +67,9 @@ class LiveColleagueKeys(
             loadIdentity()?.use { held ->
                 val trust = trustStore.load(account.origin, account.userId)
                 NotesSyncEngine(notesClient, held.userId, held.deviceId, held.orgId, held.keyPair, trust).use { engine ->
-                    block(engine).also { trustStore.save(account.origin, account.userId, engine.trust) }
+                    block(engine).also {
+                        coordinator.writeIfCurrent(epoch) { trustStore.save(account.origin, account.userId, engine.trust) }
+                    }
                 }
             }
         }

@@ -61,4 +61,35 @@ class AccountWiperTest {
         assertFalse(wiper.finish { true })
         assertTrue(wiper.covers("https://a.example.test", "usr-a", "dev-a"))
     }
+
+    @Test
+    fun onlyADamagedListCountsAsUnreadable() {
+        val wiper = AccountWiper(journal) { true }
+        assertFalse(wiper.unreadable)
+        journal.mkdir()
+        assertFalse("a read error may pass", wiper.unreadable)
+        journal.delete()
+        journal.writeText("not json")
+        assertTrue(wiper.unreadable)
+    }
+
+    @Test
+    fun aDirectorySyncErrorMeansNotRecordedAndTheWipeNeverRunsLater() {
+        AccountWiper(journal) { true }.record(ordinary)
+        val failing = AccountWiper(journal, syncDir = { throw IOException("Input/output error") }) { true }
+        assertThrows(IOException::class.java) { failing.record(hosted) }
+
+        val erased = mutableListOf<WipeTarget>()
+        assertTrue(AccountWiper(journal) { erased += it; true }.finish { true })
+        assertEquals("only the wipe that was recorded", listOf(ordinary), erased)
+    }
+
+    @Test
+    fun aFileSystemWithoutDirectorySyncStillRecords() {
+        for (message in listOf("Invalid argument", "Operation not supported")) {
+            val wiper = AccountWiper(journal, syncDir = { throw IOException(message) }) { true }
+            wiper.record(hosted)
+            assertTrue(wiper.covers(hosted.origin, hosted.userId, hosted.deviceId))
+        }
+    }
 }

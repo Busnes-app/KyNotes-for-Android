@@ -62,6 +62,8 @@ class SignInController(
     },
     /** Finishes earlier wipes. A new sign-in waits for it, so it never shares storage with one. */
     private val finishWipes: () -> Boolean = { true },
+    /** The list of wipes is damaged for good; the error then says how to get out of it. */
+    private val wipesUnreadable: () -> Boolean = { false },
     private val hosted: HostedSessionOwner? = null,
     private val isHostedKeyringOrigin: (String) -> Boolean = { false },
     private val isAppLinkVerified: (String) -> Boolean = { false },
@@ -352,7 +354,9 @@ class SignInController(
         }
     }
 
-    private fun requireWipesFinished() = check(finishWipes()) { KeyringLifecycle.WIPE_UNFINISHED }
+    private fun requireWipesFinished() = check(finishWipes()) { wipeProblem(KeyringLifecycle.WIPE_UNFINISHED) }
+
+    private fun wipeProblem(otherwise: String) = if (wipesUnreadable()) KeyringLifecycle.WIPES_UNREADABLE else otherwise
 
     private fun completeDevicePairing(pairUri: PairUri) {
         requireWipesFinished()
@@ -442,10 +446,10 @@ class SignInController(
                 val wiped = try {
                     wipeAccount(previous)
                 } catch (_: Exception) {
-                    _error.value = KeyringLifecycle.SIGN_OUT_FAILED
+                    _error.value = wipeProblem(KeyringLifecycle.SIGN_OUT_FAILED)
                     return
                 }
-                if (!wiped) _error.value = KeyringLifecycle.WIPE_UNFINISHED
+                if (!wiped) _error.value = wipeProblem(KeyringLifecycle.WIPE_UNFINISHED)
                 _account.value = null
             } else {
                 hosted?.signOut()

@@ -232,6 +232,7 @@ internal class FakeApp : HostedAppPort {
     val wipedStores = mutableListOf<String>()
     var recordError: Exception? = null
     var storesStuck = false
+    var listUnreadable = false
     val recordedWipes = mutableListOf<HostedSession>()
     var published: HostedSession? = null
     var publishCount = 0
@@ -303,6 +304,7 @@ internal class FakeApp : HostedAppPort {
     }
 
     override fun finishWipes(eraseSubkey: () -> Boolean): Boolean {
+        if (listUnreadable) return false
         if (recordedWipes.isEmpty()) return true
         if (!eraseSubkey() || storesStuck) return false
         recordedWipes.forEach { wipedStores += it.profile.id }
@@ -311,4 +313,6 @@ internal class FakeApp : HostedAppPort {
         store.clear()
         return true
     }
+
+    override fun wipesUnreadable() = listUnreadable
 }

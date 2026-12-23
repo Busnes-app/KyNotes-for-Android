@@ -66,7 +66,7 @@ class KeyringMigrationTest {
         val d = StandardTestDispatcher(testScheduler)
         val scope = CoroutineScope(d + SupervisorJob())
         val restored = saved(KeyringOriginPolicy.PROD_NOTES_ORIGIN).migratedToKeyring(false).toHostedSession()
-        val server = FakeServer().apply { check = SessionCheck.REVOKED }
+        val server = FakeServer()
         val lc = KeyringLifecycle(server, vault, app, restored, scope, d, d, callbackHosts = setOf("notes.krotri.app"))
         lc.start()
         lc.unlock()
@@ -74,6 +74,7 @@ class KeyringMigrationTest {
         assertTrue("no cached subkey or scope: locked until a keyring sign-in", lc.state.value is KeyringUiState.Locked)
         assertEquals(0, app.publishCount)
 
+        server.check = SessionCheck.REVOKED
         lc.onRejection(
             KeyringOriginPolicy.PROD_NOTES_ORIGIN,
             DeviceCredentialToken.encode("dev-old", "sec-old"),

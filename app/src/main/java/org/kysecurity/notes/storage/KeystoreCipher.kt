@@ -10,6 +10,9 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+/** The Keystore answered, and it holds no such key: what it sealed can never be opened again. */
+class KeystoreKeyMissingException : IllegalStateException("Keystore key missing")
+
 /**
  * Seals small secrets under a hardware-backed AES-256-GCM key in the Android Keystore.
  * Requests StrongBox when available and falls back to the platform TEE otherwise.
@@ -58,7 +61,7 @@ class KeystoreCipher(
         require(ivLen == IV_BYTES && sealed.size > 1 + ivLen + TAG_BYTES) { "Invalid IV length" }
         val iv = sealed.copyOfRange(1, 1 + ivLen)
         val ciphertext = sealed.copyOfRange(1 + ivLen, sealed.size)
-        val key = existingKey() ?: error("Keystore key missing")
+        val key = existingKey() ?: throw KeystoreKeyMissingException()
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, iv))
         return cipher to ciphertext

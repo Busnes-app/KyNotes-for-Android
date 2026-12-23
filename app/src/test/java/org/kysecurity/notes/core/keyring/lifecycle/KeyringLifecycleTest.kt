@@ -163,7 +163,6 @@ class KeyringLifecycleTest {
 
     @Test
     fun revocationDuringVerificationLeavesNothingPersisted() = runTest {
-        server.check = SessionCheck.REVOKED
         vault.seed()
         app.store += "old-state"
         app.verifyGate = CompletableDeferred()
@@ -172,6 +171,7 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
         assertEquals(listOf("old-state", "opened:notes-u1"), app.store)
 
+        server.check = SessionCheck.REVOKED
         lc.reject("tok-0", "device_revoked")
         advanceUntilIdle()
         assertEquals(listOf("notes-u1"), app.wipedStores)
@@ -189,13 +189,13 @@ class KeyringLifecycleTest {
 
     @Test
     fun revocationDuringSaveDiscardsTheSaveAndCommitsNothing() = runTest {
-        server.check = SessionCheck.REVOKED
         vault.seed()
         val gate = CompletableDeferred<Unit>().also { vault.sealGates += it }
         val lc = lifecycle(restored = Fx.session("tok-0"))
         signIn(lc)
         assertEquals(KeyringUiState.Unlocking, lc.state.value)
 
+        server.check = SessionCheck.REVOKED
         lc.reject("tok-0", "device_revoked")
         advanceUntilIdle()
         gate.complete(Unit)
@@ -449,6 +449,7 @@ class KeyringLifecycleTest {
         lc.unlock()
         advanceUntilIdle()
         val unpublished = app.unpublishCount
+        server.checkCalls = 0
         repeat(3) {
             lc.reject("tok-0", "unauthenticated")
             advanceUntilIdle()
@@ -490,6 +491,7 @@ class KeyringLifecycleTest {
         val lc = lifecycle(restored = Fx.session("tok-0"))
         lc.unlock()
         advanceUntilIdle()
+        server.checkCalls = 0 // the start asked already
         nowMs += KeyringLifecycle.ACCESS_GRACE_MS - 1
         lc.checkAccess()
         advanceUntilIdle()
@@ -515,9 +517,53 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun sessionSavedBeforeSuccessTimesStartsItsGracePeriodOnceNotOnEveryStart() = runTest {
-        lifecycle(restored = Fx.session("tok-0").copy(verifiedAtMs = 0L))
-        assertEquals(nowMs, app.persisted!!.verifiedAtMs)
+    fun aSessionWithoutARecordedSuccessStaysLockedUntilTheServerAccepts() = runTest {
+        vault.seed()
+        val lc = lifecycle(restored = Fx.session("tok-0").copy(verifiedAtMs = 0L))
+        lc.unlock()
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_OUTAGE, (lc.state.value as KeyringUiState.Locked).reason)
+        assertNull("no success is made up", app.persisted)
+
+        server.check = SessionCheck.VALID
+        val relaunch = lifecycle(restored = Fx.session("tok-0").copy(verifiedAtMs = 0L))
+        relaunch.unlock()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), relaunch.state.value)
+        assertEquals("the 24 hours start with a real success", nowMs, app.persisted!!.verifiedAtMs)
+    }
+
+    @Test
+    fun aPauseThatCouldNotBeSavedComesBackOnTheNextStart() = runTest {
+        vault.seed()
+        app.persistError = java.io.IOException("disk full")
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        lc.reject("tok-0", "session_expired")
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_REFUSED, (lc.state.value as KeyringUiState.Locked).reason)
+        assertNull(app.persisted)
+
+        // The saved session still looks healthy. One question to the server settles it.
+        server.check = SessionCheck.EXPIRED
+        server.checkCalls = 0
+        val relaunch = lifecycle(restored = Fx.session("tok-0"))
+        assertEquals(1, server.checkCalls)
+        relaunch.unlock()
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_REFUSED, (relaunch.state.value as KeyringUiState.Locked).reason)
+    }
+
+    @Test
+    fun aDamagedWipeListTellsTheUserHowToGetOut() = runTest {
+        app.listUnreadable = true
+        val lc = lifecycle()
+        assertEquals(KeyringLifecycle.WIPES_UNREADABLE, (lc.state.value as KeyringUiState.Locked).reason)
+        assertTrue(lc.beginSignIn(request()))
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.WIPES_UNREADABLE, (lc.state.value as KeyringUiState.Locked).reason)
+        assertEquals(0, server.startCount)
     }
 
     @Test

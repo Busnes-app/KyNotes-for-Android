@@ -392,6 +392,7 @@ class SignInControllerTest {
         saved: AtomicReference<StoredAccount?>,
         wipeAccount: (StoredAccount) -> Boolean,
         finishWipes: () -> Boolean = { true },
+        wipesUnreadable: Boolean = false,
     ) = SignInController(
         authApi = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true),
         loadSession = { saved.get() },
@@ -399,6 +400,7 @@ class SignInControllerTest {
         clearSession = { saved.set(null) },
         wipeAccount = wipeAccount,
         finishWipes = finishWipes,
+        wipesUnreadable = { wipesUnreadable },
         advertisesKeyring = { _, _ -> ServerMode.UNKNOWN },
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     )
@@ -433,5 +435,24 @@ class SignInControllerTest {
         while (controller.busy.value && System.currentTimeMillis() < deadline) Thread.sleep(10)
         assertEquals(KeyringLifecycle.WIPE_UNFINISHED, controller.error.value)
         assertNull(saved.get())
+    }
+
+    @Test
+    fun aDamagedWipeListIsExplainedAtSignOutAndSignIn() {
+        val saved = AtomicReference<StoredAccount?>(ordinaryAccount)
+        val controller = ordinaryController(
+            saved,
+            wipeAccount = { throw java.io.IOException("damaged") },
+            finishWipes = { false },
+            wipesUnreadable = true,
+        )
+        controller.signOut()
+        assertEquals(KeyringLifecycle.WIPES_UNREADABLE, controller.error.value)
+        assertEquals("nothing was deleted", ordinaryAccount, saved.get())
+
+        controller.signInWithPassword("https://notes.selfhosted.test", "alice", "pw".toCharArray())
+        val deadline = System.currentTimeMillis() + 3000
+        while (controller.busy.value && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        assertEquals(KeyringLifecycle.WIPES_UNREADABLE, controller.error.value)
     }
 }

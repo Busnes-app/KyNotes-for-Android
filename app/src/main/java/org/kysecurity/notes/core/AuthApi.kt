@@ -144,7 +144,12 @@ class ApiException(
     val status: Int,
     val code: String?,
     override val message: String,
-) : IOException(message)
+    /** False when something in between answered, such as a proxy's 404 page. [status] is still what it said. */
+    val fromServer: Boolean = true,
+) : IOException(message) {
+    /** The status to act on: an answer that is not the server's own is an outage, so it never drops or moves an edit. */
+    val verdict: Int get() = if (fromServer) status else 502
+}
 
 /**
  * Pure-JVM HTTP client for KyNotes-server authentication, native keyring handoff, and device pairing endpoints.
@@ -469,9 +474,11 @@ class AuthApi(
             headers = deviceAuthHeaders(deviceId, deviceSecret),
             pin = pin,
         )
-        if (res.status == 404) return null
+        if (res.status == 404 && isServersOwn(res)) return null
         if (res.status !in 200..299) throw toApiException(res)
-        return parseIdentityRecord(parseJson(res.body))
+        val record = parseIdentityRecord(parseJson(res.body))
+        if (record.publicKeyBase64.isNotBlank() && record.wrapAlg.isNotBlank()) res.accept()
+        return record
     }
 
     /**
@@ -610,7 +617,7 @@ class AuthApi(
             headers = mapOf("Cookie" to "kynotes_session=$sessionCookie"),
             pin = pin,
         )
-        if (res.status == 404) return null
+        if (res.status == 404 && isServersOwn(res)) return null
         if (res.status !in 200..299) throw toApiException(res)
         return parseIdentityRecord(parseJson(res.body))
     }
@@ -756,6 +763,8 @@ class AuthApi(
         val bodyBytes: ByteArray,
         val headers: Map<String, String>,
         val cookies: Map<String, String>,
+        /** Reports this answer as a success of the session. Call it only once the endpoint has checked the answer. */
+        val accept: () -> Unit = {},
     )
 
     private val clients = ConcurrentHashMap<String, OkHttpClient>()
@@ -802,14 +811,14 @@ class AuthApi(
             }
             val cookies = parseSetCookieValues(response.headers.values("Set-Cookie"))
             val bodyStr = String(bytes, StandardCharsets.UTF_8)
-            val accepted = response.code in 200..299 && isJson(flatHeaders) && bodyStr.trimStart().firstOrNull() in JSON_STARTS
-            if (notify && (accepted || response.code == 401 || response.code == 403)) {
+            var accept: () -> Unit = {}
+            if (notify) {
                 val devId = headers.entries.firstOrNull { it.key.equals(HEADER_DEVICE_ID, ignoreCase = true) }?.value.orEmpty()
                 val devSecret = headers.entries.firstOrNull { it.key.equals(HEADER_DEVICE_SECRET, ignoreCase = true) }?.value.orEmpty()
                 val credToken = DeviceCredentialToken.encode(devId, devSecret)
-                if (credToken.isNotEmpty() && accepted) {
-                    onAuthenticatedSuccess?.invoke(origin, credToken, order)
-                } else if (credToken.isNotEmpty()) {
+                if (credToken.isNotEmpty() && response.code in 200..299 && isJson(flatHeaders)) {
+                    accept = { onAuthenticatedSuccess?.invoke(origin, credToken, order) }
+                } else if (credToken.isNotEmpty() && (response.code == 401 || response.code == 403)) {
                     notifyAuthenticatedRejection(
                         origin = origin,
                         credentialToken = credToken,
@@ -825,6 +834,7 @@ class AuthApi(
                 bodyBytes = bytes,
                 headers = flatHeaders,
                 cookies = cookies,
+                accept = accept,
             )
         }
     }
@@ -892,11 +902,13 @@ class AuthApi(
     private fun isJson(headers: Map<String, String>): Boolean =
         headers["content-type"].orEmpty().substringBefore(';').trim().equals("application/json", ignoreCase = true)
 
-    /** The error code of the server's own JSON answer; null for anything else. */
+    /** Whether an error answer was written by the server itself: JSON with an `error`. */
+    internal fun isServersOwn(res: RawResponse): Boolean =
+        isJson(res.headers) && runCatching { JSONObject(res.body).has("error") }.getOrDefault(false)
+
+    /** The `error.code` of the server's own JSON answer; null for anything else, a top-level `code` included. */
     private fun serverErrorCode(headers: Map<String, String>, body: String): String? = if (!isJson(headers)) null else try {
-        val root = JSONObject(body)
-        val nested = root.optJSONObject("error")?.optString("code", "")?.ifBlank { null }
-        nested ?: root.optString("code", "").ifBlank { null }
+        JSONObject(body).optJSONObject("error")?.optString("code", "")?.ifBlank { null }
     } catch (_: JSONException) {
         null
     }
@@ -914,7 +926,7 @@ class AuthApi(
             ?: root?.optString("message", "")?.ifBlank { null }
             ?: root?.optString("error", "")?.takeIf { nested == null && it.isNotBlank() }
             ?: "Server returned HTTP ${res.status}"
-        return ApiException(status = res.status, code = code, message = message)
+        return ApiException(status = res.status, code = code, message = message, fromServer = isServersOwn(res))
     }
 
     private fun parseSetCookieValues(values: List<String>): Map<String, String> {
@@ -937,7 +949,6 @@ class AuthApi(
         const val HEADER_DEVICE_ID = "X-Kynotes-Device-Id"
         const val HEADER_DEVICE_SECRET = "X-Kynotes-Device-Secret"
         private const val PENDING_PATH = "/api/v1/sync/pending"
-        private val JSON_STARTS = setOf('{', '[')
         private const val MAX_RESPONSE_BYTES = 1024 * 1024
     }
 }

@@ -2,23 +2,17 @@ package org.kysecurity.notes
 
 import android.app.Application
 import androidx.activity.ComponentActivity
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.kysecurity.notes.core.AccountWiper
 import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.AuthenticatedRejection
-import org.kysecurity.notes.core.DraftKey
+import org.kysecurity.notes.core.DemoNotes
+import org.kysecurity.notes.core.DraftStore
 import org.kysecurity.notes.core.IdentityKeyPair
 import org.kysecurity.notes.core.NotesClient
-import org.kysecurity.notes.core.PageDraft
-import org.kysecurity.notes.core.PageDrafts
 import org.kysecurity.notes.core.WipeTarget
 import org.kysecurity.notes.core.WorkspaceCoordinator
 import org.kysecurity.notes.core.keyring.AppLinkPreflightResult
@@ -55,11 +49,6 @@ import org.kysecurity.notes.storage.StoredAccount
 import org.kysecurity.notes.storage.TrustStore
 import java.io.File
 import java.lang.ref.WeakReference
-
-data class ScopedDrafts(
-    val scope: Pair<String, String>? = null,
-    val drafts: Map<DraftKey, PageDraft> = emptyMap(),
-)
 
 /** Published in-memory hosted PQ identity; zeroed automatically when [PublishedEngine] unpublishes. */
 class HostedIdentity(
@@ -115,10 +104,8 @@ class KyNotesApp : Application() {
     private val ordinary = GatedEngineCache<Unit> {}
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val _scopedDrafts = MutableStateFlow(ScopedDrafts())
-    val scopedDrafts: StateFlow<ScopedDrafts> = _scopedDrafts.asStateFlow()
-    private val _draftPersistenceError = MutableStateFlow<String?>(null)
-    val draftPersistenceError: StateFlow<String?> = _draftPersistenceError.asStateFlow()
+    lateinit var drafts: DraftStore
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -129,7 +116,8 @@ class KyNotesApp : Application() {
         trustStore = TrustStore(this)
         preferencesStore = PreferencesStore(this)
         workspaceCoordinator = WorkspaceCoordinator()
-        wiper = AccountWiper(File(noBackupFilesDir, "pending_wipes.json"), ::erase)
+        drafts = DraftStore(workspaceCoordinator, noteCache::saveDrafts) { block -> appScope.launch { block() } }
+        wiper = AccountWiper(File(noBackupFilesDir, "pending_wipes.json"), erase = ::erase)
         authApi = DeviceTls.authApi()
         notesClient = NotesClient(authApi)
         // Local on purpose: only the lifecycle may reach the subkey vault.
@@ -158,9 +146,8 @@ class KyNotesApp : Application() {
 
     /** Deletes everything stored for one account and nothing of any other. False if something is left. */
     private fun erase(target: WipeTarget): Boolean {
-        workspaceCoordinator.invalidateForWipe()
-        _scopedDrafts.update { if (it.scope == target.origin to target.userId) ScopedDrafts() else it }
-        _draftPersistenceError.value = null
+        workspaceCoordinator.invalidateForWipe(target.origin to target.userId)
+        drafts.forget(target.origin, target.userId)
         return listOf(
             sessionStore.clearFor(target),
             noteCache.clear(target.origin, target.userId),
@@ -226,6 +213,7 @@ class KyNotesApp : Application() {
             },
             // Only the lifecycle may delete the cached subkey: if that is what is left, ask it to.
             finishWipes = { wiper.finish { false }.also { if (!it) keyring.checkAccess() } },
+            wipesUnreadable = { wiper.unreadable },
             hosted = keyringOwner,
             isHostedKeyringOrigin = { origin ->
                 KeyringOriginPolicy.isPinnedHostedOrigin(origin, BuildConfig.IS_STAGING)
@@ -325,6 +313,8 @@ class KyNotesApp : Application() {
         override fun recordWipe(session: HostedSession) = recordWipe(accountOf(session) ?: session.toStoredAccount())
 
         override fun finishWipes(eraseSubkey: () -> Boolean): Boolean = wiper.finish(eraseSubkey)
+
+        override fun wipesUnreadable(): Boolean = wiper.unreadable
     }
 
     private fun setStagedHostedIdentity(next: Pair<SessionIdentity, HeldIdentity>) {
@@ -440,87 +430,5 @@ class KyNotesApp : Application() {
         return true
     }
 
-    fun restorePersistedDrafts(origin: String, userId: String, persisted: Map<DraftKey, PageDraft>) {
-        if (persisted.isEmpty()) return
-        val scope = origin to userId
-        _scopedDrafts.update { current ->
-            val inMemory = if (current.scope == scope) current.drafts else emptyMap()
-            ScopedDrafts(scope, PageDrafts.mergePreservingExisting(inMemory, persisted))
-        }
-    }
-
-    fun updateDraft(origin: String, userId: String, epoch: Long, key: DraftKey, draft: PageDraft) {
-        val scope = origin to userId
-        _scopedDrafts.update { current ->
-            val base = if (current.scope == scope) current.drafts else emptyMap()
-            ScopedDrafts(scope, base + (key to draft))
-        }
-        persistDraftsAsync(origin, userId, epoch)
-    }
-
-    fun afterDraftSaved(
-        origin: String,
-        userId: String,
-        epoch: Long,
-        key: DraftKey,
-        submitted: PageDraft?,
-        savedVersion: Long?,
-    ) {
-        val scope = origin to userId
-        _scopedDrafts.update { current ->
-            if (current.scope != scope) current
-            else ScopedDrafts(scope, PageDrafts.afterSave(current.drafts, key, submitted, savedVersion))
-        }
-        persistDraftsAsync(origin, userId, epoch)
-    }
-
-    fun afterDraftDeleted(origin: String, userId: String, epoch: Long, key: DraftKey) {
-        val scope = origin to userId
-        _scopedDrafts.update { current ->
-            if (current.scope != scope) current
-            else ScopedDrafts(scope, PageDrafts.afterDelete(current.drafts, key))
-        }
-        persistDraftsAsync(origin, userId, epoch)
-    }
-
-    fun afterDraftsFlushed(
-        origin: String,
-        userId: String,
-        epoch: Long,
-        flushedVersions: Map<DraftKey, Long>,
-    ) {
-        if (flushedVersions.isEmpty()) return
-        val scope = origin to userId
-        _scopedDrafts.update { current ->
-            if (current.scope != scope) current
-            else ScopedDrafts(scope, PageDrafts.afterFlushed(current.drafts, flushedVersions))
-        }
-        persistDraftsAsync(origin, userId, epoch)
-    }
-
-    fun clearDraftsOnSignOut() {
-        _scopedDrafts.value = ScopedDrafts()
-        _draftPersistenceError.value = null
-    }
-
-    private fun persistDraftsAsync(origin: String, userId: String, epoch: Long) {
-        if (origin == org.kysecurity.notes.core.DemoNotes.DEMO_ORIGIN) return
-        val scope = origin to userId
-        appScope.launch {
-            try {
-                workspaceCoordinator.writeDrafts(epoch) {
-                    // Another account's drafts are in memory now: leave this one's file as it is.
-                    val snapshot = _scopedDrafts.value.takeIf { it.scope == scope } ?: return@writeDrafts
-                    noteCache.saveDrafts(origin, userId, snapshot.drafts)
-                    _draftPersistenceError.value = null
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                if (workspaceCoordinator.isCurrent(epoch)) {
-                    _draftPersistenceError.value = "Draft kept in memory; could not save locally"
-                }
-            }
-        }
-    }
+    fun clearDemoDrafts() = drafts.forget(DemoNotes.DEMO_ORIGIN, "")
 }

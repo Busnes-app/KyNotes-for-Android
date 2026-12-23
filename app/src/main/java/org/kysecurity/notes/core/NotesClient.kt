@@ -147,7 +147,14 @@ class NotesClient(private val authApi: AuthApi) {
         )
         requireOk(res)
         val arr = parseArray(res.body)
-        return (0 until arr.length()).map { parseContainer(arr.getJSONObject(it)) }
+        val containers = (0 until arr.length()).map { i ->
+            parseContainer(
+                arr.optJSONObject(i)?.takeIf { it.optString("id", "").isNotBlank() }
+                    ?: throw ApiException(502, "invalid_response", "Server returned an invalid notebook list"),
+            )
+        }
+        res.accept()
+        return containers
     }
 
     fun createContainer(creds: SessionCredentials, kind: String = "workbook"): RemoteContainer {
@@ -228,7 +235,7 @@ class NotesClient(private val authApi: AuthApi) {
             headers = creds.authHeaders(includeCsrf = false),
             pin = creds.pin,
         )
-        if (res.status == 404) return null
+        if (res.status == 404 && authApi.isServersOwn(res)) return null
         requireOk(res)
         val json = parseObject(res.body)
         return ServerIdentityRecord(
@@ -345,6 +352,7 @@ class NotesClient(private val authApi: AuthApi) {
                 deleted = obj.optBoolean("deleted", false),
             )
         }
+        res.accept()
         return RemoteChangesPage(
             changes = changes,
             nextCursor = json.optString("nextCursor", since),
@@ -424,6 +432,7 @@ class NotesClient(private val authApi: AuthApi) {
         // Without the new version nothing shows the edit was stored: keep it queued and retry.
         val version = json.optLong("version", 0L)
         if (version <= 0L) throw ApiException(502, "invalid_response", "Server did not confirm the save")
+        res.accept()
         return SaveObjectResult.Saved(
             version = version,
             commitReceipt = json.optString("commitReceipt", ""),
@@ -438,7 +447,7 @@ class NotesClient(private val authApi: AuthApi) {
             headers = creds.authHeaders(includeCsrf = true),
             pin = creds.pin,
         )
-        if (res.status == 404) return
+        if (res.status == 404 && authApi.isServersOwn(res)) return
         requireOk(res)
     }
 
@@ -748,12 +757,10 @@ class NotesClient(private val authApi: AuthApi) {
 
     private fun requireOk(res: AuthApi.RawResponse) {
         if (res.status in 200..299) return
-        val body = runCatching { JSONObject(res.body) }.getOrNull()
-        // Not the server's own answer, such as a proxy's 404 page: treat it as an outage.
-        if (body?.has("error") != true && res.status in 400..499 && res.status != 429) {
-            throw ApiException(502, "unreadable_answer", "Server returned HTTP ${res.status}")
+        if (!authApi.isServersOwn(res)) {
+            throw ApiException(res.status, null, "Server returned HTTP ${res.status}", fromServer = false)
         }
-        val err = body?.optJSONObject("error")
+        val err = JSONObject(res.body).optJSONObject("error")
         val code = err?.optString("code", "")?.ifBlank { null }
         val message = err?.optString("message", "")?.ifBlank { null } ?: "Server returned HTTP ${res.status}"
         throw ApiException(res.status, code, message)

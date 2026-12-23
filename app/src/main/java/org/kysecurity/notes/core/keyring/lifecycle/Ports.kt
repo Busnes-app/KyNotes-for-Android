@@ -44,7 +44,7 @@ data class HostedSession(
     val keyringState: String = "",
     /** The server refused this session: locked, with everything kept, until a newer success. */
     val paused: Boolean = false,
-    /** When the server last accepted this session, by this device's clock; 0 if never recorded. */
+    /** When the server last accepted this session, by this device's clock; 0 if never, which keeps it locked. */
     val verifiedAtMs: Long = 0L,
 ) {
     val identity: SessionIdentity get() = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token)
@@ -138,6 +138,9 @@ interface HostedAppPort {
      * [eraseSubkey] deletes the cached subkey. Returns false while any is unfinished.
      */
     fun finishWipes(eraseSubkey: () -> Boolean): Boolean
+
+    /** The list of noted wipes is damaged for good, so [finishWipes] can never succeed. */
+    fun wipesUnreadable(): Boolean = false
 }
 
 sealed class SubkeyLoadStart {

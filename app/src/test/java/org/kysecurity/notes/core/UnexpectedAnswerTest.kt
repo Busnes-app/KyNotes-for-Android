@@ -71,6 +71,7 @@ class UnexpectedAnswerTest {
             Answer(200, html, "text/html") to SessionCheckStatus.TRANSIENT_ERROR,
             Answer(401, html, "text/html") to SessionCheckStatus.TRANSIENT_ERROR,
             Answer(401, "{}") to SessionCheckStatus.TRANSIENT_ERROR,
+            Answer(401, """{"code":"device_revoked","error":"denied"}""") to SessionCheckStatus.TRANSIENT_ERROR,
             refusal("proxy_denied", 403) to SessionCheckStatus.TRANSIENT_ERROR,
             refusal("session_expired") to SessionCheckStatus.EXPIRED,
             refusal("unauthenticated") to SessionCheckStatus.UNAUTHENTICATED,
@@ -113,11 +114,46 @@ class UnexpectedAnswerTest {
     }
 
     @Test
-    fun aProxys404IsAnOutageButTheServersIsNot() {
-        answers["/api/v1/objects/$objectId"] = Answer(404, html, "text/html")
-        assertEquals(502, assertThrows(ApiException::class.java) { client.readObject(creds, objectId) }.status)
-        answers["/api/v1/objects/$objectId"] = refusal("not_found", 404)
-        assertEquals(404, assertThrows(ApiException::class.java) { client.readObject(creds, objectId) }.status)
-        assertTrue(asked.isNotEmpty())
+    fun aSuccessCountsOnlyOnceTheEndpointAcceptedTheAnswer() {
+        var successes = 0
+        api.onAuthenticatedSuccess = { _, _, _ -> successes++ }
+        val containers = "/api/v1/containers"
+        val changes = "/api/v1/containers/c1/changes"
+        val item = "/api/v1/objects/$objectId"
+        fun counts(path: String, body: String, call: () -> Unit): Int {
+            answers[path] = Answer(200, body)
+            successes = 0
+            runCatching(call)
+            return successes
+        }
+        assertEquals(0, counts(containers, "{}") { client.listContainers(creds) })
+        assertEquals(0, counts(containers, "[{}]") { client.listContainers(creds) })
+        assertEquals(0, counts(containers, "[1]") { client.listContainers(creds) })
+        assertEquals(1, counts(containers, """[{"id":"c1"}]""") { client.listContainers(creds) })
+        assertEquals(0, counts(changes, "{}") { client.listChanges(creds, "c1") })
+        assertEquals(1, counts(changes, """{"changes":[],"nextCursor":"0","hasMore":false}""") { client.listChanges(creds, "c1") })
+        val save = { client.saveObject(creds, objectId, byteArrayOf(1), 3L, 1L, "idem"); Unit }
+        assertEquals(0, counts(item, "{}", save))
+        assertEquals(1, counts(item, """{"version":4}""", save))
+        val me = { api.myIdentityByDevice(origin, "dev-1", "sec-1"); Unit }
+        assertEquals(0, counts(identity, "{}", me))
+        assertEquals(1, counts(identity, """{"publicKey":"AAAA","wrapAlg":"keyring/1"}""", me))
+    }
+
+    @Test
+    fun aProxysErrorKeepsItsStatusButIsActedOnAsAnOutage() {
+        val path = "/api/v1/objects/$objectId"
+        for (status in listOf(400, 403, 404, 409, 413)) {
+            answers[path] = Answer(status, html, "text/html")
+            val e = assertThrows(ApiException::class.java) { client.readObject(creds, objectId) }
+            assertEquals(status, e.status)
+            assertTrue("$status" in e.message)
+            assertEquals(502, e.verdict)
+        }
+        answers[path] = refusal("not_found", 404)
+        assertEquals(404, assertThrows(ApiException::class.java) { client.readObject(creds, objectId) }.verdict)
+        client.deleteObject(creds, objectId)
+        answers[path] = Answer(404, html, "text/html")
+        assertThrows("a proxy's 404 is no proof that the page is gone", ApiException::class.java) { client.deleteObject(creds, objectId) }
     }
 }

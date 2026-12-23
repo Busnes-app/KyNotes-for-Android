@@ -11,6 +11,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.kysecurity.notes.core.DraftKey
+import org.kysecurity.notes.core.DraftStore
 import org.kysecurity.notes.core.NoteDocument
 import org.kysecurity.notes.core.NotePage
 import org.kysecurity.notes.core.NotebookSnapshot
@@ -137,7 +138,7 @@ class WorkspaceCacheSecurityTest {
             saveEntered.await()
 
             // Sign out while the save is in flight.
-            val epochB = coordinator.invalidateForWipe()
+            val epochB = coordinator.invalidateForWipe(originA to sharedUserId)
             assertTrue(cache.clear(originA, sharedUserId))
             allowSaveToFinish.complete(Unit)
 
@@ -287,27 +288,77 @@ class WorkspaceCacheSecurityTest {
             syncEntered.await()
 
             // Draft write MUST complete immediately while syncJob still holds the workspace mutex.
-            assertTrue(coordinator.writeDrafts(epoch) { cache.saveDrafts(origin, userId, mapOf(key to draft)) })
+            assertTrue(coordinator.writeDrafts(epoch, origin to userId) { cache.saveDrafts(origin, userId, mapOf(key to draft)) })
             assertEquals("Typed during sync", cache.loadDrafts(origin, userId)[key]?.title)
 
             // A pause ends the sync but must not lose the last edit still on its way to disk.
             coordinator.invalidate()
             val lastEdit = draft.copy(title = "Typed just before the pause")
-            assertTrue(coordinator.writeDrafts(epoch) { cache.saveDrafts(origin, userId, mapOf(key to lastEdit)) })
+            assertTrue(coordinator.writeDrafts(epoch, origin to userId) { cache.saveDrafts(origin, userId, mapOf(key to lastEdit)) })
             assertEquals(lastEdit.title, cache.loadDrafts(origin, userId)[key]?.title)
 
             // Sign-out deletes at once, while the old sync is still in flight, and only that account.
-            val epochB = coordinator.invalidateForWipe()
+            val epochB = coordinator.invalidateForWipe(origin to userId)
             assertTrue(cache.clear(origin, userId))
-            assertFalse(coordinator.writeDrafts(epoch) { cache.saveDrafts(origin, userId, mapOf(key to draft)) })
+            assertFalse(coordinator.writeDrafts(epoch, origin to userId) { cache.saveDrafts(origin, userId, mapOf(key to draft)) })
             val userB = "usr_01h0000000000000000000089"
             val draftB = PageDraft("Session B draft", NoteDocument.fromPlainText("Must survive"), 1L, 1L)
-            assertTrue(coordinator.writeDrafts(epochB) { cache.saveDrafts(origin, userB, mapOf(key to draftB)) })
+            assertTrue(coordinator.writeDrafts(epochB, origin to userB) { cache.saveDrafts(origin, userB, mapOf(key to draftB)) })
 
             allowSyncFinish.complete(Unit)
             assertNull(syncJob.await())
             assertTrue(cache.loadDrafts(origin, userId).isEmpty())
             assertEquals("Session B draft", cache.loadDrafts(origin, userB)[key]?.title)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aLateDraftCallbackKeepsItsOwnAccountsLastEditAndNeverUndoesASignOut() {
+        val root = Files.createTempDirectory("kynotes-late-draft-test").toFile()
+        val cache = testCache(File(root, "kynotes_cache").apply { mkdirs() })
+        try {
+            val coordinator = WorkspaceCoordinator()
+            val late = mutableListOf<suspend () -> Unit>()
+            val store = DraftStore(coordinator, cache::saveDrafts) { late += it }
+            fun writeToDisk() = runBlocking { late.toList().forEach { it() } }.also { late.clear() }
+            val origin = "https://notes.example.com"
+            val alice = "usr_01h0000000000000000000001"
+            val bob = "usr_01h0000000000000000000002"
+            val key = DraftKey("cnt_01h0000000000000000000001", "obj_01h0000000000000000000001")
+            fun draft(title: String) = PageDraft(title, NoteDocument.fromPlainText(title), 1L, 1L)
+            fun onDisk(user: String) = cache.loadDrafts(origin, user)[key]?.title
+
+            // The pause and the switch to Bob both come before Alice's last keystroke is on disk.
+            val aliceEpoch = coordinator.currentEpoch()
+            store.edited(origin, alice, aliceEpoch, key, draft("Alice, last words"))
+            val bobEpoch = coordinator.invalidate()
+            store.edited(origin, bob, bobEpoch, key, draft("Bob"))
+            store.edited(origin, alice, aliceEpoch, key, draft("Alice, even later"))
+            writeToDisk()
+            assertEquals("Alice, even later", onDisk(alice))
+            assertEquals("Bob", onDisk(bob))
+            assertEquals("Bob", store.drafts.value[origin to bob]?.get(key)?.title)
+
+            // Alice signs out with one write on its way, and her screen still reports two more changes.
+            store.edited(origin, alice, aliceEpoch, key, draft("On its way"))
+            store.edited(origin, bob, bobEpoch, key, draft("Bob, on its way too"))
+            val afterWipe = coordinator.invalidateForWipe(origin to alice)
+            store.forget(origin, alice)
+            assertTrue(cache.clear(origin, alice))
+            store.edited(origin, alice, aliceEpoch, key, draft("Too late"))
+            store.restore(origin, alice, aliceEpoch, mapOf(key to draft("Too late")))
+            writeToDisk()
+            assertNull(onDisk(alice))
+            assertNull(store.drafts.value[origin to alice])
+            assertEquals("Bob, on its way too", onDisk(bob))
+
+            // A new sign-in of the same account starts clean, and an old callback can't touch it.
+            store.edited(origin, alice, afterWipe, key, draft("New sign-in"))
+            store.deleted(origin, alice, aliceEpoch, key)
+            writeToDisk()
+            assertEquals("New sign-in", onDisk(alice))
         } finally {
             root.deleteRecursively()
         }

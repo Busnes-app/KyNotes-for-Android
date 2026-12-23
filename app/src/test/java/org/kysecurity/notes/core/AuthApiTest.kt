@@ -145,7 +145,10 @@ class AuthApiTest {
         server.createContext("/api/v1/me/identity") { ex ->
             calls += "${ex.requestMethod} /api/v1/me/identity"
             if (ex.requestMethod == "GET") {
-                ex.sendResponseHeaders(404, -1)
+                val body = """{"error":{"code":"not_found","message":"no identity"}}""".toByteArray()
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(404, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
             } else {
                 val body = """{"deviceId":"dev_0123456789abcdefghjkmnpqrs","orgId":"org_0123456789abcdefghjkmnpqrs"}""".toByteArray()
                 ex.sendResponseHeaders(200, body.size.toLong())

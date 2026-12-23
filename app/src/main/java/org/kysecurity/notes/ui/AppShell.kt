@@ -130,7 +130,7 @@ fun AppShell(
     railOnRight: Boolean,
     drafts: Map<DraftKey, PageDraft> = emptyMap(),
     draftPersistenceError: String? = null,
-    onRestoreDrafts: (Map<DraftKey, PageDraft>) -> Unit = {},
+    onRestoreDrafts: (Long, Map<DraftKey, PageDraft>) -> Unit = { _, _ -> },
     onDraftChange: (Long, DraftKey, PageDraft) -> Unit = { _, _, _ -> },
     onDraftSaved: (Long, DraftKey, PageDraft?, Long?) -> Unit = { _, _, _, _ -> },
     onDraftDeleted: (Long, DraftKey) -> Unit = { _, _ -> },
@@ -222,7 +222,10 @@ fun AppShell(
                 try {
                     block(engine)
                 } finally {
-                    trustStore.save(account.origin, account.userId, engine.trust)
+                    // A sync outliving its session must not put old pins and floors over newer ones.
+                    workspaceCoordinator.writeIfCurrent(sessionEpoch) {
+                        trustStore.save(account.origin, account.userId, engine.trust)
+                    }
                 }
             }
         }
@@ -233,8 +236,8 @@ fun AppShell(
         engine: NotesSyncEngine,
     ) {
         if (account.userId.isNotBlank()) {
-            trustStore.save(account.origin, account.userId, engine.trust)
             workspaceCoordinator.writeIfCurrent(sessionEpoch) {
+                trustStore.save(account.origin, account.userId, engine.trust)
                 noteCache.save(
                     account.origin,
                     account.userId,
@@ -286,7 +289,7 @@ fun AppShell(
                     rejectedEdits = result.rejectedEdits,
                 )
                 if (reconciled.newlyPreserved.isNotEmpty()) {
-                    onRestoreDrafts(reconciled.newlyPreserved)
+                    onRestoreDrafts(sessionEpoch, reconciled.newlyPreserved)
                 }
                 val finalSnapshots = NotesSyncEngine.applyOfflineOverlays(
                     snapshots = result.snapshots,
@@ -403,7 +406,7 @@ fun AppShell(
         }
         val persistedDrafts = (draftsLoad as? DraftsLoadResult.Loaded)?.drafts.orEmpty()
         if (persistedDrafts.isNotEmpty()) {
-            onRestoreDrafts(persistedDrafts)
+            onRestoreDrafts(sessionEpoch, persistedDrafts)
         }
         val cacheLoad = workspaceCoordinator.run(sessionEpoch) {
             withContext(Dispatchers.IO) {

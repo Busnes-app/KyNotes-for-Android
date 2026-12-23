@@ -57,6 +57,7 @@ class SignInRequest(
  * 3. Only sign-out or a revocation two endpoints confirm deletes anything, and only once the wipe
  *    is recorded. A refusal or [ACCESS_GRACE_MS] without a success only pauses: the state locks,
  *    everything stays. A refusal outlasts outages; only a success requested after it lifts it.
+ *    Every start asks the server once about a restored session.
  * 4. The vault commits a save only for the current epoch, and never deletes another save's files.
  */
 class KeyringLifecycle(
@@ -86,10 +87,7 @@ class KeyringLifecycle(
 
     // ---- Actor-confined state: touched only inside step(). ----
     private var epoch = 0L
-    private var session: HostedSession? = restored?.let {
-        // A session saved before successes were recorded starts its grace period now.
-        if (it.verifiedAtMs == 0L) it.copy(verifiedAtMs = clockMs()) else it
-    }
+    private var session: HostedSession? = restored
     private var published = false
     private var fence: WriteFence? = null
     private var pendingFlow: PendingNativeFlow? = null
@@ -227,8 +225,9 @@ class KeyringLifecycle(
                 val wiped = finishWipes()
                 vault.reconcile()
                 refreshCached()
-                session?.let { if (it.verifiedAtMs != storedSuccessMs) save(it) }
-                if (!wiped) setState(KeyringUiState.Locked(reason = WIPE_UNFINISHED))
+                if (!wiped) setState(KeyringUiState.Locked(reason = wipeProblem()))
+                // Every start asks once, so a pause that could not be saved comes back at once.
+                session?.let { probe(it) }
             }
             is Event.Begin -> begin(event)
             is Event.Unsupported -> {
@@ -297,7 +296,7 @@ class KeyringLifecycle(
         }
         if (!finishWipes()) {
             bump(settle = null)
-            setState(locked(WIPE_UNFINISHED, norm))
+            setState(locked(wipeProblem(), norm))
             return
         }
         val host = KeyringOriginPolicy.hostOf(norm)
@@ -556,7 +555,7 @@ class KeyringLifecycle(
         // A new session must never share storage with a wipe that has not finished.
         if (!finishWipes()) {
             dispose(e)
-            setState(locked(WIPE_UNFINISHED, e.session.origin))
+            setState(locked(wipeProblem(), e.session.origin))
             return
         }
         val f = newFence()
@@ -674,7 +673,7 @@ class KeyringLifecycle(
                 setState(locked("Encryption keys are locked on this device. Sign in again to unlock.", origin))
             // The next sign-in replaces the cached key; until then it stays, it may be another account's.
             SubkeyLoadStart.ScopeMismatch ->
-                setState(locked("Cached encryption key does not match this account. Sign in again.", origin))
+                setState(locked("This account's encryption key is not on this device. Sign in again to get it back. Your notes and drafts are still here.", origin))
             SubkeyLoadStart.Invalidated ->
                 setState(locked("Device security key was invalidated. Sign in again to restore encryption keys.", origin))
             SubkeyLoadStart.AuthenticationRequired ->
@@ -769,7 +768,7 @@ class KeyringLifecycle(
     private fun checkAccessNow() {
         val s = session
         if (s == null) {
-            val waiting = (_state.value as? KeyringUiState.Locked)?.reason == WIPE_UNFINISHED
+            val waiting = (_state.value as? KeyringUiState.Locked)?.reason in setOf(WIPE_UNFINISHED, WIPES_UNREADABLE)
             if (finishWipes() && waiting) setState(KeyringUiState.Idle)
             return
         }
@@ -820,7 +819,7 @@ class KeyringLifecycle(
             SessionCheck.EXPIRED, SessionCheck.UNAUTHENTICATED -> if (e.order > successOrder) pause(e.order)
             SessionCheck.REVOKED -> if (e.order > successOrder) {
                 pause(e.order)
-                if (!tearDown(s)) setState(locked(WIPE_UNFINISHED, s.origin))
+                if (!tearDown(s)) setState(locked(wipeProblem(), s.origin))
             }
         }
     }
@@ -860,7 +859,7 @@ class KeyringLifecycle(
         adopt(null)
         setState(KeyringUiState.Idle)
         runCatching { app.clearSession(s) }
-        if (!finishWipes()) setState(locked(WIPE_UNFINISHED, s.origin))
+        if (!finishWipes()) setState(locked(wipeProblem(), s.origin))
         return true
     }
 
@@ -871,14 +870,17 @@ class KeyringLifecycle(
         return done
     }
 
+    private fun wipeProblem(otherwise: String = WIPE_UNFINISHED): String =
+        if (runCatching { app.wipesUnreadable() }.getOrDefault(false)) WIPES_UNREADABLE else otherwise
+
     private fun signOutNow() {
         bump(settle = null)
         val s = session
         if (s == null) {
-            setState(if (finishWipes()) KeyringUiState.Idle else KeyringUiState.Locked(reason = WIPE_UNFINISHED))
+            setState(if (finishWipes()) KeyringUiState.Idle else KeyringUiState.Locked(reason = wipeProblem()))
             return
         }
-        if (tearDown(s)) logout(s) else setState(locked(SIGN_OUT_FAILED, s.origin))
+        if (tearDown(s)) logout(s) else setState(locked(wipeProblem(SIGN_OUT_FAILED), s.origin))
     }
 
     /** Best-effort server logout, off the actor; never blocks a wipe. */
@@ -929,7 +931,7 @@ class KeyringLifecycle(
         probing = false
     }
 
-    /** Best effort: a pause holds in memory even if it could not be saved, and is saved again later. */
+    /** Best effort: a pause holds in memory even if it could not be saved, and the next start asks the server again. */
     private fun save(s: HostedSession) {
         if (s.account == null) return // adopted, not signed in: the caller's record stays as it is
         runCatching { app.persistSession(s) }.onSuccess { storedSuccessMs = s.verifiedAtMs }
@@ -1132,6 +1134,8 @@ class KeyringLifecycle(
         const val PAUSED_REFUSED = "Your session ended. Sign in again with the same account. Your notes and drafts are still on this device."
         const val PAUSED_OUTAGE = "The server could not be reached for 24 hours. Your notes and drafts are still on this device and open again once it answers."
         const val WIPE_UNFINISHED = "Some data of a signed-out account could not be deleted yet. Try again."
+        const val WIPES_UNREADABLE = "The list of signed-out accounts on this device is damaged, so the app can't delete their data or sign in. " +
+            "Clear this app's storage in Android's settings, then sign in again. Notes on the server are safe. Drafts on this device that were not sent are lost."
         const val SIGN_OUT_FAILED = "Could not start signing out. Nothing was deleted. Try again."
 
         /** How long access survives without any success from the server. */

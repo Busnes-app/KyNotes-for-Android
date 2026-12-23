@@ -2,6 +2,7 @@ package org.kysecurity.notes.core
 
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Serializes workspace cache/engine transactions and fences them against pauses and wipes.
@@ -17,7 +18,9 @@ class WorkspaceCoordinator {
 
     @Volatile
     private var epoch = 0L
-    private var wipedEpoch = 0L
+
+    /** The epoch each account's last wipe began in. */
+    private val wiped = ConcurrentHashMap<Pair<String, String>, Long>()
 
     fun currentEpoch(): Long = epoch
 
@@ -44,19 +47,23 @@ class WorkspaceCoordinator {
         return if (isCurrent(expectedEpoch)) result else null
     }
 
-    /** Writes the workspace cache unless the session ended or paused since [expectedEpoch]. */
+    /** Writes the workspace cache or trust pins unless the session ended or paused since [expectedEpoch]. */
     fun writeIfCurrent(expectedEpoch: Long, write: () -> Unit): Boolean = synchronized(writes) {
         isCurrent(expectedEpoch).also { if (it) write() }
     }
 
-    /** Writes unsent drafts unless a wipe began since [expectedEpoch]: a pause must not lose the last edit. */
-    fun writeDrafts(expectedEpoch: Long, write: () -> Unit): Boolean = synchronized(writes) {
-        (expectedEpoch >= wipedEpoch).also { if (it) write() }
+    /** False once a wipe of [account], an `(origin, userId)`, began after [expectedEpoch]. */
+    fun keepsDrafts(expectedEpoch: Long, account: Pair<String, String>): Boolean = expectedEpoch >= (wiped[account] ?: 0L)
+
+    /** Writes [account]'s unsent drafts while [keepsDrafts]: a pause or an account switch must not lose the last edit. */
+    fun writeDrafts(expectedEpoch: Long, account: Pair<String, String>, write: () -> Unit): Boolean = synchronized(writes) {
+        keepsDrafts(expectedEpoch, account).also { if (it) write() }
     }
 
     /** Ends all outstanding workspace operations; local caches and drafts stay. */
     fun invalidate(): Long = synchronized(writes) { ++epoch }
 
-    /** [invalidate], and drops draft writes still on their way too. Call before deleting the files. */
-    fun invalidateForWipe(): Long = synchronized(writes) { (++epoch).also { wipedEpoch = it } }
+    /** [invalidate], and drops [account]'s draft writes still on their way too. Call before deleting the files. */
+    fun invalidateForWipe(account: Pair<String, String>): Long =
+        synchronized(writes) { (++epoch).also { wiped[account] = it } }
 }
