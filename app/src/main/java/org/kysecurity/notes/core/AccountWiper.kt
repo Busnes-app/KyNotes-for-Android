@@ -27,10 +27,14 @@ fun writeDurably(target: File, bytes: ByteArray, syncDir: (File) -> Unit = ::syn
     } finally {
         tmp.delete()
     }
+    syncOrThrow(dir, syncDir)
+}
+
+private fun syncOrThrow(dir: File, syncDir: (File) -> Unit) {
     try {
         syncDir(dir)
     } catch (e: IOException) {
-        // Some file systems can't sync a directory at all (EINVAL, ENOTSUP). The rename is then as
+        // Some file systems can't sync a directory at all (EINVAL, ENOTSUP). A change in it is then as
         // durable as it gets there. Anything else is a real I/O error.
         val message = e.message.orEmpty()
         if (UNSUPPORTED.none { message.contains(it, ignoreCase = true) }) throw e
@@ -44,20 +48,30 @@ private fun syncDirectory(dir: File) = FileChannel.open(dir.toPath(), StandardOp
 /** Deletes [file] if present; false if it is still there. */
 fun deleteFully(file: File): Boolean = file.delete() || !file.exists()
 
+/** [deleteFully], also for the copy an interrupted write of [file] may have left. */
+fun deleteWithTemp(file: File): Boolean =
+    listOf(file, File(file.parentFile, "${file.name}.tmp")).map(::deleteFully).all { it }
+
 /** One account's sign-in on this device. [hosted] accounts also own the cached keyring subkey. */
 data class WipeTarget(val origin: String, val userId: String, val deviceId: String, val hosted: Boolean)
 
 /**
  * The durable list of accounts whose local data must go. A wipe is recorded before anything is
- * deleted and forgotten only after [erase] confirms every file is gone, so one that fails or is
- * cut short runs again: on the next start, sign-out or sign-in.
+ * deleted and forgotten only after [erase] confirms every file is gone and the directories it
+ * [touched] are synced, so one that fails or is cut short runs again: on the next start, sign-out
+ * or sign-in.
  */
 class AccountWiper(
     private val journal: File,
+    private val touched: List<File> = emptyList(),
     private val syncDir: (File) -> Unit = ::syncDirectory,
     private val erase: (WipeTarget) -> Boolean,
 ) {
-    /** Throws if the wipe could not be recorded; then the caller must delete nothing. */
+    /**
+     * Throws if the wipe could not be recorded; then the caller must delete nothing. If it can be
+     * neither confirmed nor taken back, it stands: [finish] deletes nothing and returns false until
+     * the entry is certainly on disk.
+     */
     @Synchronized
     fun record(target: WipeTarget) {
         val before = read()
@@ -66,7 +80,9 @@ class AccountWiper(
         } catch (e: Exception) {
             // Only the directory sync may have failed. Take the entry back, or the next start would
             // run a wipe the caller was told is not happening.
-            runCatching { write(before) }
+            if (runCatching { write(before) }.isSuccess) throw e
+            runCatching { write((before + target).distinct()) }
+            if (runCatching { target in read() }.getOrDefault(false)) return
             throw e
         }
     }
@@ -95,13 +111,17 @@ class AccountWiper(
             return false
         }
         if (pending.isEmpty()) return true
+        if (!synced(listOfNotNull(journal.parentFile))) return false
         val subkeyGone = pending.none { it.hosted } || runCatching(eraseSubkey).getOrDefault(false)
         val left = pending.filterNot { t ->
             runCatching { erase(t) }.getOrDefault(false) && (!t.hosted || subkeyGone)
         }
-        if (left != pending && runCatching { write(left) }.isFailure) return false
+        if (left != pending && (!synced(touched) || runCatching { write(left) }.isFailure)) return false
         return left.isEmpty()
     }
+
+    private fun synced(dirs: List<File>): Boolean =
+        dirs.filter { it.exists() }.all { runCatching { syncOrThrow(it, syncDir) }.isSuccess }
 
     private fun read(): List<WipeTarget> {
         if (!journal.exists()) return emptyList()

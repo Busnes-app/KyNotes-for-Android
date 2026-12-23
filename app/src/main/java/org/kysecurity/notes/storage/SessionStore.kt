@@ -1,10 +1,11 @@
 package org.kysecurity.notes.storage
 
 import android.content.Context
+import org.json.JSONException
 import org.json.JSONObject
 import org.kysecurity.notes.BuildConfig
 import org.kysecurity.notes.core.WipeTarget
-import org.kysecurity.notes.core.deleteFully
+import org.kysecurity.notes.core.deleteWithTemp
 import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
 import org.kysecurity.notes.core.writeDurably
 import org.kysecurity.notes.keyring.KeyringOriginMemory
@@ -13,6 +14,7 @@ import org.kysecurity.notes.ui.ThemeSelection
 import org.kysecurity.notes.ui.Themes
 import java.io.File
 import java.nio.charset.StandardCharsets
+import javax.crypto.AEADBadTagException
 
 enum class AuthMode { SESSION, PAIRED_DEVICE, DEMO }
 
@@ -46,20 +48,29 @@ data class StoredAccount(
 )
 
 /** Stores the active account credentials sealed under an Android Keystore AES-256-GCM key. */
-class SessionStore(context: Context) {
-    private val file = File(context.filesDir, "kynotes_session.sealed")
-    private val cipher = KeystoreCipher(KEY_ALIAS)
+class SessionStore internal constructor(
+    private val file: File,
+    private val sealBytes: (ByteArray, ByteArray) -> ByteArray,
+    private val openBytes: (ByteArray, ByteArray) -> ByteArray,
+) {
+    private constructor(file: File, cipher: KeystoreCipher) : this(file, cipher::seal, cipher::open)
+
+    constructor(context: Context) : this(File(context.filesDir, "kynotes_session.sealed"), KeystoreCipher(KEY_ALIAS))
+
+    private fun open(): JSONObject {
+        val raw = openBytes(file.readBytes(), AAD)
+        return try {
+            JSONObject(String(raw, StandardCharsets.UTF_8))
+        } finally {
+            raw.fill(0)
+        }
+    }
 
     @Synchronized
     fun load(): StoredAccount? {
         if (!file.exists()) return null
         return try {
-            val raw = cipher.open(file.readBytes(), AAD)
-            val json = try {
-                JSONObject(String(raw, StandardCharsets.UTF_8))
-            } finally {
-                raw.fill(0)
-            }
+            val json = open()
             val mode = AuthMode.valueOf(json.getString("authMode"))
             if (mode == AuthMode.DEMO) return null
             StoredAccount(
@@ -122,7 +133,7 @@ class SessionStore(context: Context) {
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
-            writeDurably(file, cipher.seal(plaintext, AAD))
+            writeDurably(file, sealBytes(plaintext, AAD))
         } finally {
             plaintext.fill(0)
         }
@@ -133,14 +144,24 @@ class SessionStore(context: Context) {
         if (file.exists()) file.delete()
     }
 
-    /** Deletes the saved session if it is [target]'s or unreadable. False if it is left behind. */
+    /**
+     * Deletes the saved session if it is [target]'s, or if no one can ever open it. False if it is
+     * left behind, also while the Keystore can't say whose it is: it may be another account's.
+     */
     @Synchronized
     fun clearFor(target: WipeTarget): Boolean {
-        val saved = load()
-        if (saved != null && (saved.origin != target.origin || saved.userId != target.userId || saved.deviceId != target.deviceId)) {
-            return true
+        if (file.exists()) {
+            try {
+                val saved = open()
+                val mine = saved.optString("origin") == target.origin && saved.optString("userId") == target.userId &&
+                    saved.optString("deviceId") == target.deviceId
+                if (!mine) return true
+            } catch (e: Exception) {
+                // Every session is sealed under one key and label, so a bad tag means it is damaged.
+                if (!neverOpens(e) && e !is AEADBadTagException && e !is JSONException) return false
+            }
         }
-        return deleteFully(file)
+        return deleteWithTemp(file)
     }
 
     companion object {

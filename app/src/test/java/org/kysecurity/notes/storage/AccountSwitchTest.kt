@@ -1,7 +1,15 @@
 package org.kysecurity.notes.storage
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -14,15 +22,39 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.kysecurity.notes.core.AccountWiper
 import org.kysecurity.notes.core.AuthApi
+import org.kysecurity.notes.core.ContentKind
 import org.kysecurity.notes.core.DraftKey
+import org.kysecurity.notes.core.EnvelopeCrypto
 import org.kysecurity.notes.core.IdentityCrypto
+import org.kysecurity.notes.core.IdentityKeyPair
 import org.kysecurity.notes.core.Ids
+import org.kysecurity.notes.core.NoteCrypto
 import org.kysecurity.notes.core.NoteDocument
 import org.kysecurity.notes.core.NotesClient
+import org.kysecurity.notes.core.NotesSyncEngine
+import org.kysecurity.notes.core.ObjectPayload
 import org.kysecurity.notes.core.PageDraft
+import org.kysecurity.notes.core.PayloadCodec
+import org.kysecurity.notes.core.PendingEdit
+import org.kysecurity.notes.core.SessionCredentials
 import org.kysecurity.notes.core.TrustState
+import org.kysecurity.notes.core.WipeTarget
 import org.kysecurity.notes.core.WorkspaceCoordinator
+import org.kysecurity.notes.core.keyring.AppLinkPreflightResult
+import org.kysecurity.notes.core.keyring.BrowserSelection
+import org.kysecurity.notes.core.keyring.KeyringUiState
+import org.kysecurity.notes.core.keyring.lifecycle.FakeApp
+import org.kysecurity.notes.core.keyring.lifecycle.FakeServer
+import org.kysecurity.notes.core.keyring.lifecycle.FakeVault
+import org.kysecurity.notes.core.keyring.lifecycle.Fx
+import org.kysecurity.notes.core.keyring.lifecycle.HostedAppPort
+import org.kysecurity.notes.core.keyring.lifecycle.HostedSession
+import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
+import org.kysecurity.notes.core.keyring.lifecycle.RequestOrder
+import org.kysecurity.notes.core.keyring.lifecycle.SessionCheck
+import org.kysecurity.notes.core.keyring.lifecycle.SignInRequest
 import org.kysecurity.notes.core.persistSignIn
 import org.kysecurity.notes.ui.LiveColleagueKeys
 import java.io.File
@@ -30,8 +62,10 @@ import java.net.InetSocketAddress
 import java.security.ProviderException
 import java.security.SecureRandom
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 
 /** Another account signing in, run against the real stores: what it replaces and what must stay. */
+@OptIn(ExperimentalCoroutinesApi::class)
 class AccountSwitchTest {
     @get:Rule
     val tmp = TemporaryFolder()
@@ -105,6 +139,126 @@ class AccountSwitchTest {
         assertFalse(identityFile.exists())
     }
 
+    @Test
+    fun aWipeDeletesOnlyItsOwnSessionAndWaitsWhileTheKeystoreCannotAnswer() {
+        val file = File(tmp.root, "kynotes_session.sealed")
+        val leftover = File(tmp.root, "kynotes_session.sealed.tmp")
+        val sessions = SessionStore(file, seal::seal, seal::open)
+        fun failing(e: Exception) = SessionStore(file, seal::seal) { _, _ -> throw e }
+        fun wipeOf(user: String, device: String = "dev-1") = WipeTarget(origin, user, device, hosted = false)
+        sessions.save(account(bob))
+        assertTrue("another account's session is not part of the wipe", sessions.clearFor(wipeOf(alice)))
+        assertTrue("nor is a newer sign-in", sessions.clearFor(wipeOf(bob, "dev-old")))
+        assertEquals(bob, sessions.load()?.userId)
+
+        for (passing in listOf(ProviderException("Keystore is busy"), java.security.UnrecoverableKeyException("Keystore is starting"))) {
+            assertFalse("$passing", failing(passing).clearFor(wipeOf(bob)))
+            assertTrue("$passing", file.exists())
+        }
+        leftover.writeText("cut short")
+        assertTrue(sessions.clearFor(wipeOf(bob)))
+        assertFalse(file.exists())
+        assertFalse(leftover.exists())
+        assertTrue("nothing left to delete", sessions.clearFor(wipeOf(bob)))
+
+        for (final in listOf(KeystoreKeyMissingException(), AEADBadTagException())) {
+            sessions.save(account(bob))
+            assertTrue("$final", failing(final).clearFor(wipeOf(bob)))
+            assertFalse("$final", file.exists())
+        }
+    }
+
+    @Test
+    fun anUnsentEditOfAPausedAccountIsSentAfterAnotherAccountUsedThePhone() = runTest {
+        val cache = EncryptedNoteCache(File(tmp.root, "cache").apply { mkdirs() }, null, seal::seal, seal::open)
+        val container = Ids.mint("cnt", SecureRandom())
+        val page = Ids.mint("obj", SecureRandom())
+        val edit = PendingEdit(
+            container, page,
+            ObjectPayload.Page("Not sent yet", NoteDocument.fromPlainText("Mine").toWireJson(), null, null, 0, emptyMap()), 1L, "idem-1",
+        )
+        cache.save(origin, alice, CachedWorkspace(emptyList(), TrustState(), pendingEdits = listOf(edit)))
+
+        val fake = FakeApp()
+        val wiper = AccountWiper(File(tmp.root, "wipes.json")) { cache.clear(it.origin, it.userId) }
+        val app = object : HostedAppPort by fake {
+            override fun recordWipe(session: HostedSession) = wiper.record(WipeTarget(origin, session.profile.id, "dev-1", hosted = true))
+            override fun finishWipes(eraseSubkey: () -> Boolean) = wiper.finish(eraseSubkey)
+        }
+        val keyringServer = FakeServer()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        val lifecycle = KeyringLifecycle(
+            server = keyringServer, vault = FakeVault().apply { seed() }, app = app, restored = Fx.session("tok-0", userId = alice),
+            scope = scope, actorDispatcher = dispatcher, workDispatcher = dispatcher,
+            callbackHosts = setOf("notes.example.test"), stagingEnabled = false, clockMs = { 1_700_000_000_000L },
+        )
+        lifecycle.start()
+        keyringServer.check = SessionCheck.EXPIRED
+        lifecycle.onRejection(Fx.ORIGIN, "tok-0", "session_expired", RequestOrder.next())
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_REFUSED, (lifecycle.state.value as KeyringUiState.Locked).reason)
+
+        for (user in listOf(bob, alice)) {
+            keyringServer.profileResult = Fx.profile.copy(id = user)
+            val request = SignInRequest(
+                Fx.ORIGIN, Fx.advert, AppLinkPreflightResult.Verified, BrowserSelection.Direct(Fx.chrome),
+                fresh = false, isRetry = false, launcher = { _, _ -> true },
+            )
+            assertTrue(lifecycle.beginSignIn(request))
+            advanceUntilIdle()
+            lifecycle.deliverCallback(keyringServer.callback())
+            advanceUntilIdle()
+            assertEquals(user, fake.persisted?.profile?.id)
+        }
+        scope.cancel()
+
+        val identity = IdentityCrypto.generatePqIdentity()
+        val contentKey = ByteArray(32) { 5 }
+        val sent = serveNotebook(container, page, identity, contentKey)
+        val client = NotesClient(AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true))
+        NotesSyncEngine(client, alice, DEVICE, "org-1", identity, TrustState(), SecureRandom()).use { engine ->
+            engine.loadPendingEdits(cache.load(origin, alice)!!.pendingEdits)
+            assertEquals(1, engine.flushPendingEdits(SessionCredentials(origin, null, "sess", "csrf")))
+            assertTrue(engine.pendingEditsSnapshot().isEmpty())
+        }
+        val opened = NoteCrypto.openContent(contentKey, container, page, ContentKind.OBJECT, sent.single(), allowV1 = false)
+        assertEquals(edit.payload, PayloadCodec.parse(String(opened.plaintext)))
+    }
+
+    /** One notebook of Alice's on the test server. Returns what is uploaded to [page]. */
+    private fun serveNotebook(container: String, page: String, identity: IdentityKeyPair, contentKey: ByteArray): List<ByteArray> {
+        val envelope = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = contentKey, recipientPublicKey = identity.publicKey, orgId = "org-1", containerId = container, generation = 1L,
+            recipientDeviceId = DEVICE, senderPrivateKey = identity.privateKey, senderDeviceId = DEVICE,
+        )
+        val uploads = mutableListOf<ByteArray>()
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val body = when {
+                ex.requestMethod == "PUT" && path == "/api/v1/objects/$page" -> {
+                    uploads += ex.requestBody.readBytes()
+                    """{"version":2,"commitReceipt":"r"}"""
+                }
+                path.endsWith("/members") -> """[{"userId":"$alice","username":"alice","role":"owner","approved":true}]"""
+                path.endsWith("/envelopes") -> JSONArray().put(
+                    JSONObject().put("id", "env_1").put("deviceId", DEVICE).put("keyGeneration", 1L)
+                        .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG).put("envelope", Base64.getEncoder().encodeToString(envelope)),
+                ).toString()
+                else -> "[]"
+            }.toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        return uploads
+    }
+
+    private fun account(userId: String) = StoredAccount(
+        origin = origin, pin = null, authMode = AuthMode.SESSION, userId = userId, username = "name", role = "user",
+        sessionCookie = "s", csrfToken = "c", deviceId = "dev-1", deviceSecret = "", deviceFingerprint = "", devicePrivateKeyB64 = "",
+    )
+
     /** Alice marks Bob's key as verified. [during] runs while the server is answering. */
     private fun markVerifiedWhile(during: (WorkspaceCoordinator, TrustStore) -> Unit): Pair<Boolean, TrustState> {
         val coordinator = WorkspaceCoordinator()
@@ -121,12 +275,8 @@ class AccountSwitchTest {
             ex.sendResponseHeaders(200, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
-        val account = StoredAccount(
-            origin = origin, pin = null, authMode = AuthMode.SESSION, userId = alice, username = "alice", role = "user",
-            sessionCookie = "s", csrfToken = "c", deviceId = "dev-1", deviceSecret = "", deviceFingerprint = "", devicePrivateKeyB64 = "",
-        )
         val client = NotesClient(AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true))
-        val keys = LiveColleagueKeys(account, client, { held(alice) }, store, coordinator)
+        val keys = LiveColleagueKeys(account(alice), client, { held(alice) }, store, coordinator)
         val done = runBlocking { keys.markVerified(keys.rows().single { it.userId == bob }) }
         return done to store.load(origin, alice)
     }
@@ -150,5 +300,9 @@ class AccountSwitchTest {
             assertEquals(name, "newer pin", kept.pinnedStewards[bob])
             assertTrue(name, kept.verifiedStewards.isEmpty())
         }
+    }
+
+    private companion object {
+        val DEVICE: String = Ids.mint("dev", SecureRandom())
     }
 }

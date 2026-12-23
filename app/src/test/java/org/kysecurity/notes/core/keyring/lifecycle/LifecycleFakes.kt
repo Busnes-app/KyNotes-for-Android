@@ -57,6 +57,7 @@ internal class FakeServer : KeyringServer {
     var checkCalls = 0
     var profileGate: CompletableDeferred<Unit>? = null
     var profileResult = Fx.profile
+    val userId get() = profileResult.id
     val logouts = mutableListOf<String>()
 
     override suspend fun advert(origin: String, pin: String?): KeyringAdvert? {
@@ -86,7 +87,7 @@ internal class FakeServer : KeyringServer {
     ): NativeExchange {
         exchangeError?.let { throw it }
         tokenCount++
-        return NativeExchange("tok-new-$tokenCount", "notes-u1", "notes-org1", handoffExpected)
+        return NativeExchange("tok-new-$tokenCount", userId, "notes-org1", handoffExpected)
     }
 
     override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile {

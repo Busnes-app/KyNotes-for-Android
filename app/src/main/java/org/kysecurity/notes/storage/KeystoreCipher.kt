@@ -1,6 +1,7 @@
 package org.kysecurity.notes.storage
 
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import java.nio.ByteBuffer
@@ -12,6 +13,10 @@ import javax.crypto.spec.GCMParameterSpec
 
 /** The Keystore answered, and it holds no such key: what it sealed can never be opened again. */
 class KeystoreKeyMissingException : IllegalStateException("Keystore key missing")
+
+/** No one can ever open what this failed on: its key is gone, or it was cut short ([KeystoreCipher] refuses its shape). */
+internal fun neverOpens(e: Exception): Boolean =
+    e is KeyPermanentlyInvalidatedException || e is KeystoreKeyMissingException || e is IllegalArgumentException
 
 /**
  * Seals small secrets under a hardware-backed AES-256-GCM key in the Android Keystore.

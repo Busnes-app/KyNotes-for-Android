@@ -929,7 +929,7 @@ class NotesSyncEngineSecurityTest {
                     ex.responseBody.use { it.write(b) }
                 }
                 method == "PUT" && path == "/api/v1/objects/$pageId" -> {
-                    val b = """{"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
+                    val b = """{"error":{"code":"version_conflict","message":"base version is stale"},"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(409, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -1467,7 +1467,7 @@ class NotesSyncEngineSecurityTest {
                     ex.responseBody.use { it.write(b) }
                 }
                 method == "PUT" && path == "/api/v1/objects/$pageId" -> {
-                    val b = """{"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
+                    val b = """{"error":{"code":"version_conflict","message":"base version is stale"},"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(409, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -1795,7 +1795,7 @@ class NotesSyncEngineSecurityTest {
                     ex.responseBody.use { it.write(b) }
                 }
                 method == "PUT" && path == "/api/v1/objects/$pageId" -> {
-                    val b = """{"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
+                    val b = """{"error":{"code":"version_conflict","message":"base version is stale"},"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(409, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -1967,7 +1967,7 @@ class NotesSyncEngineSecurityTest {
                     ex.responseBody.use { it.write(b) }
                 }
                 method == "PUT" && path == "/api/v1/objects/$conflictPageId" -> {
-                    val b = """{"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
+                    val b = """{"error":{"code":"version_conflict","message":"base version is stale"},"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(409, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -2186,7 +2186,7 @@ class NotesSyncEngineSecurityTest {
                     ex.responseBody.use { it.write(b) }
                 }
                 method == "PUT" && path == "/api/v1/objects/$pageId" -> {
-                    val b = """{"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
+                    val b = """{"error":{"code":"version_conflict","message":"base version is stale"},"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(409, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -2406,7 +2406,7 @@ class NotesSyncEngineSecurityTest {
                 }
                 method == "PUT" && path == "/api/v1/objects/$pageId" -> {
                     pagePutCount++
-                    val b = """{"conflictId":"$submittedConflictId"}""".toByteArray(StandardCharsets.UTF_8)
+                    val b = """{"error":{"code":"version_conflict","message":"base version is stale"},"conflictId":"$submittedConflictId"}""".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(409, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -3089,7 +3089,7 @@ class NotesSyncEngineSecurityTest {
                     ex.responseBody.use { it.write(b) }
                 }
                 method == "PUT" && path == "/api/v1/objects/$conflictPageId" -> {
-                    val b = """{"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
+                    val b = """{"error":{"code":"version_conflict","message":"base version is stale"},"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(409, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -3359,7 +3359,7 @@ class NotesSyncEngineSecurityTest {
                     ex.responseBody.use { it.write(b) }
                 }
                 method == "PUT" && path == "/api/v1/objects/$conflictPageId" -> {
-                    val b = """{"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
+                    val b = """{"error":{"code":"version_conflict","message":"base version is stale"},"conflictId":"$conflictId"}""".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(409, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -3664,7 +3664,7 @@ class NotesSyncEngineSecurityTest {
                 method == "PUT" && (path == "/api/v1/objects/$existingMatchObjId" || path == "/api/v1/objects/$existingOverwrittenObjId") -> {
                     // Simulate expired server idempotency record -> 409 Conflict on baseVersion=0.
                     ex.requestBody.readBytes()
-                    val b = """{"conflictId":"cnf_00000000000000000000000777","currentVersion":2}""".toByteArray(StandardCharsets.UTF_8)
+                    val b = """{"error":{"code":"version_conflict","message":"base version is stale"},"conflictId":"cnf_00000000000000000000000777","currentVersion":2}""".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(409, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -4415,7 +4415,7 @@ class NotesSyncEngineSecurityTest {
                 }
                 method == "PUT" && path == "/api/v1/objects/$conflictPageId" -> {
                     ex.requestBody.readBytes()
-                    val b = """{"conflictId":"$cnf2"}""".toByteArray(StandardCharsets.UTF_8)
+                    val b = """{"error":{"code":"version_conflict","message":"base version is stale"},"conflictId":"$cnf2"}""".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(409, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -4801,7 +4801,7 @@ class NotesSyncEngineSecurityTest {
                     ex.requestBody.readBytes()
                     if (oid in createdIds) {
                         // Simulate another client racing to write the newly allocated object -> 409 Conflict.
-                        val b = """{"conflictId":"cnf_00000000000000000000000999","currentVersion":1}""".toByteArray(StandardCharsets.UTF_8)
+                        val b = """{"error":{"code":"version_conflict","message":"base version is stale"},"conflictId":"cnf_00000000000000000000000999","currentVersion":1}""".toByteArray(StandardCharsets.UTF_8)
                         ex.responseHeaders.add("Content-Type", "application/json")
                         ex.sendResponseHeaders(409, b.size.toLong())
                         ex.responseBody.use { it.write(b) }
@@ -5157,7 +5157,7 @@ class NotesSyncEngineSecurityTest {
                 }
                 method == "PUT" && path == "/api/v1/objects/$pageId" -> {
                     ex.requestBody.readBytes()
-                    val b = """{"conflictId":"$conflictId","currentVersion":2}""".toByteArray(StandardCharsets.UTF_8)
+                    val b = """{"error":{"code":"version_conflict","message":"base version is stale"},"conflictId":"$conflictId","currentVersion":2}""".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(409, b.size.toLong())
                     ex.responseBody.use { it.write(b) }

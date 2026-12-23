@@ -117,7 +117,11 @@ class KyNotesApp : Application() {
         preferencesStore = PreferencesStore(this)
         workspaceCoordinator = WorkspaceCoordinator()
         drafts = DraftStore(workspaceCoordinator, noteCache::saveDrafts) { block -> appScope.launch { block() } }
-        wiper = AccountWiper(File(noBackupFilesDir, "pending_wipes.json"), erase = ::erase)
+        wiper = AccountWiper(
+            journal = File(noBackupFilesDir, "pending_wipes.json"),
+            touched = listOf(filesDir, noteCache.dir, noBackupFilesDir, keyringIdentityCache.dir),
+            erase = ::erase,
+        )
         authApi = DeviceTls.authApi()
         notesClient = NotesClient(authApi)
         // Local on purpose: only the lifecycle may reach the subkey vault.

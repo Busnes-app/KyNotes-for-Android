@@ -76,12 +76,50 @@ class AccountWiperTest {
     @Test
     fun aDirectorySyncErrorMeansNotRecordedAndTheWipeNeverRunsLater() {
         AccountWiper(journal) { true }.record(ordinary)
-        val failing = AccountWiper(journal, syncDir = { throw IOException("Input/output error") }) { true }
+        var faults = 1
+        val failing = AccountWiper(journal, syncDir = { if (faults-- > 0) throw IOException("Input/output error") }) { true }
         assertThrows(IOException::class.java) { failing.record(hosted) }
 
         val erased = mutableListOf<WipeTarget>()
         assertTrue(AccountWiper(journal) { erased += it; true }.finish { true })
         assertEquals("only the wipe that was recorded", listOf(ordinary), erased)
+    }
+
+    @Test
+    fun aWipeThatCannotBeTakenBackStandsButDeletesNothingUntilItIsOnDisk() {
+        var broken = true
+        val erased = mutableListOf<WipeTarget>()
+        val wiper = AccountWiper(journal, syncDir = { if (broken) throw IOException("Input/output error") }) { erased += it; true }
+        wiper.record(ordinary)
+        assertTrue(wiper.covers(ordinary.origin, ordinary.userId, ordinary.deviceId))
+        assertFalse("reported as unfinished", wiper.finish { true })
+        assertTrue(erased.isEmpty())
+
+        broken = false
+        assertTrue(wiper.finish { true })
+        assertEquals(listOf(ordinary), erased)
+    }
+
+    @Test
+    fun aWipeIsForgottenOnlyAfterTheDirectoriesItTouchedAreSynced() {
+        val dirs = listOf(tmp.newFolder("sessions"), tmp.newFolder("cache"))
+        val synced = mutableListOf<File>()
+        var broken: File? = null
+        val wiper = AccountWiper(
+            journal,
+            touched = dirs + File(tmp.root, "never-made"),
+            syncDir = { if (it == broken) throw IOException("Input/output error") else synced += it },
+        ) { synced.clear(); true }
+        for (dir in dirs) {
+            broken = null
+            wiper.record(ordinary)
+            broken = dir
+            assertFalse(wiper.finish { true })
+            assertTrue(wiper.covers(ordinary.origin, ordinary.userId, ordinary.deviceId))
+        }
+        broken = null
+        assertTrue(wiper.finish { true })
+        assertEquals("the list changes last", dirs + tmp.root, synced)
     }
 
     @Test

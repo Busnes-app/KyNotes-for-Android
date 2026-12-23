@@ -54,7 +54,7 @@ sealed interface DraftsLoadResult {
  * touch disk.
  */
 class EncryptedNoteCache internal constructor(
-    private val dir: File,
+    internal val dir: File,
     private val legacyFile: File?,
     private val sealBytes: (ByteArray, ByteArray) -> ByteArray,
     private val openBytes: (ByteArray, ByteArray) -> ByteArray,

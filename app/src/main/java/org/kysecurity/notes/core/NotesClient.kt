@@ -419,7 +419,7 @@ class NotesClient(private val authApi: AuthApi) {
             headers = headers,
             pin = creds.pin,
         )
-        if (res.status == 409) {
+        if (res.status == 409 && authApi.isServersOwn(res)) {
             val json = parseObject(res.body)
             val conflictId = json.optString("conflictId", "")
             val currentVer = json.optLong("currentVersion", baseVersion)

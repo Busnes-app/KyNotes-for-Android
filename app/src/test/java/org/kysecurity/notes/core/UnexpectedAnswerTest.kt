@@ -50,6 +50,7 @@ class UnexpectedAnswerTest {
         answers[pending] = refusal("device_revoked")
         for ((second, expected) in listOf(
             refusal("device_revoked") to SessionCheckStatus.REVOKED,
+            refusal("session_revoked") to SessionCheckStatus.EXPIRED,
             refusal("unauthenticated") to SessionCheckStatus.UNAUTHENTICATED,
             Answer(503, "{}") to SessionCheckStatus.TRANSIENT_ERROR,
             Answer(200, "{}") to SessionCheckStatus.TRANSIENT_ERROR,
@@ -74,6 +75,7 @@ class UnexpectedAnswerTest {
             Answer(401, "{}") to SessionCheckStatus.TRANSIENT_ERROR,
             refusal("proxy_denied", 403) to SessionCheckStatus.TRANSIENT_ERROR,
             refusal("session_expired") to SessionCheckStatus.EXPIRED,
+            refusal("session_revoked") to SessionCheckStatus.EXPIRED,
             refusal("unauthenticated") to SessionCheckStatus.UNAUTHENTICATED,
         )) {
             answers[pending] = answer
@@ -102,6 +104,19 @@ class UnexpectedAnswerTest {
             answers["/api/v1/objects/$objectId"] = Answer(200, body)
             val e = assertThrows(ApiException::class.java) { client.saveObject(creds, objectId, byteArrayOf(1), 3L, 1L, "idem") }
             assertEquals(502, e.status)
+        }
+    }
+
+    @Test
+    fun onlyTheServersOwnConflictCounts() {
+        val path = "/api/v1/objects/$objectId"
+        fun save() = client.saveObject(creds, objectId, byteArrayOf(1), 3L, 1L, "idem")
+        val own = """{"error":{"code":"version_conflict","message":"m"},"conflictId":"cnf_1","currentVersion":4}"""
+        answers[path] = Answer(409, own)
+        assertEquals(SaveObjectResult.Conflict("cnf_1", 4L), save())
+        for (other in listOf(Answer(409, """{"conflictId":"cnf_1"}"""), Answer(409, own, "text/html"))) {
+            answers[path] = other
+            assertEquals("the edit stays queued", 502, assertThrows(ApiException::class.java) { save() }.verdict)
         }
     }
 

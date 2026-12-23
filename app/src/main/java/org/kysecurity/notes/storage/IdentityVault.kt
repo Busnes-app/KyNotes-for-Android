@@ -1,11 +1,10 @@
 package org.kysecurity.notes.storage
 
 import android.content.Context
-import android.security.keystore.KeyPermanentlyInvalidatedException
 import org.json.JSONObject
 import org.kysecurity.notes.core.IdentityCrypto
 import org.kysecurity.notes.core.IdentityKeyPair
-import org.kysecurity.notes.core.deleteFully
+import org.kysecurity.notes.core.deleteWithTemp
 import org.kysecurity.notes.core.writeDurably
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -99,14 +98,10 @@ class IdentityVault internal constructor(
         } catch (_: AEADBadTagException) {
             return true
         } catch (e: Exception) {
-            if (!goneForGood(e)) return false
+            if (!neverOpens(e)) return false
         }
-        return deleteFully(file)
+        return deleteWithTemp(file)
     }
-
-    /** No one can ever open the file: its key is gone, or it was cut short ([KeystoreCipher] refuses its shape). */
-    private fun goneForGood(e: Exception): Boolean =
-        e is KeyPermanentlyInvalidatedException || e is KeystoreKeyMissingException || e is IllegalArgumentException
 
     private fun aadFor(userId: String): ByteArray =
         "org.kysecurity.notes/identity/v1/$userId".toByteArray(StandardCharsets.UTF_8)

@@ -3,7 +3,7 @@ package org.kysecurity.notes.storage
 import android.content.Context
 import org.json.JSONObject
 import org.kysecurity.notes.core.ServerIdentityRecord
-import org.kysecurity.notes.core.deleteFully
+import org.kysecurity.notes.core.deleteWithTemp
 import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
 import org.kysecurity.notes.core.keyring.KeyringProtocol
 import java.io.File
@@ -17,7 +17,7 @@ import java.security.MessageDigest
  * `(origin, userId)`. Lets cold-start unlock succeed offline once [KeyringSubkeyStore] unwraps
  * the 32-byte subkey under `setUnlockedDeviceRequired(true)` (and D1 auth when enabled).
  */
-class KeyringIdentityCache(private val dir: File) {
+class KeyringIdentityCache(internal val dir: File) {
     constructor(context: Context) : this(File(context.noBackupFilesDir, DIR_NAME))
 
     @Synchronized
@@ -78,7 +78,7 @@ class KeyringIdentityCache(private val dir: File) {
     fun clear(origin: String, userId: String): Boolean {
         val norm = KeyringOriginPolicy.normalizeOrigin(origin)
         if (norm.isBlank() || userId.isBlank()) return true
-        return deleteFully(fileFor(norm, userId))
+        return deleteWithTemp(fileFor(norm, userId))
     }
 
     @Synchronized

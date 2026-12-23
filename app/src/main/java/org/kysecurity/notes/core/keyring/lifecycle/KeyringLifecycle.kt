@@ -1136,7 +1136,7 @@ class KeyringLifecycle(
             "This account uses a legacy encryption identity that cannot be unlocked with the suite keyring."
         const val PAUSED_REFUSED = "Your session ended. Sign in again with the same account. Your notes and drafts are still on this device."
         const val PAUSED_OUTAGE = "The server could not be reached for 24 hours. Your notes and drafts are still on this device and open again once it answers."
-        const val WIPE_UNFINISHED = "Some data of a signed-out account could not be deleted yet. Try again."
+        const val WIPE_UNFINISHED = "Some data of a signed-out account could not be deleted yet. The app will finish this later, before the next sign-in."
         const val WIPES_UNREADABLE = "The list of signed-out accounts on this device is damaged, so the app can't delete their data or sign in. " +
             "Clear this app's storage in Android's settings, then sign in again. Notes on the server are safe. Drafts on this device that were not sent are lost."
         const val SIGN_OUT_FAILED = "Could not start signing out. Nothing was deleted. Try again."
