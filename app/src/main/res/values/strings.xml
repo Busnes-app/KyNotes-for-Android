@@ -146,4 +146,13 @@
     <string name="keyring_device_lock_unavailable">Set a device PIN, pattern, password, or biometric lock in Android settings first.</string>
     <string name="keyring_locked_title">Encryption keys locked</string>
     <string name="keyring_checking_server_body">Checking whether this server needs keyring sign-in. Try again.</string>
+    <string name="unreadable_title">Your saved account can\'t be opened</string>
+    <string name="unreadable_body">Its notes are still on this phone. The phone may only have locked its key storage for a moment, so try again first, or restart the phone.</string>
+    <string name="unreadable_body_lost">The phone no longer has the key for it. Notes and drafts on this phone that were not sent can\'t be opened any more. Notes on the server are safe: remove the old data and sign in again to see them.</string>
+    <string name="signout_confirm_title">Sign out?</string>
+    <string name="signout_confirm_body">This deletes this account\'s notes, drafts and keys from this phone. Notes that were not sent yet are lost. Notes on the server stay.</string>
+    <string name="unreadable_remove">Remove the old data from this phone</string>
+    <string name="unreadable_confirm_title">Remove the old data?</string>
+    <string name="unreadable_confirm_body">This deletes all notes, drafts and keys this app keeps on this phone. Notes that were not sent yet are lost. Notes on the server stay, and you see them again when you sign in. The server may still list this phone until you remove it there.</string>
+    <string name="unreadable_confirm">Remove</string>
 </resources>

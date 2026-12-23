@@ -278,6 +278,13 @@ class EncryptedNoteCache internal constructor(
         return files.map(::deleteFully).all { it }
     }
 
+    /** Deletes every account's cache and drafts. False if any is left. */
+    @Synchronized
+    fun clearAll(): Boolean {
+        unreadableDraftScopes.clear()
+        return (dir.listFiles().orEmpty().toList() + listOfNotNull(legacyFile)).map(::deleteFully).all { it }
+    }
+
     private fun normalizeOrigin(origin: String): String = origin.trim().trimEnd('/').lowercase()
 
     private fun scopeHash(normOrigin: String, userId: String): String {

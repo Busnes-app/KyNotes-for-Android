@@ -15,6 +15,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -77,6 +78,10 @@ fun SignInScreen(
     onDismissKeyringState: () -> Unit = {},
     signOutNotice: SignOutNotice? = null,
     onDismissSignOutNotice: () -> Unit = {},
+    savedUnreadable: Boolean = false,
+    savedKeyLost: Boolean = false,
+    onRetryUnreadable: () -> Unit = {},
+    onRemoveUnreadable: () -> Unit = {},
 ) {
     val isHostedKrotri = BuildConfig.DEFAULT_HOSTED
     var showPairStep by rememberSaveable { mutableStateOf(false) }
@@ -143,6 +148,10 @@ fun SignInScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 signOutNotice?.let { SignOutNoticeCard(it, onDismissSignOutNotice) }
+                if (savedUnreadable) {
+                    UnreadableAccountCard(savedKeyLost, busy, errorMessage, onRetryUnreadable, onRemoveUnreadable)
+                    return@Column
+                }
 
                 when (val ks = keyringState) {
                     is KeyringUiState.NoCallback -> {
@@ -697,4 +706,53 @@ internal fun SignOutNoticeCard(notice: SignOutNotice, onDismiss: () -> Unit) {
             }
         }
     }
+}
+
+/** In place of every way to sign in: whose data this phone holds is not known, and nothing deletes it unasked. */
+@Composable
+internal fun UnreadableAccountCard(lost: Boolean, busy: Boolean, error: String?, onRetry: () -> Unit, onRemove: () -> Unit) {
+    var asking by rememberSaveable { mutableStateOf(false) }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(stringResource(R.string.unreadable_title), style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(if (lost) R.string.unreadable_body_lost else R.string.unreadable_body), style = MaterialTheme.typography.bodyMedium)
+            if (error != null) {
+                Text(error, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+            }
+            Button(onClick = onRetry, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.keyring_try_again))
+            }
+            TextButton(onClick = { asking = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.unreadable_remove))
+            }
+        }
+    }
+    if (asking) {
+        AlertDialog(
+            onDismissRequest = { asking = false },
+            title = { Text(stringResource(R.string.unreadable_confirm_title)) },
+            text = { Text(stringResource(R.string.unreadable_confirm_body)) },
+            confirmButton = {
+                Button(onClick = { asking = false; onRemove() }) { Text(stringResource(R.string.unreadable_confirm)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { asking = false }) { Text(stringResource(R.string.keys_not_now)) }
+            },
+        )
+    }
+}
+
+/** Asks before a sign-out deletes the account's data. */
+@Composable
+internal fun SignOutDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.signout_confirm_title)) },
+        text = { Text(stringResource(R.string.signout_confirm_body)) },
+        confirmButton = { Button(onClick = onConfirm) { Text(stringResource(R.string.action_sign_out)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.keys_not_now)) } },
+    )
 }

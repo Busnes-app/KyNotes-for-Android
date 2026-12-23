@@ -86,6 +86,10 @@ class IdentityVault internal constructor(
         if (file.exists()) file.delete()
     }
 
+    /** False if it is left behind. */
+    @Synchronized
+    fun clearAll(): Boolean = deleteWithTemp(file)
+
     /**
      * Deletes the identity unless it is sealed to another user. False if it is left behind, also
      * while the Keystore can't say whose it is: a passing fault must not cost another account's key.
