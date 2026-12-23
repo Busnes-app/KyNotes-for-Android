@@ -7,6 +7,10 @@ case $variant in
   *) echo "KYNOTES_VARIANT must be KrotriPlay, KrotriGithub, KrotriFdroid or KyFdroid." >&2; exit 1 ;;
 esac
 
+# shellcheck source=scripts/adb-limit.sh
+. "$(dirname "${BASH_SOURCE[0]}")/adb-limit.sh"
+trap stop_frozen_emulator EXIT
+
 # 0) Refuse to mutate lock-screen settings or set a test PIN on a physical device.
 is_qemu=$(adb shell getprop ro.kernel.qemu </dev/null 2>/dev/null | tr -d '\r')
 is_boot_qemu=$(adb shell getprop ro.boot.qemu </dev/null 2>/dev/null | tr -d '\r')
@@ -41,7 +45,7 @@ if ! adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'; then
   adb shell input text 1234 </dev/null
   adb shell input keyevent KEYCODE_ENTER </dev/null
   for _ in $(seq 1 15); do
-    if adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'; then
+    if ADB_LIMIT=10 adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'; then
       break
     fi
     sleep 1
@@ -52,7 +56,8 @@ adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'
 adb shell dumpsys power </dev/null | grep -q 'mWakefulness=Awake'
 
 # 4) Run the keyring lock-gate and Keystore device suites (APKs already assembled above).
-./gradlew --no-daemon "$@" "connected${variant}DebugAndroidTest" \
+#    They take under a minute in CI; Gradle would wait forever for a frozen emulator.
+with_limit "${DEVICE_TEST_LIMIT:-600}" ./gradlew --no-daemon "$@" "connected${variant}DebugAndroidTest" \
   -Pandroid.testInstrumentationRunnerArguments.class=org.kysecurity.notes.KeyringLockGateInstrumentedTest,org.kysecurity.notes.KeyringDeviceProofTest
 
 # 5) Confirm the emulator stayed unlocked throughout the entire test run.

@@ -80,6 +80,7 @@ Root owns the Gradle build, brand × channel flavors, security policy, CI workfl
     checkExportedComponentsKrotriFdroidStaging checkExportedComponentsKyFdroidStaging
   ```
 - Keyring instrumented device tests (Keystore, D1 `CryptoObject`, lock gate, `KeyringCallbackActivity`): `./scripts/run-keyring-device-tests.sh`
+- Scripts that use a device source `scripts/adb-limit.sh`, which gives every `adb` call a time limit (`ADB_LIMIT`, 60 s), so a frozen emulator fails the job within minutes. Wrap other calls that wait for the device in `with_limit`.
 - End-to-end client test against a real `kynotes-server` binary (with production push relays disabled):
   ```bash
   KYNOTES_SERVER_BIN=/path/to/kynotes-server PUSH_RELAY_URL= APNS_RELAY_URL= \
