@@ -31,7 +31,7 @@ class SafetyNumber private constructor(val app: String, private val digest: Byte
     companion object {
         const val DOMAIN = "ky-kt/safety-number/v1"
         const val NOTES_APP = "kynotes"
-        private val APPS = setOf("kymessages", "kynotes", "kydrive")
+        private val APPS = setOf("kymessages", "kynotes", "kydrive", "kypost")
         private val TEN_TO_60 = BigInteger.TEN.pow(60)
         private val HEX64 = Regex("[0-9a-f]{64}")
 
