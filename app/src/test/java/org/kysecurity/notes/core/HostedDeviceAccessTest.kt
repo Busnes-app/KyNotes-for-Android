@@ -231,6 +231,9 @@ class HostedDeviceAccessTest {
             assertTrue("$told", told.message.orEmpty().contains("may be left"))
             assertTrue(delete !in lines())
         }
+        // The server names another number than the key was sealed for: no such key exists.
+        val other = create(Answer(200, """{"keyGeneration":7}"""), Answer(200, "[${created.replace("\"keyGeneration\":0", "\"keyGeneration\":7")}]"))
+        assertTrue("$other", other.message.orEmpty().contains("may be left"))
         // It could not be deleted.
         answers[delete] = refusal(403, "reauthentication_required")
         assertTrue(create(Answer(502, "<html>"), Answer(200, "[$created]")).message.orEmpty().contains("may be left"))
