@@ -237,6 +237,69 @@ class AccountSwitchTest {
     }
 
     @Test
+    fun aRefusalTheDiskTakesNowhereNeedsASignInAfterARestart() = runTest {
+        val files = tmp.newFolder("files")
+        val notes = tmp.newFolder("no_backup")
+        val file = File(files, "kynotes_session.sealed")
+        var key: TestSeal? = TestSeal()
+        var keyStays = true
+        fun store() = SessionStore(
+            file,
+            { plain, aad -> (key ?: TestSeal().also { key = it }).seal(plain, aad) },
+            { sealed, aad -> (key ?: throw KeystoreKeyMissingException()).open(sealed, aad) },
+            File(notes, "kynotes_session.shut"),
+            dropKey = { if (!keyStays) key = null; key == null },
+        )
+        val sessions = store()
+        val fake = FakeApp().apply { store += "drafts" }
+        val app = object : HostedAppPort by fake {
+            override fun persistSession(session: HostedSession) = sessions.save(session.toStoredAccount())
+            override fun dropSavedSession(session: HostedSession) = sessions.shut()
+        }
+        val keyringServer = FakeServer().apply { check = SessionCheck.TRANSIENT_ERROR }
+        val vault = FakeVault().apply { seed() }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        fun start() = KeyringLifecycle(
+            server = keyringServer, vault = vault, app = app, restored = store().load()?.toHostedSession(),
+            scope = scope, actorDispatcher = dispatcher, workDispatcher = dispatcher,
+            callbackHosts = setOf("notes.example.test"), stagingEnabled = false, clock = { Fx.at(Fx.START_MS) },
+        ).also { it.start(); it.unlock() }
+
+        sessions.save(Fx.session(DeviceCredentialToken.encode("dev-1", "secret"), userId = alice).copy(verified = Fx.at(Fx.START_MS)).toStoredAccount())
+        val offline = start()
+        advanceUntilIdle()
+        assertTrue("ordinary offline use opens", offline.state.value is KeyringUiState.Ready)
+        assumeTrue(files.setWritable(false) && !files.canWrite() && notes.setWritable(false))
+        try {
+            assertFalse("a key that stays is reported", sessions.shut())
+            keyStays = false
+            val used = store().load()!!.toHostedSession()
+            offline.onRejection(used.origin, used.token, "session_expired", RequestOrder.next())
+            advanceUntilIdle()
+            assertEquals(KeyringLifecycle.PAUSED_REFUSED, (offline.state.value as KeyringUiState.Locked).reason)
+            assertTrue("the test needs a session that won't go", file.exists())
+            assertNull("no one can open it again", store().load())
+
+            fake.published = null
+            val restarted = start()
+            advanceUntilIdle()
+            assertFalse(restarted.state.value is KeyringUiState.Ready)
+            assertNull(fake.published)
+            assertTrue("notes and drafts stay", "drafts" in fake.store)
+            assertTrue(fake.wipedStores.isEmpty())
+            assertEquals(0, vault.wipes)
+        } finally {
+            files.setWritable(true)
+            notes.setWritable(true)
+        }
+        // The next sign-in is saved under a new key.
+        sessions.save(account(alice))
+        assertEquals(alice, store().load()?.userId)
+        scope.cancel()
+    }
+
+    @Test
     fun aSessionSavedByAnOlderVersionOpensAfterOneCheckAndLosesNothing() = runTest {
         val file = File(tmp.root, "kynotes_session.sealed")
         val note = File(tmp.root, "kynotes_session.shut")

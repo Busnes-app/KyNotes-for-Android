@@ -56,8 +56,12 @@ class SessionStore internal constructor(
     private val openBytes: (ByteArray, ByteArray) -> ByteArray,
     /** While it exists, the saved session starts paused: see [shut]. In another directory than [file]. */
     private val shutNote: File,
+    /** Deletes the key that seals [file] and nothing else. True only if it is gone. */
+    private val dropKey: () -> Boolean = { false },
 ) {
-    private constructor(file: File, cipher: KeystoreCipher, shutNote: File) : this(file, cipher::seal, cipher::open, shutNote)
+    private constructor(file: File, cipher: KeystoreCipher, shutNote: File) : this(
+        file, cipher::seal, cipher::open, shutNote, dropKey = { cipher.deleteKey(); !cipher.hasKey() },
+    )
 
     constructor(context: Context) : this(
         File(context.filesDir, "kynotes_session.sealed"),
@@ -165,10 +169,14 @@ class SessionStore internal constructor(
     /**
      * For a refusal that can't be saved: the saved session doesn't know of it. Deletes that session
      * or, if it won't go, leaves a note that makes it start paused, until [save] works again. The
-     * note needs no Keystore. False if neither is certainly on disk.
+     * note needs no Keystore. If the disk takes neither, the session's key goes: no one can open the
+     * session then, and the next start needs a sign-in. Notes, drafts and the identity have keys of
+     * their own. False if none of the three certainly worked.
      */
     @Synchronized
-    fun shut(): Boolean = deleteDurably(file) || runCatching { writeDurably(shutNote, byteArrayOf()) }.isSuccess
+    fun shut(): Boolean = deleteDurably(file) ||
+        runCatching { writeDurably(shutNote, byteArrayOf()) }.isSuccess ||
+        runCatching(dropKey).getOrDefault(false)
 
     /**
      * Deletes the saved session if it is [target]'s, or if no one can ever open it. False if it is

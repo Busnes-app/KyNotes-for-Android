@@ -120,7 +120,7 @@ interface HostedAppPort {
 
     /**
      * Deletes the saved copy of [session] and nothing else or, if it won't go, makes it start
-     * paused. False if it could still open after a restart.
+     * paused or unreadable for good. False if it could still open after a restart.
      */
     fun dropSavedSession(session: HostedSession): Boolean
 

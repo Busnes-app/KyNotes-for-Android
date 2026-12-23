@@ -974,6 +974,13 @@ class KeyringLifecycle(
             setState(locked(x.message ?: "Could not open encrypted notes storage.", s.origin))
             return
         }
+        // Opening takes a while, a device-lock prompt even longer: the confirmation may have run out meanwhile.
+        if (overdue(s)) {
+            runCatching { app.unpublish() }
+            hold(PAUSED_OUTAGE)
+            probe(s, restart = true)
+            return
+        }
         published = true
         _state.value = KeyringUiState.Ready(restored)
         try {

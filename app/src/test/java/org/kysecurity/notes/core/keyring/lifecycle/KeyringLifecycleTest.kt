@@ -7,6 +7,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -602,6 +603,34 @@ class KeyringLifecycleTest {
         server.checkGate!!.complete(Unit)
         advanceUntilIdle()
         assertEquals("a valid answer opens it again", KeyringUiState.Ready(2), lc.state.value)
+    }
+
+    @Test
+    fun anUnlockThatOutlastsThe24HoursNeverOpens() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        val seen = mutableListOf<KeyringUiState>()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { lc.state.collect { seen += it } }
+        advanceUntilIdle()
+        app.verifyGate = CompletableDeferred()
+        lc.unlock()
+        advanceUntilIdle()
+        assertEquals("confirmed when it began", KeyringUiState.Unlocking, lc.state.value)
+
+        nowMs += KeyringLifecycle.ACCESS_GRACE_MS
+        app.verifyGate!!.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_OUTAGE, (lc.state.value as KeyringUiState.Locked).reason)
+        assertTrue("$seen", seen.none { it is KeyringUiState.Ready })
+        assertNull("nothing stays published", app.published)
+        assertTrue(app.publishStates.isEmpty())
+        assertKept()
+
+        server.check = SessionCheck.VALID
+        lc.checkAccess()
+        advanceUntilIdle()
+        assertEquals("a valid answer opens it", KeyringUiState.Ready(2), lc.state.value)
     }
 
     @Test
