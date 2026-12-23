@@ -18,10 +18,12 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.kysecurity.notes.SignInController
 import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
+import org.kysecurity.notes.core.keyring.lifecycle.PhoneTime
 import org.kysecurity.notes.keyring.ServerMode
 import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.StoredAccount
 import java.io.File
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.security.SecureRandom
 import java.util.Base64
@@ -50,6 +52,7 @@ class PairedPhoneRemovalTest {
     private val identity = "GET /api/v1/me/identity"
     private val list = "GET /api/v1/containers"
     private val register = "POST /api/v1/devices/register"
+    private val revoke = "POST /api/v1/devices/self/revoke"
     private val login = "POST /api/v1/auth/login"
     private val removed = Answer(401, """{"error":{"code":"device_revoked","message":"removed"}}""")
 
@@ -59,7 +62,25 @@ class PairedPhoneRemovalTest {
     private var stuck = false
     private var now = 0L
     private val wiper by lazy {
-        AccountWiper(File(lists, "pending_wipes.json")) { t -> !stuck && deleteFully(dataOf(t.userId)) }
+        AccountWiper(File(lists, "pending_wipes.json")) { t ->
+            coordinator.invalidateForWipe(t.origin to t.userId) // as the app does
+            !stuck && deleteFully(dataOf(t.userId))
+        }
+    }
+    private var full = false
+    private val owedFile by lazy { File(lists, "owed_sign_outs") }
+
+    /** As in the app; each one is a start of it. */
+    private fun owedSignOuts() = OwedSignOutFile(owedFile, { b, _ -> b }, { b, _ -> b }, { false }).let { file ->
+        OwedSignOuts(
+            load = file::load,
+            save = file::save,
+            send = { api.revokeOwnDevice(it.origin, it.deviceId, it.deviceSecret, it.pin) },
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            dispatcher = Dispatchers.Unconfined,
+            now = { PhoneTime(elapsedMs = 1, boot = 1, wallMs = 1) },
+            wentThrough = { true },
+        )
     }
 
     @Before
@@ -109,8 +130,12 @@ class PairedPhoneRemovalTest {
         return SignInController(
             authApi = api,
             loadSession = { account },
-            saveSession = { dataOf(it.userId).writeText("signed in as ${it.deviceId}") },
-            clearSession = {},
+            saveSession = {
+                dataOf(it.userId).writeText("signed in as ${it.deviceId}")
+                if (full) throw IOException("The directory could not be synced")
+            },
+            clearSession = { if (full) dataOf("").delete() },
+            oweSignOut = { owedSignOuts().add(OwedSignOut(it.origin, it.pin, it.deviceId, it.deviceSecret)) },
             recordSignOut = ::record,
             recordRemoval = ::record,
             finishWipes = { wiper.finish { false } },
@@ -235,7 +260,8 @@ class PairedPhoneRemovalTest {
             val now = c.account.value!!
             assertTrue(wiper.finish { false })
             assertEquals("signed in as ${now.deviceId}", dataOf(now.userId).readText())
-            dataOf(now.userId).delete()
+            assertThrows(IllegalStateException::class.java) { c.saveHostedSignIn { error("beside another account") } }
+            c.signOut()
             c.saveHostedSignIn { saved = true }
             assertTrue(saved)
         }
@@ -254,6 +280,125 @@ class PairedPhoneRemovalTest {
         assertNull(c.account.value)
         assertTrue(data.list().orEmpty().isEmpty())
         assertEquals("the server is told", "POST /api/v1/devices/self/revoke", asked.last())
+    }
+
+    @Test
+    fun aPairingThatFailsAfterTheServerRegisteredThePhoneEndsThatAccess() {
+        val pair = PairUri(origin = origin, token = "tok", pin = null)
+        answers[register] = { Answer(200, """{"deviceId":"dev-2","deviceSecret":"sec-2","fingerprint":"fp-2"}""") }
+        var registeredMode: () -> ServerMode = { ServerMode.ORDINARY }
+        val mode = { if (register in asked) registeredMode() else ServerMode.ORDINARY }
+        val failures = listOf<() -> Unit>(
+            { registeredMode = { ServerMode.DENIED } },
+            { registeredMode = { error("the settings could not be read") } },
+            { registeredMode = { ServerMode.ORDINARY }; full = true },
+        )
+        for (fail in failures) {
+            fail()
+            answers.remove(revoke) // the server can't be reached
+            asked.clear()
+            val c = controller(account = null, mode = mode)
+            c.pairDevice(pair)
+            assertNull(c.account.value)
+            assertNotNull(c.error.value)
+            assertFalse("nothing of it is left", dataOf("").exists())
+            assertEquals(1, asked.count { it == revoke })
+            assertTrue("kept to tell the server later", owedFile.readText().contains("dev-2"))
+
+            answers[revoke] = { Answer(204, "") }
+            owedSignOuts().retry() // the next start of the app
+            assertEquals(2, asked.count { it == revoke })
+            assertFalse(owedFile.exists())
+        }
+    }
+
+    @Test
+    fun aPasswordSignInThatFailsAfterTheServerOpenedASessionEndsThatSession() {
+        val logout = "POST /api/v1/auth/logout"
+        answers["POST /api/v1/auth/login-params"] = { Answer(200, """{"loginSalt":"MDEyMzQ1Njc4OWFiY2RlZg==","iterations":600000}""") }
+        val good = """{"user":{"id":"usr-2","username":"bob","role":"member","accountKind":"user"},"identity":{"deviceId":"dev-9","orgId":"org-1","publicKey":"AA==","wrapAlg":"other"}}"""
+        var openedMode: () -> ServerMode = { ServerMode.ORDINARY }
+        val mode = { if (login in asked) openedMode() else ServerMode.ORDINARY }
+        val failures = listOf<() -> Unit>(
+            { answers[login] = { Answer(200, good.replace("\"user\"}", "\"admin\"}")) } },
+            { answers[login] = { Answer(200, "not json") } },
+            { answers[login] = { Answer(200, good) }; openedMode = { ServerMode.DENIED } },
+            { openedMode = { error("the settings could not be read") } },
+            { openedMode = { ServerMode.KEYRING }; full = true },
+        )
+        for (fail in failures) {
+            fail()
+            asked.clear()
+            val c = controller(account = null, mode = mode)
+            c.signInWithPassword(origin, "bob", "correct horse".toCharArray())
+            assertNull(c.account.value)
+            assertNotNull(c.error.value)
+            assertEquals(listOf(logout), asked.takeLast(1))
+        }
+    }
+
+    @Test
+    fun nobodyElseSignsInBeforeTheAccountOfThisPhoneHasEndedWithItsData() {
+        lateinit var c: SignInController
+        val pair = PairUri(origin = origin, token = "tok", pin = null)
+        answers[register] = { Answer(200, """{"deviceId":"dev-2","deviceSecret":"sec-2","fingerprint":"fp-2"}""") }
+        c = controller() // offline
+        // Somebody signs in while the server is saying that the first account was removed.
+        serverSays(removed)
+        answers[identity] = {
+            c.pairDevice(pair)
+            assertEquals(SignInController.SIGN_OUT_FIRST, c.error.value)
+            assertKept(c)
+            removed
+        }
+        asked.clear()
+        c.checkRemoval()
+        assertErased(c)
+        assertFalse("nothing was registered", register in asked)
+
+        serverSays(Answer(200, "[]"))
+        c.pairDevice(pair)
+        assertEquals("dev-2", c.account.value?.deviceId)
+        assertEquals("only the new account's data is here", listOf("signed in as dev-2"), data.listFiles().orEmpty().map { it.readText() })
+    }
+
+    @Test
+    fun aNewSessionForgetsWhenTheServerLastAcceptedTheOldOne() {
+        serverSays(Answer(200, "[]"))
+        val c = controller()
+        c.signOut()
+        // The same phone once more: only the session is new.
+        answers[register] = { Answer(200, """{"deviceId":"dev-1","deviceSecret":"sec-1","fingerprint":"fp-1"}""") }
+        c.pairDevice(PairUri(origin = origin, token = "tok", pin = null))
+        asked.clear()
+        c.checkRemoval()
+        assertEquals(pending, asked.first())
+    }
+
+    @Test
+    fun anAnswerThatArrivesAfterTheEndWritesNothing() {
+        val account = origin to ""
+        val requests = listOf<Pair<String, (SessionCredentials) -> Unit>>(
+            list to { client.listContainers(it) },
+            "DELETE /api/v1/containers/cnt-1" to { client.deleteContainer(it, "cnt-1") },
+        )
+        val ends = listOf<(SignInController) -> Unit>({ serverSays(removed); it.checkRemoval() }, { it.signOut() })
+        for ((line, request) in requests) {
+            for (end in ends) {
+                answers.remove(pending)
+                val c = controller()
+                val epoch = coordinator.currentEpoch()
+                answers[line] = {
+                    end(c)
+                    Answer(200, "[]")
+                }
+                request(creds.copy(isCurrent = { coordinator.isCurrent(epoch) }))
+                assertNull(c.account.value)
+                // Every write of the open screens goes through one of these two.
+                assertFalse(coordinator.writeIfCurrent(epoch) { error("written") })
+                assertFalse(coordinator.writeDrafts(epoch, account) { error("written") })
+            }
+        }
     }
 
     @Test

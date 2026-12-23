@@ -261,6 +261,7 @@ class AuthApi(
         require(cleanUser.isNotEmpty()) { "Enter your username or email" }
         val params = loginParams(origin, cleanUser, pin)
         val keys = LoginDerivation.deriveLoginKeys(password, params.loginSalt, params.iterations)
+        var session = "" to ""
         try {
             val payload = JSONObject()
                 .put("username", cleanUser)
@@ -271,6 +272,7 @@ class AuthApi(
                 keys.close()
                 throw toApiException(res)
             }
+            session = res.cookies["kynotes_session"].orEmpty() to res.cookies["csrf_token"].orEmpty()
             val json = parseJson(res.body)
             val userObj = json.optJSONObject("user")
                 ?: throw ApiException(res.status, "invalid_response", "Server omitted user profile")
@@ -309,6 +311,8 @@ class AuthApi(
             )
         } catch (t: Throwable) {
             keys.close()
+            // The server signed in, but this sign-in can't be used.
+            if (session.first.isNotEmpty()) runCatching { logout(origin, session.first, session.second, pin) }
             throw t
         }
     }

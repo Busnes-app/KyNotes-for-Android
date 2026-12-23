@@ -74,7 +74,7 @@ class SignInPersistenceTest {
                 },
             )
         }
-        assertEquals(listOf("clearSession", "saveIdentity", "saveSession", "clearIdentity"), order)
+        assertEquals(listOf("clearSession", "saveIdentity", "saveSession", "clearSession", "clearIdentity"), order)
         assertNull("Prior session must not remain after replacement failure", storedSession)
         assertNull("New identity must be rolled back after session save failure", storedIdentity)
         assertTrue(id.closed)
