@@ -32,6 +32,9 @@ class HostedDeviceAccessTest {
     private lateinit var server: HttpServer
     private val asked = LinkedBlockingQueue<Asked>()
     private val answers = HashMap<String, Answer>()
+
+    /** Answers given once each, before [answers]. */
+    private val once = LinkedBlockingQueue<Pair<String, Answer>>()
     private val api = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true)
     private val client = NotesClient(api)
     private val rng = SecureRandom()
@@ -50,7 +53,7 @@ class HostedDeviceAccessTest {
             fun header(name: String) = ex.requestHeaders.getFirst(name)
             ex.requestBody.readBytes()
             asked += Asked(line, header("X-Kynotes-Device-Id"), header("X-Kynotes-Device-Secret"), header("X-Kynotes-Key-Scheme"), header("Cookie"))
-            val a = answers[line] ?: Answer(500)
+            val a = once.firstOrNull { it.first == line }?.also(once::remove)?.second ?: answers[line] ?: Answer(500)
             val bytes = a.body.toByteArray()
             ex.responseHeaders.add("Content-Type", "application/json")
             ex.sendResponseHeaders(a.status, if (a.status == 204) -1 else bytes.size.toLong())
@@ -136,6 +139,32 @@ class HostedDeviceAccessTest {
             assertEquals(403, assertThrows(ApiException::class.java) { e.createNotebook(creds, "Plans") }.status)
         }
         assertEquals("DELETE /api/v1/containers/$notebook", lines().last())
+    }
+
+    @Test
+    fun aNotebooksNameIsSentOnceMoreWhenTheAnswerIsUnclear() {
+        val name = "PATCH /api/v1/containers/$notebook"
+        answers["POST /api/v1/containers"] = Answer(201, """{"id":"$notebook","kind":"workbook","keyGeneration":0,"metaVersion":0,"changeSeq":1}""")
+        answers["POST /api/v1/containers/$notebook/key-rotations"] = Answer(200, """{"keyGeneration":1}""")
+        fun create(vararg replies: Answer): Result<NotebookSnapshot> {
+            asked.clear()
+            replies.forEach { once += name to it }
+            return engine().use { e -> runCatching { e.createNotebook(creds, "Plans") } }
+        }
+        fun sends() = lines().count { it == name }
+
+        // It didn't arrive the first time, or it did and only its answer was lost.
+        for (second in listOf(Answer(200), refusal(409, "version_conflict"))) {
+            assertEquals("Plans", create(Answer(502), second).getOrThrow().notebook.name)
+            assertEquals(2, sends())
+        }
+        assertEquals(503, (create(Answer(502), Answer(503)).exceptionOrNull() as ApiException).status)
+        assertEquals(2, sends())
+        // A clear refusal is final, also a conflict nobody here caused.
+        for (clear in listOf(refusal(403, "forbidden"), refusal(409, "version_conflict"))) {
+            assertEquals(clear.status, (create(clear).exceptionOrNull() as ApiException).status)
+            assertEquals(1, sends())
+        }
     }
 
     @Test

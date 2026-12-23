@@ -2,6 +2,7 @@ package org.kysecurity.notes.core
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
@@ -271,13 +272,27 @@ class NotesSyncEngine(
             plaintext = metaJson.toByteArray(StandardCharsets.UTF_8),
             random = random,
         )
-        client.patchContainerMeta(
-            creds = creds,
-            containerId = created.id,
-            metaCiphertextB64 = b64.encodeToString(sealedMeta),
-            baseVersion = created.metaVersion,
-            keyGeneration = actualGen,
-        )
+        val sendName = {
+            client.patchContainerMeta(
+                creds = creds,
+                containerId = created.id,
+                metaCiphertextB64 = b64.encodeToString(sealedMeta),
+                baseVersion = created.metaVersion,
+                keyGeneration = actualGen,
+            )
+        }
+        try {
+            sendName()
+        } catch (e: IOException) {
+            // No answer, or none that says what happened: once more, so the notebook isn't left without a name.
+            if (e is ApiException && e.fromServer && e.status < 500) throw e
+            try {
+                sendName()
+            } catch (again: ApiException) {
+                // The first one had arrived after all.
+                if (again.code != "version_conflict") throw again
+            }
+        }
         keyrings[created.id] = mapOf(actualGen to contentKey)
         trust.containers[created.id] = ContainerTrustFloor(
             keyGeneration = actualGen,
