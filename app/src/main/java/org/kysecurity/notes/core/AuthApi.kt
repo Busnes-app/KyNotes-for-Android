@@ -545,7 +545,8 @@ class AuthApi(
                 res.status == 200 && path == PENDING_PATH && isPendingList(res) -> SessionCheckStatus.VALID
                 res.status != 401 && res.status != 403 -> SessionCheckStatus.TRANSIENT_ERROR
                 else -> when (serverErrorCode(res.headers, res.body)) {
-                    "device_revoked" -> SessionCheckStatus.REVOKED
+                    // Only a 401 may delete anything; with any other status it ends access and no more.
+                    "device_revoked" -> if (res.status == 401) SessionCheckStatus.REVOKED else SessionCheckStatus.EXPIRED
                     // An ended session says nothing about the device: a new sign-in opens everything again.
                     "session_revoked", "session_expired", "device_expired" -> SessionCheckStatus.EXPIRED
                     "unauthenticated" -> SessionCheckStatus.UNAUTHENTICATED

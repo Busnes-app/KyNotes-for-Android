@@ -3,6 +3,7 @@
 ## Unreleased
 
 - An unexpected server answer or an outage no longer deletes notes, drafts, keys or the sign-in on this phone. Access pauses instead, after a refusal, or when the server hasn't confirmed this phone since its last restart or for 24 hours; the phone's date and time settings play no part. It opens again as soon as the server answers. Only signing out, or a revocation of this phone that two server answers confirm, deletes one account's data. A deletion that can't finish is finished later, and the app says so.
+- A phone paired by QR code deletes its copy once the server confirms twice that the phone was removed from the account. Until now it kept the copy.
 - Signing out also ends this phone's own access on the server. The copy on this phone is deleted whatever the server answers, also offline. If the phone's storage is too full to note the sign-out, nothing is deleted, you stay signed in and the app says so. If the server can't be reached, the app keeps asking for up to 90 days and says so on the sign-in screen.
 - An edit the server can't take now, because it is too large, storage is full or the organization is paused, stays queued with the reason shown. It no longer holds up the other edits and the sync.
 - Hosted accounts show no share button: the server makes share links only in the browser. Self-hosted servers and the demo keep it.

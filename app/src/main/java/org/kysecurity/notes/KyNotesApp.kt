@@ -250,6 +250,10 @@ class KyNotesApp : Application() {
                 recordSignOut(account)
                 ordinary.clear()
             },
+            recordRemoval = { account ->
+                recordWipe(account)
+                ordinary.clear()
+            },
             // Only the lifecycle may delete the cached subkey: if that is what is left, ask it to.
             finishWipes = { wiper.finish { false }.also { if (!it) keyring.checkAccess() } },
             wipesUnreadable = { wiper.unreadable },

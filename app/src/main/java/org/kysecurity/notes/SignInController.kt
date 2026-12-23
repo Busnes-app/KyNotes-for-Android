@@ -14,6 +14,7 @@ import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.AuthenticatedRejection
 import org.kysecurity.notes.core.DemoNotes
 import org.kysecurity.notes.core.DeniedOriginException
+import org.kysecurity.notes.core.DeviceCredentialToken
 import org.kysecurity.notes.core.IdentityCrypto
 import org.kysecurity.notes.core.ManualPairRejection
 import org.kysecurity.notes.core.ManualPairRoute
@@ -22,6 +23,8 @@ import org.kysecurity.notes.core.PairUri
 import org.kysecurity.notes.core.ReviewExchangeResult
 import org.kysecurity.notes.core.ReviewFailure
 import org.kysecurity.notes.core.ReviewPairing
+import org.kysecurity.notes.core.SessionCheckStatus
+import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
 import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.notes.core.keyring.lifecycle.SignOutNotSavedException
 import org.kysecurity.notes.core.persistSignIn
@@ -63,6 +66,8 @@ class SignInController(
         clearSession()
         clearIdentity()
     },
+    /** As [recordSignOut], for a phone the server has removed: it needs to be told nothing. */
+    private val recordRemoval: (StoredAccount) -> Unit = recordSignOut,
     /** Runs every recorded wipe; false while one is unfinished. A new sign-in waits for it, so it never shares storage with one. */
     private val finishWipes: () -> Boolean = { true },
     /** The list of wipes is damaged for good; the error then says how to get out of it. */
@@ -107,11 +112,14 @@ class SignInController(
     private val sessionMutationLock = Any()
     private var sessionGeneration = 0L
 
+    private val removalCheck = Mutex()
+
     init {
-        hosted?.let { owner ->
-            authApi.onAuthenticatedRejection = owner::onRejection
-            authApi.onAuthenticatedSuccess = owner::onSuccess
+        authApi.onAuthenticatedRejection = { rejection ->
+            hosted?.onRejection(rejection)
+            pairedPhoneRefused(rejection)
         }
+        hosted?.let { owner -> authApi.onAuthenticatedSuccess = owner::onSuccess }
         if (_account.value != null) {
             validateRestoredSession()
         }
@@ -486,11 +494,54 @@ class SignInController(
         }
     }
 
+    /** The keyring lifecycle does this for hosted accounts. */
+    private fun pairedPhoneRefused(rejection: AuthenticatedRejection) {
+        if (rejection.statusCode != 401 || rejection.errorCode != "device_revoked") return
+        val refused = _account.value?.takeIf { it.isPairedPhone(rejection) } ?: return
+        scope.launch(ioDispatcher) {
+            if (!removalCheck.tryLock()) return@launch // one is under way
+            try {
+                eraseIfRemoved(refused)
+            } finally {
+                removalCheck.unlock()
+            }
+        }
+    }
+
+    private fun StoredAccount.isPairedPhone(rejection: AuthenticatedRejection): Boolean =
+        authMode == AuthMode.PAIRED_DEVICE && !hostedKeyring &&
+            KeyringOriginPolicy.normalizeOrigin(origin) == KeyringOriginPolicy.normalizeOrigin(rejection.origin) &&
+            DeviceCredentialToken.encode(deviceId, deviceSecret) == rejection.credentialToken
+
+    /**
+     * Deletes the account of a paired phone, but only once two endpoints say `401 device_revoked`.
+     * If the wipe can't be recorded, nothing is deleted and the next refusal tries again.
+     */
+    private fun eraseIfRemoved(refused: StoredAccount) {
+        val status = authApi.checkDeviceSessionStatus(refused.origin, refused.deviceId, refused.deviceSecret, refused.pin)
+        if (status != SessionCheckStatus.REVOKED) return
+        synchronized(sessionMutationLock) {
+            val current = _account.value ?: return
+            if (current.hostedKeyring || current.origin != refused.origin || current.deviceId != refused.deviceId ||
+                current.deviceSecret != refused.deviceSecret
+            ) {
+                return
+            }
+            if (runCatching { recordRemoval(current) }.isFailure) return
+            endedLocked()
+        }
+        _error.value = if (finishWipes()) PHONE_REMOVED else wipeProblem(KeyringLifecycle.WIPE_UNFINISHED)
+    }
+
     private fun endedLocked() {
         sessionGeneration++
         _awaitingSsoPair.value = false
         _error.value = null
         _restoredCheckFailed.value = false
         _account.value = null
+    }
+
+    companion object {
+        const val PHONE_REMOVED = "This phone was removed from your account, so its notes were deleted from this phone. Sign in again to use it."
     }
 }
