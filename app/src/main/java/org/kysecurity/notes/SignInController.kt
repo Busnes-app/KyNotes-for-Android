@@ -20,6 +20,7 @@ import org.kysecurity.notes.core.ManualPairRejection
 import org.kysecurity.notes.core.ManualPairRoute
 import org.kysecurity.notes.core.ManualPairRouter
 import org.kysecurity.notes.core.PairUri
+import org.kysecurity.notes.core.PasswordSignInResult
 import org.kysecurity.notes.core.ReviewExchangeResult
 import org.kysecurity.notes.core.ReviewFailure
 import org.kysecurity.notes.core.ReviewPairing
@@ -68,6 +69,8 @@ class SignInController(
     },
     /** As [recordSignOut], for a phone the server has removed: it needs to be told nothing. */
     private val recordRemoval: (StoredAccount) -> Unit = recordSignOut,
+    /** Ends a paired phone's access on the server, now or once it can be reached: its sign-in was never saved. */
+    private val oweSignOut: (StoredAccount) -> Unit = {},
     /** Runs every recorded wipe; false while one is unfinished. A new sign-in waits for it, so it never shares storage with one. */
     private val finishWipes: () -> Boolean = { true },
     /** The list of wipes is damaged for good; the error then says how to get out of it. */
@@ -112,14 +115,15 @@ class SignInController(
     private val validation = Mutex()
     /** Serializes session store and `_account` mutations between `validateNow()` and `signOut()`/sign-in. */
     private val sessionMutationLock = Any()
+    @Volatile
     private var sessionGeneration = 0L
 
     /** Guards the three below it. */
     private val removalLock = Any()
     private var removalCheckRuns = false
     private var askAgain = false
-    /** The paired phone the server last accepted, and when. */
-    private var accepted: Pair<String, Long>? = null
+    /** When the server last accepted this phone, and in which generation: any change of the session forgets it. */
+    private var accepted: Pair<Long, Long>? = null
 
     init {
         authApi.onAuthenticatedRejection = { rejection ->
@@ -225,67 +229,16 @@ class SignInController(
                 if (preMode == ServerMode.KEYRING && hosted != null) {
                     throw IllegalStateException("This server requires browser SSO sign-in.")
                 }
-                val (signedIn, held) = authApi.loginWithPassword(origin, username, password).use { res ->
-                    val mode = advertisesKeyring(res.origin, null)
-                    if (mode == ServerMode.DENIED) {
-                        runCatching { authApi.logout(res.origin, res.sessionCookie, res.csrfToken, null) }
-                        throw DeniedOriginException()
-                    }
-                    if (mode == ServerMode.KEYRING && hosted != null) {
-                        runCatching { authApi.logout(res.origin, res.sessionCookie, res.csrfToken, null) }
-                        throw IllegalStateException("This server requires browser SSO sign-in.")
-                    }
-                    val hostedKeyring = mode == ServerMode.KEYRING
-                    val unlocked = if (hostedKeyring) null else authApi.unlockOrCreatePasswordIdentity(res)
-                    val stored = StoredAccount(
-                        origin = res.origin,
-                        pin = null,
-                        authMode = AuthMode.SESSION,
-                        userId = res.user.id,
-                        username = res.user.username,
-                        role = res.user.role,
-                        sessionCookie = res.sessionCookie,
-                        csrfToken = res.csrfToken,
-                        deviceId = unlocked?.second ?: res.identityDeviceId ?: "",
-                        deviceSecret = "",
-                        deviceFingerprint = "",
-                        devicePrivateKeyB64 = "",
-                        orgId = unlocked?.third ?: res.identityOrgId ?: "",
-                        hostedKeyring = hostedKeyring,
-                        keyringClassified = mode != ServerMode.UNKNOWN,
-                    )
-                    val heldIdentity = unlocked?.let { (kp, devId, orgId) ->
-                        HeldIdentity(
-                            userId = res.user.id,
-                            deviceId = devId,
-                            orgId = orgId,
-                            keyPair = kp,
-                        )
-                    }
-                    stored to heldIdentity
-                }
-                synchronized(sessionMutationLock) {
+                authApi.loginWithPassword(origin, username, password).use { res ->
                     try {
-                        check(readyToSignIn() == startGen) { SIGN_IN_INTERRUPTED }
+                        savePasswordSignIn(res, startGen)
                     } catch (e: Exception) {
-                        held?.close()
+                        // One try: only the cookie can end this session, and the app doesn't keep it. Unused, it ends by itself.
                         scope.launch(ioDispatcher) {
-                            runCatching { authApi.logout(signedIn.origin, signedIn.sessionCookie, signedIn.csrfToken, null) }
+                            runCatching { authApi.logout(res.origin, res.sessionCookie, res.csrfToken, null) }
                         }
                         throw e
                     }
-                    sessionGeneration++
-                    persistSignIn(
-                        account = signedIn,
-                        identity = held,
-                        clearSession = clearSession,
-                        saveIdentity = saveIdentity,
-                        clearIdentity = clearIdentity,
-                        saveSession = saveSession,
-                    )
-                    _awaitingSsoPair.value = false
-                    _restoredCheckFailed.value = !signedIn.hostedKeyring && !signedIn.keyringClassified
-                    _account.value = signedIn
                 }
             } catch (e: Exception) {
                 _error.value = e.message ?: "Sign-in failed."
@@ -293,6 +246,55 @@ class SignInController(
                 password.fill('\u0000')
                 _busy.value = false
             }
+        }
+    }
+
+    /** Throws if the sign-in could not be saved; nothing of it is then left on the phone. */
+    private fun savePasswordSignIn(res: PasswordSignInResult, startGen: Long) {
+        val mode = advertisesKeyring(res.origin, null)
+        if (mode == ServerMode.DENIED) throw DeniedOriginException()
+        check(mode != ServerMode.KEYRING || hosted == null) { "This server requires browser SSO sign-in." }
+        val hostedKeyring = mode == ServerMode.KEYRING
+        val unlocked = if (hostedKeyring) null else authApi.unlockOrCreatePasswordIdentity(res)
+        val signedIn = StoredAccount(
+            origin = res.origin,
+            pin = null,
+            authMode = AuthMode.SESSION,
+            userId = res.user.id,
+            username = res.user.username,
+            role = res.user.role,
+            sessionCookie = res.sessionCookie,
+            csrfToken = res.csrfToken,
+            deviceId = unlocked?.second ?: res.identityDeviceId ?: "",
+            deviceSecret = "",
+            deviceFingerprint = "",
+            devicePrivateKeyB64 = "",
+            orgId = unlocked?.third ?: res.identityOrgId ?: "",
+            hostedKeyring = hostedKeyring,
+            keyringClassified = mode != ServerMode.UNKNOWN,
+        )
+        val held = unlocked?.let { (kp, devId, orgId) ->
+            HeldIdentity(userId = res.user.id, deviceId = devId, orgId = orgId, keyPair = kp)
+        }
+        synchronized(sessionMutationLock) {
+            try {
+                check(readyToSignIn() == startGen) { SIGN_IN_INTERRUPTED }
+            } catch (e: Exception) {
+                held?.close()
+                throw e
+            }
+            sessionGeneration++
+            persistSignIn(
+                account = signedIn,
+                identity = held,
+                clearSession = clearSession,
+                saveIdentity = saveIdentity,
+                clearIdentity = clearIdentity,
+                saveSession = saveSession,
+            )
+            _awaitingSsoPair.value = false
+            _restoredCheckFailed.value = !signedIn.hostedKeyring && !signedIn.keyringClassified
+            _account.value = signedIn
         }
     }
 
@@ -384,16 +386,19 @@ class SignInController(
 
     /**
      * The generation a sign-in starts from. Throws while a recorded wipe is unfinished: it could later
-     * take what the sign-in saves. Asked at the start and again, under the same lock, right before saving.
+     * take what the sign-in saves. Throws too while another account is signed in: that one must end first,
+     * with everything it stored. Asked at the start and again, under the same lock, right before saving.
      */
-    private fun readyToSignIn(): Long = synchronized(sessionMutationLock) {
+    private fun readyToSignIn(renewsHosted: Boolean = false): Long = synchronized(sessionMutationLock) {
         check(finishWipes()) { wipeProblem(KeyringLifecycle.WIPE_UNFINISHED) }
+        val current = _account.value
+        check(current == null || current.authMode == AuthMode.DEMO || (renewsHosted && current.hostedKeyring)) { SIGN_OUT_FIRST }
         sessionGeneration
     }
 
     /** Saves a sign-in the keyring lifecycle completed. Throws, saving nothing, while a recorded wipe is unfinished. */
     fun saveHostedSignIn(save: () -> Unit) = synchronized(sessionMutationLock) {
-        readyToSignIn()
+        readyToSignIn(renewsHosted = true)
         save()
     }
 
@@ -409,19 +414,12 @@ class SignInController(
         if (preMode == ServerMode.DENIED) {
             throw DeniedOriginException()
         }
-        val stored = IdentityCrypto.generatePqIdentity().use { kp ->
+        val registered = IdentityCrypto.generatePqIdentity().use { kp ->
             val b64 = Base64.getEncoder()
             val registered = authApi.registerPairedDevice(
                 pairUri = pairUri,
                 publicKeyBase64 = b64.encodeToString(kp.publicKey),
             )
-            val pinned = isHostedKeyringOrigin(registered.origin)
-            val mode = if (pinned) ServerMode.KEYRING else advertisesKeyring(registered.origin, registered.pin)
-            if (mode == ServerMode.DENIED) {
-                throw DeniedOriginException()
-            }
-            val hostedKeyring = mode == ServerMode.KEYRING
-            val unverifiedBuild = pinned && !isAppLinkVerified(registered.origin)
             StoredAccount(
                 origin = registered.origin,
                 pin = registered.pin,
@@ -435,30 +433,32 @@ class SignInController(
                 deviceSecret = registered.deviceSecret,
                 deviceFingerprint = registered.fingerprint,
                 devicePrivateKeyB64 = b64.encodeToString(kp.privateKey),
-                hostedKeyring = hostedKeyring,
-                keyringUnverifiedBuild = unverifiedBuild,
-                keyringState = if (unverifiedBuild) "locked" else "",
-                keyringClassified = mode != ServerMode.UNKNOWN,
             )
         }
+        try {
+            savePairing(registered, startGen)
+        } catch (e: Exception) {
+            if (_account.value?.deviceId != registered.deviceId) oweSignOut(registered)
+            throw e
+        }
+    }
+
+    /** Throws if the sign-in could not be saved; nothing of it is then left on the phone. */
+    private fun savePairing(registered: StoredAccount, startGen: Long) {
+        val pinned = isHostedKeyringOrigin(registered.origin)
+        val mode = if (pinned) ServerMode.KEYRING else advertisesKeyring(registered.origin, registered.pin)
+        if (mode == ServerMode.DENIED) {
+            throw DeniedOriginException()
+        }
+        val unverifiedBuild = pinned && !isAppLinkVerified(registered.origin)
+        val stored = registered.copy(
+            hostedKeyring = mode == ServerMode.KEYRING,
+            keyringUnverifiedBuild = unverifiedBuild,
+            keyringState = if (unverifiedBuild) "locked" else "",
+            keyringClassified = mode != ServerMode.UNKNOWN,
+        )
         synchronized(sessionMutationLock) {
-            try {
-                check(readyToSignIn() == startGen) { SIGN_IN_INTERRUPTED }
-            } catch (e: Exception) {
-                scope.launch(ioDispatcher) {
-                    runCatching { authApi.revokeOwnDevice(stored.origin, stored.deviceId, stored.deviceSecret, stored.pin) }
-                }
-                throw e
-            }
-            if (stored.hostedKeyring && hosted != null) {
-                saveSession(stored)
-                sessionGeneration++
-                _awaitingSsoPair.value = false
-                _restoredCheckFailed.value = false
-                _account.value = stored
-                hosted.adopt(stored)
-                return
-            }
+            check(readyToSignIn() == startGen) { SIGN_IN_INTERRUPTED }
             sessionGeneration++
             persistSignIn<StoredAccount, HeldIdentity>(
                 account = stored,
@@ -471,6 +471,7 @@ class SignInController(
             _awaitingSsoPair.value = false
             _restoredCheckFailed.value = !stored.hostedKeyring && !stored.keyringClassified
             _account.value = stored
+            if (stored.hostedKeyring) hosted?.adopt(stored)
         }
     }
 
@@ -536,9 +537,9 @@ class SignInController(
      * may send no other request that could be refused. The keyring lifecycle does this for hosted accounts.
      */
     fun checkRemoval() {
-        val token = _account.value?.pairedPhoneToken() ?: return
+        if (_account.value?.pairedPhoneToken() == null) return
         val recent = synchronized(removalLock) {
-            accepted?.let { (who, at) -> who == token && elapsedMs() - at in 0 until REMOVAL_CHECK_EVERY_MS } ?: false
+            accepted?.let { (session, at) -> session == sessionGeneration && elapsedMs() - at in 0 until REMOVAL_CHECK_EVERY_MS } ?: false
         }
         if (!recent) startRemovalCheck(refused = false)
     }
@@ -584,10 +585,11 @@ class SignInController(
      * If the wipe can't be recorded, nothing is deleted and the next check tries again.
      */
     private fun eraseIfRemoved() {
+        val session = sessionGeneration // before the account: a change in between only makes it ask again
         val asked = _account.value ?: return
         val token = asked.pairedPhoneToken() ?: return
         val status = authApi.checkDeviceSessionStatus(asked.origin, asked.deviceId, asked.deviceSecret, asked.pin)
-        synchronized(removalLock) { accepted = if (status == SessionCheckStatus.VALID) token to elapsedMs() else null }
+        synchronized(removalLock) { accepted = if (status == SessionCheckStatus.VALID) session to elapsedMs() else null }
         if (status != SessionCheckStatus.REVOKED) return
         val endedGen = synchronized(sessionMutationLock) {
             val current = _account.value ?: return
@@ -615,6 +617,7 @@ class SignInController(
     companion object {
         private const val REMOVAL_CHECK_EVERY_MS = 15 * 60 * 1000L
         const val SIGN_IN_INTERRUPTED = "This sign-in was interrupted. Try again."
+        const val SIGN_OUT_FIRST = "Another account is signed in. Sign out first."
         const val PHONE_REMOVED = "This phone was removed from your account, so its notes were deleted from this phone. Sign in again to use it."
     }
 }

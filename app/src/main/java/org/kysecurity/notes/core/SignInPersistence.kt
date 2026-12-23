@@ -27,6 +27,7 @@ fun <A, I : AutoCloseable> persistSignIn(
         try {
             saveSession(account)
         } catch (t: Throwable) {
+            runCatching { clearSession() } // it may be on disk all the same, if only the last step failed
             if (identitySaved) {
                 runCatching { clearIdentity() }
             }

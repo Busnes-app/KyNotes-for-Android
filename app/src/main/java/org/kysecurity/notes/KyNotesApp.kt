@@ -261,6 +261,7 @@ class KyNotesApp : Application() {
                 workspaceCoordinator.invalidate()
                 ordinary.clear()
             },
+            oweSignOut = { owedSignOuts.add(owed(it)) },
             // Only the lifecycle may delete the cached subkey: if that is what is left, ask it to.
             finishWipes = { wiper.finish { false }.also { if (!it) keyring.checkAccess() } },
             wipesUnreadable = { wiper.unreadable },
