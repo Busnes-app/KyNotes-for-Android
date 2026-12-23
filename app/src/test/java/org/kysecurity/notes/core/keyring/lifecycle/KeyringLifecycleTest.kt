@@ -540,6 +540,28 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun aPauseAfterTheAppWasStoppedMidSignInKeepsThatSignIn() = runTest {
+        for (check in listOf(SessionCheck.TRANSIENT_ERROR, SessionCheck.EXPIRED)) {
+            server.check = check
+            val lc = lifecycle(restored = Fx.session("tok-0"))
+            assertTrue(lc.beginSignIn(request()))
+            advanceUntilIdle()
+            assertTrue(lc.state.value is KeyringUiState.AwaitingBrowser)
+
+            nowMs = Fx.session("tok-0").verifiedAtMs + KeyringLifecycle.ACCESS_GRACE_MS
+            vault.pending = vault.pending!!.copy(expiresAtMs = nowMs + 60_000)
+            val relaunch = lifecycle(restored = Fx.session("tok-0"))
+            advanceUntilIdle()
+            assertTrue("$check pauses the old session", relaunch.state.value is KeyringUiState.Locked)
+            assertTrue("$check", relaunch.deliverCallback(server.callback()).await())
+            advanceUntilIdle()
+            assertEquals("$check", KeyringUiState.Ready(2), relaunch.state.value)
+            assertNull("$check: the sign-in is used once", vault.pending)
+            app.unpublish()
+        }
+    }
+
+    @Test
     fun aSessionWithoutARecordedSuccessStaysLockedUntilTheServerAccepts() = runTest {
         vault.seed()
         val lc = lifecycle(restored = Fx.session("tok-0").copy(verifiedAtMs = 0L))

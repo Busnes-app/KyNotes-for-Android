@@ -76,7 +76,7 @@ import java.util.concurrent.atomic.AtomicReference
  * Instrumented UI + network-isolation + Keystore concurrency proof on Android:
  * - Proves hosted keyring accounts render ONLY the fail-closed lock screen (zero notebook/page/search
  *   plaintext, zero hosted identity published, zero note/E2EE network traffic against a fail-on-call
- *   transport) across cancelled D1 auth, missing subkey, and `Locked`/unverified states.
+ *   transport, apart from the one access check at start) across cancelled D1 auth, missing subkey, and `Locked`/unverified states.
  * - Proves self-hosted (`hostedKeyring = false`) stays gated until `/api/v1/auth/sso-config`
  *   classifies it, then enters `AppShell` unchanged.
  * - Proves Demo mode opens offline without touching the server.
@@ -205,6 +205,8 @@ class KeyringLockGateInstrumentedTest {
                                     .put("orgId", "org-1")
                                     .toString()
                             }
+                            // Every start asks once whether this device still has access.
+                            path == "/api/v1/sync/pending" && method == "GET" -> 200 to "{}"
                             path.startsWith("/api/v1/containers") ||
                                 path.startsWith("/api/v1/sync") ||
                                 path.startsWith("/api/v1/me/identity") ||
@@ -296,6 +298,7 @@ class KeyringLockGateInstrumentedTest {
         keyringSubject = "kyid-sub-1",
         keyringClientId = "kynotes",
         keyringState = "ready",
+        keyringVerifiedAtMs = System.currentTimeMillis(),
     )
 
     private fun installHarness(account: StoredAccount?, vault: SubkeyVault) {

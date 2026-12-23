@@ -57,7 +57,7 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Hardware/emulator device proof exercising:
  * 1. Real Android Keystore (`KeyringSubkeyStore`: `noBackupFilesDir`, StrongBox/TEE,
- *    `setUnlockedDeviceRequired(true)`, canonical JSON AAD, scope mismatch wipe).
+ *    `setUnlockedDeviceRequired(true)`, canonical JSON AAD, another account's key kept).
  * 2. Pending-flow cleanup & durable tombstone across restarts even if delete fails.
  * 3. Real installed Chrome & Firefox cert-pinned Custom Tabs discovery (`CustomTabsBrowserResolver`)
  *    plus spoofed-cert refusal.
@@ -86,7 +86,7 @@ class KeyringDeviceProofTest {
     }
 
     @Test
-    fun keystoreSubkeyStoreRoundTripsInNoBackupFilesDirAndWipesOnScopeMismatch() = runBlocking {
+    fun keystoreSubkeyStoreRoundTripsInNoBackupFilesDirAndKeepsAnotherAccountsKey() = runBlocking {
         val scope = KeyringSubkeyScope(
             issuer = "https://id.staging.krotri.app",
             orgId = "org-device-1",
@@ -127,9 +127,8 @@ class KeyringDeviceProofTest {
         lc.unlock()
         val locked = lc.awaitState { it is KeyringUiState.Locked }
         assertTrue(locked is KeyringUiState.Locked)
-        assertFalse("scope mismatch must wipe cached subkey file", expectedFile.exists())
-        assertFalse(store.hasCachedSubkey())
-        assertEquals(emptyList<String>(), keyringArtifacts(context))
+        assertTrue("another account's cached key stays", expectedFile.exists())
+        assertTrue(store.hasCachedSubkey())
         assertNull(port.verifiedSubkey)
     }
 

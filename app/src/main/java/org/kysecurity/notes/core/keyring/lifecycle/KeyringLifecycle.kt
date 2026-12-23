@@ -840,7 +840,8 @@ class KeyringLifecycle(
         val s = session ?: return
         held = true
         if (signingIn()) return
-        bump(settle = null)
+        // A sign-in started before Android stopped the app may still come back from the browser.
+        bump(settle = null, dropSignIn = false)
         setState(locked(reason, KeyringOriginPolicy.normalizeOrigin(s.origin)))
     }
 
@@ -967,10 +968,10 @@ class KeyringLifecycle(
         }
     }
 
-    private fun bump(settle: String? = "This was interrupted. Try again.") {
+    private fun bump(settle: String? = "This was interrupted. Try again.", dropSignIn: Boolean = true) {
         epoch++
         closeFence()
-        clearFlow()
+        if (dropSignIn) clearFlow()
         if (!published && verifying != null) {
             // Wipe any identity staged by the cancelled epoch before a newer epoch can start;
             // stale events arriving later never call app.unpublish() so they cannot touch a newer Ready state.

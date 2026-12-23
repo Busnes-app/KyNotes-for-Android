@@ -63,6 +63,7 @@ internal fun hostedSession(
     deviceName = "Android",
     account = scope.account(),
     keyringState = "ready",
+    verifiedAtMs = System.currentTimeMillis(),
 )
 
 internal class RecordingPort(private val outcome: VerifyOutcome = VerifyOutcome.Verified(1)) : HostedAppPort {
