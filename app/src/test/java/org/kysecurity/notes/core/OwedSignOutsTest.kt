@@ -40,10 +40,11 @@ class OwedSignOutsTest {
     private var onSend: () -> Unit = {}
     private val sent = mutableListOf<String>()
 
-    /** What the next start of the app finds. */
+    /** What is on the phone now. */
     private var wipes: List<WipeTarget>? = emptyList()
     private var signedIn: Pair<String, String>? = phone.origin to phone.deviceId
     private var sessionUnread = false
+    private fun traces() = SignOutTraces(wipes, signedIn, sessionUnread)
     private val wipe = WipeTarget(phone.origin, "usr-1", phone.deviceId, hosted = true)
     private val answers = mutableMapOf<String, SignOutAnswer>()
 
@@ -66,7 +67,7 @@ class OwedSignOutsTest {
         scope = CoroutineScope(backgroundScope.coroutineContext + app),
         dispatcher = StandardTestDispatcher(testScheduler),
         now = { PhoneTime(wallMs = -1, elapsedMs = elapsed + testScheduler.currentTime, boot = boot) },
-        wentThrough = { signOutWentThrough(it, wipes, signedIn, sessionUnread) },
+        wentThrough = signOutSettler(traces(), ::traces),
     )
 
     @Test
@@ -283,6 +284,8 @@ class OwedSignOutsTest {
         list.signOut(phone) {
             recorded++
             assertEquals(listOf("dev-1"), disk!!.map { it.deviceId })
+            wipes = listOf(wipe) // written, but not certain yet: it may still be taken back
+            signedIn = null
             list.retry() // the person comes back to the app right now
             runCurrent()
             assertTrue("the phone is still signed in", sent.isEmpty())
@@ -404,6 +407,53 @@ class OwedSignOutsTest {
             assertTrue(sent.isEmpty())
             app.cancel()
         }
+    }
+
+    /** A start that can't tell, and then what a later try finds. */
+    private fun TestScope.undecidedThen(later: () -> Unit) {
+        for (unread in listOf<() -> Unit>({ wipes = null }, { signedIn = null; sessionUnread = true })) {
+            sent.clear()
+            stopped()
+            wipes = emptyList()
+            sessionUnread = false
+            signedIn = phone.origin to phone.deviceId
+            unread()
+            val app = app()
+            list(app).retry()
+            runCurrent()
+            assertFalse(disk!!.single().started)
+            assertTrue(sent.isEmpty())
+            wipes = emptyList()
+            sessionUnread = false
+            signedIn = phone.origin to phone.deviceId
+            later()
+            advanceTimeBy(5_001) // nobody starts the app again
+            app.cancel()
+        }
+    }
+
+    @Test
+    fun anUndecidedSignOutIsSentOnceItsWipeCanBeRead() = runTest {
+        undecidedThen {
+            wipes = listOf(wipe)
+            answers["dev-1"] = SignOutAnswer.Ended
+        }
+        assertEquals(listOf("dev-1"), sent)
+        assertTrue(disk!!.isEmpty())
+    }
+
+    @Test
+    fun anUndecidedSignOutGoesAwayOnceThePhoneProvesToBeSignedIn() = runTest {
+        undecidedThen {}
+        assertTrue(disk!!.isEmpty())
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun aNewSignInMeanwhileNeitherHidesTheOldOneNorIsTakenForIt() = runTest {
+        undecidedThen { signedIn = phone.origin to "dev-2" }
+        assertEquals("only the old access ends", listOf("dev-1"), sent)
+        assertEquals("dev-1", disk!!.single().deviceId)
     }
 
     @Test
