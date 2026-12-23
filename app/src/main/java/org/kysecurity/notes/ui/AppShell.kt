@@ -108,6 +108,7 @@ private data class SyncOutcome(
     val savedVersions: Map<DraftKey, Long>,
     val rejectedEdits: List<RejectedEdit>,
     val keyChanges: List<ColleagueKey> = emptyList(),
+    val keptBack: String? = null,
 )
 
 /**
@@ -344,6 +345,7 @@ fun AppShell(
                                 savedVersions = flush.savedVersions,
                                 rejectedEdits = flush.rejectedEdits,
                                 keyChanges = engine.colleagueKeys().filter { it.changedTo != null },
+                                keptBack = flush.keptBack,
                             )
                         } ?: SyncOutcome(
                             snapshots = NotesSyncEngine.applyOfflineOverlays(
@@ -369,6 +371,7 @@ fun AppShell(
                 val recoveredCopies = outcome.rejectedEdits.count { it.recoveredPageId != null }
                 val locallyPreserved = outcome.rejectedEdits.count { it.recoveredPageId == null }
                 syncStatus = when {
+                    outcome.keptBack != null -> "An edit isn't saved on the server yet: ${outcome.keptBack}"
                     locallyPreserved > 0 && recoveredCopies > 0 ->
                         "$recoveredCopies offline edit(s) recovered as copies; $locallyPreserved preserved in Recovered Offline Edits"
                     locallyPreserved > 0 ->
@@ -1117,6 +1120,7 @@ fun AppShell(
                             }
                         }
                     },
+                    canShare = !account.hostedKeyring,
                     onCreateShareLink = { page ->
                         if (isDemo) {
                             createdShareLink = CreatedShareLink(

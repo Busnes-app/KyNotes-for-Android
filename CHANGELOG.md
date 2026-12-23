@@ -3,6 +3,9 @@
 ## Unreleased
 
 - An unexpected server answer or an outage no longer deletes notes, drafts, keys or the sign-in on this phone. Access pauses instead, after a refusal, or when the server hasn't confirmed this phone since its last restart or for 24 hours; the phone's date and time settings play no part. It opens again as soon as the server answers. Only signing out, or a revocation of this phone that two server answers confirm, deletes one account's data. A deletion that can't finish is finished later, and the app says so.
+- Signing out also ends this phone's own access on the server. The copy on this phone is deleted whatever the server answers, also offline.
+- An edit the server can't take now, because storage is full or the organization is paused, stays queued with the reason shown. It no longer holds up the other edits and the sync.
+- Hosted accounts show no share button: the server makes share links only in the browser. Self-hosted servers and the demo keep it.
 - Unsent drafts are kept per account, so the last edit before a pause or an account switch is saved.
 - Krotri (`play`) operator line now reads "Krotri, built on Ky Technologies." (Krotri is a registered d/b/a; legal pages still name busnes.app LLC).
 - Settings → Colleague keys shows each colleague's fingerprint, the suite's shared v1 safety number (ky-primitives `kt.SafetyNumber`, `kynotes`) and a verified mark, with Mark as verified. A changed colleague key is now shown in a prompt instead of being ignored silently: nothing is opened from it or saved under a notebook key it sealed until you trust it, and the change clears the verified mark.

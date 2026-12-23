@@ -242,19 +242,26 @@ class NotesSyncEngine(
             senderDeviceId = identityDeviceId,
         )
         val b64 = Base64.getEncoder()
-        val actualGen = client.rotateKeys(
-            creds = creds,
-            containerId = created.id,
-            expectedGeneration = created.keyGeneration,
-            envelopes = listOf(
-                EnvelopeUpload(
-                    deviceId = identityDeviceId,
-                    keyGeneration = targetGen,
-                    alg = EnvelopeCrypto.PQ_ENVELOPE_ALG,
-                    envelopeB64 = b64.encodeToString(env),
+        val actualGen = try {
+            client.rotateKeys(
+                creds = creds,
+                containerId = created.id,
+                expectedGeneration = created.keyGeneration,
+                envelopes = listOf(
+                    EnvelopeUpload(
+                        deviceId = identityDeviceId,
+                        keyGeneration = targetGen,
+                        alg = EnvelopeCrypto.PQ_ENVELOPE_ALG,
+                        envelopeB64 = b64.encodeToString(env),
+                    ),
                 ),
-            ),
-        )
+            )
+        } catch (e: Exception) {
+            // Without a key it would stay an unusable "Untitled notebook". It is still empty, also
+            // if the key did arrive; a phone may delete only a blank one, so then the server keeps it.
+            runCatching { client.deleteContainer(creds, created.id) }
+            throw e
+        }
         val metaJson = JSONObject().put("name", cleanName).put("objects", 2).toString()
         val sealedMeta = NoteCrypto.sealContent(
             contentKey = contentKey,
@@ -592,6 +599,8 @@ class NotesSyncEngine(
         val savedPages: Map<DraftKey, NotePage> = emptyMap(),
         val rejectedEdits: List<RejectedEdit> = emptyList(),
         val createdCopies: Map<String, List<NotePage>> = emptyMap(),
+        /** Why an edit is still queued although the server answered, for example because storage is full. */
+        val keptBack: String? = null,
     )
 
     private sealed interface RecoveryAttempt {
@@ -620,6 +629,7 @@ class NotesSyncEngine(
         val savedVersions = LinkedHashMap<DraftKey, Long>()
         val savedPages = LinkedHashMap<DraftKey, NotePage>()
         val newlyRejected = mutableListOf<RejectedEdit>()
+        var keptBack: String? = null
         val createdCopiesByContainer = LinkedHashMap<String, LinkedHashMap<String, NotePage>>()
         fun recordCreatedCopies(containerId: String, copies: List<NotePage>) {
             if (copies.isEmpty()) return
@@ -763,6 +773,12 @@ class NotesSyncEngine(
                     }
                     continue
                 }
+                if (e.verdict == 409 || e.verdict == 413) {
+                    // Too large, storage full, or the notebook's key isn't here yet: this edit stays
+                    // queued, and the others and the sync after them go on.
+                    keptBack = keptBack ?: e.message
+                    continue
+                }
                 throw e
             }
             when (outcome) {
@@ -790,6 +806,7 @@ class NotesSyncEngine(
             savedPages = savedPages,
             rejectedEdits = newlyRejected,
             createdCopies = snapshotCreatedCopies(),
+            keptBack = keptBack,
         )
     }
 

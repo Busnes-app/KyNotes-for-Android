@@ -465,6 +465,13 @@ class SignInController(
             current
         }
         if (!finishWipes()) _error.value = wipeProblem(KeyringLifecycle.WIPE_UNFINISHED)
+        if (previous.authMode == AuthMode.PAIRED_DEVICE && previous.deviceId.isNotEmpty() && previous.deviceSecret.isNotEmpty()) {
+            scope.launch(ioDispatcher) {
+                runCatching {
+                    authApi.revokeOwnDevice(previous.origin, previous.deviceId, previous.deviceSecret, previous.pin)
+                }
+            }
+        }
         if (previous.authMode == AuthMode.SESSION && previous.sessionCookie.isNotEmpty()) {
             scope.launch(ioDispatcher) {
                 runCatching {

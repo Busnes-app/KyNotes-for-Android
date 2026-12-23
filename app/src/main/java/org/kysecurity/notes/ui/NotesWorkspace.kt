@@ -84,6 +84,8 @@ fun NotesWorkspace(
     onCreatePage: (String, String) -> Unit,
     onSavePage: (String, NotePage, PageDraft?) -> Unit,
     onDeletePage: (String, String) -> Unit,
+    /** False where the server makes share links only in the browser. */
+    canShare: Boolean = true,
     onCreateShareLink: (NotePage) -> Unit = {},
     onOpenAttachments: (String, NotePage) -> Unit = { _, _ -> },
 ) {
@@ -140,7 +142,7 @@ fun NotesWorkspace(
                 onBack = { onSelectPage(null) },
                 onSave = { updated, submitted -> onSavePage(activeSnapshot.notebook.id, updated, submitted) },
                 onDelete = { onDeletePage(activeSnapshot.notebook.id, activePage.id) },
-                onShare = { current -> onCreateShareLink(current) },
+                onShare = if (canShare) onCreateShareLink else null,
                 onAttachments = { current -> onOpenAttachments(activeSnapshot.notebook.id, current) },
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
@@ -340,7 +342,7 @@ fun NotesWorkspace(
                     onBack = {},
                     onSave = { updated, submitted -> onSavePage(activeSnapshot.notebook.id, updated, submitted) },
                     onDelete = { onDeletePage(activeSnapshot.notebook.id, activePage.id) },
-                    onShare = { current -> onCreateShareLink(current) },
+                    onShare = if (canShare) onCreateShareLink else null,
                     onAttachments = { current -> onOpenAttachments(activeSnapshot.notebook.id, current) },
                     modifier = Modifier.weight(1f).fillMaxHeight(),
                 )
@@ -367,7 +369,7 @@ private fun PageEditorPane(
     onBack: () -> Unit,
     onSave: (NotePage, PageDraft?) -> Unit,
     onDelete: () -> Unit,
-    onShare: (NotePage) -> Unit,
+    onShare: ((NotePage) -> Unit)?,
     onAttachments: (NotePage) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -403,8 +405,10 @@ private fun PageEditorPane(
                 IconButton(onClick = { onAttachments(page.copy(title = title, body = doc.toWireJson())) }) {
                     Icon(Icons.Rounded.AttachFile, contentDescription = stringResource(R.string.notes_attachments))
                 }
-                IconButton(onClick = { onShare(page.copy(title = title, body = doc.toWireJson())) }) {
-                    Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.notes_share_link))
+                if (onShare != null) {
+                    IconButton(onClick = { onShare(page.copy(title = title, body = doc.toWireJson())) }) {
+                        Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.notes_share_link))
+                    }
                 }
                 IconButton(
                     onClick = {

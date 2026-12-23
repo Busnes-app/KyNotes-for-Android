@@ -240,6 +240,8 @@ class RealServerTest {
                         SharingAndAttachments.openShareUrl(notesClient, shareLink.url, allowLoopbackHttp = true)
                     }
                     assertTrue("Revoked share link must fail to open", afterRevoke.isFailure)
+
+                    pairedPhoneEndsItsOwnAccess(authApi, credsB)
                 } finally {
                     idB.close()
                 }
@@ -251,6 +253,31 @@ class RealServerTest {
             proc.waitFor()
             dataDir.deleteRecursively()
         }
+    }
+
+    /** Pairs a phone from the browser session [web]; its sign-out ends that phone only. */
+    private fun pairedPhoneEndsItsOwnAccess(authApi: AuthApi, web: SessionCredentials) {
+        fun pair(): PairedDeviceResult {
+            val res = authApi.sendRaw(
+                web.origin, "POST", "/api/v1/devices/pairing-token",
+                bodyBytes = "{}".toByteArray(), headers = web.authHeaders(includeCsrf = true),
+            )
+            assertEquals(res.body, 200, res.status)
+            val uri = requireNotNull(PairUri.parse(JSONObject(res.body).getString("deepLink"), allowLoopbackHttp = true))
+            return IdentityCrypto.generatePqIdentity().use {
+                authApi.registerPairedDevice(uri, Base64.getEncoder().encodeToString(it.publicKey))
+            }
+        }
+        val phone = pair()
+        val other = pair()
+        fun status(p: PairedDeviceResult) = authApi.checkDeviceSessionStatus(web.origin, p.deviceId, p.deviceSecret)
+        assertEquals(SessionCheckStatus.VALID, status(phone))
+        // Older servers have no such route: the sign-out then ends the phone's own copy only.
+        val known = authApi.sendRaw(web.origin, "POST", "/api/v1/devices/self/revoke", notify = false).status !in setOf(404, 405)
+        println("server ends a phone's own access: $known")
+        authApi.revokeOwnDevice(web.origin, phone.deviceId, phone.deviceSecret)
+        assertEquals(if (known) SessionCheckStatus.REVOKED else SessionCheckStatus.VALID, status(phone))
+        assertEquals(SessionCheckStatus.VALID, status(other))
     }
 
     private fun waitForHealthAndSetupToken(origin: String, tokenFile: File, logFile: File) {
