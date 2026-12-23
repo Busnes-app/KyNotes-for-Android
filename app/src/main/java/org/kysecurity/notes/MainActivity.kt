@@ -274,6 +274,7 @@ class MainActivity : ComponentActivity() {
                                     keyringState = keyringState,
                                     requireDeviceLockForKeyring = requireDeviceLockForKeyring,
                                     onToggleRequireDeviceLockForKeyring = toggleRequireDeviceLock,
+                                    onOpenUrl = { url -> openExternalHttps(url) },
                                     onUnlockKeyring = {
                                         showSettings = false
                                         val locked = keyringState as? KeyringUiState.Locked
@@ -382,6 +383,7 @@ class MainActivity : ComponentActivity() {
                                 keyringState = keyringState,
                                 requireDeviceLockForKeyring = requireDeviceLockForKeyring,
                                 onToggleRequireDeviceLockForKeyring = toggleRequireDeviceLock,
+                                onOpenUrl = { url -> openExternalHttps(url) },
                                 onUnlockKeyring = {
                                     showSettings = false
                                     app.keyring.unlock()
