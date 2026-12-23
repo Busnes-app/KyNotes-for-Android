@@ -30,6 +30,8 @@ class UnreadableAccountTest {
     private val retry = app.getString(R.string.keyring_try_again)
     private val remove = app.getString(R.string.unreadable_remove)
     private lateinit var backup: KyNotesApp.TestHarnessBackup
+    /** The first way in on the screen for signing in. */
+    private val signIn = app.getString(if (BuildConfig.DEFAULT_HOSTED) R.string.signin_try_demo else R.string.signin_continue)
     private lateinit var saved: ByteArray
 
     @Before
@@ -55,7 +57,7 @@ class UnreadableAccountTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             click(retry)
             await(SignInController.STILL_UNREADABLE)
-            assertNull("there is no way to sign in", find(app.getString(R.string.signin_try_demo)))
+            assertNull("there is no way to sign in", find(signIn))
             assertTrue(session.exists() && notes.exists())
 
             session.writeBytes(saved)
@@ -87,7 +89,7 @@ class UnreadableAccountTest {
                 await(app.getString(R.string.signout_confirm_body))
 
                 publish(null) // the account ends while the question is open
-                await(app.getString(R.string.signin_try_demo))
+                await(signIn)
                 publish(account(next))
                 await(app.getString(R.string.action_sign_out))
                 assertNull("$next is asked nothing", find(app.getString(R.string.signout_confirm_body)))
@@ -110,7 +112,7 @@ class UnreadableAccountTest {
 
             click(remove)
             click(app.getString(R.string.unreadable_confirm))
-            await(app.getString(R.string.signin_try_demo))
+            await(signIn)
             waitUntil("nothing is left") { !session.exists() && !notes.exists() }
             assertFalse(app.signInController.unreadable.value)
         }

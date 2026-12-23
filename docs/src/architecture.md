@@ -8,8 +8,8 @@
 
 ## External inputs and URI formats
 
-- **Device pairing (`PairUri.parse`):** `kynotes://pair?host=https://...&token=<payload>.<hmac>[&pin=sha256/<b64>]` (max 2,048 chars).
-- **Review pairing (`krotri` brand only):** `KR-` 100+-bit Crockford codes sent exclusively to `https://id.demo.krotri.app/review/pair`, requiring returned origin `https://notes.demo.krotri.app`.
+- **Device pairing (`PairUri.parse`, switched off by `PAIRING_OFFERED`):** `kynotes://pair?host=https://...&token=<payload>.<hmac>[&pin=sha256/<b64>]` (max 2,048 chars).
+- **Review pairing (`krotri` brand only, switched off with it):** `KR-` 100+-bit Crockford codes sent exclusively to `https://id.demo.krotri.app/review/pair`, requiring returned origin `https://notes.demo.krotri.app`.
 
 ## Server HTTP API surface
 

@@ -5,7 +5,7 @@
 
 Native Android client (`org.kysecurity.notes`) for end-to-end encrypted `KyNotes-server` notebooks, built with Material 3 and Jetpack Compose.
 
-This is pre-release software. Read the [documentation manual](docs/src/introduction.md) for setup, pairing, encrypted notebooks, colleague key verification, troubleshooting, and API reference. Report bugs or request features in [Issues](https://github.com/Busnes-app/KyNotes-for-Android/issues).
+This is pre-release software. Read the [documentation manual](docs/src/introduction.md) for setup, encrypted notebooks, colleague key verification, troubleshooting, and API reference. Report bugs or request features in [Issues](https://github.com/Busnes-app/KyNotes-for-Android/issues).
 
 ## Build Flavors
 
@@ -22,8 +22,8 @@ All four variants share the application ID `org.kysecurity.notes`. None of the v
 
 ## Features
 
-- **Sign-in & pairing:**
-  - Hosted (`Krotri Account` / `KyIdentity`) OIDC sign-in via the system browser and QR device pairing (`kynotes://pair?...`).
+- **Sign-in:**
+  - Hosted (`Krotri Account` / `KyIdentity`) OIDC sign-in via the system browser. Pairing by QR code is [not offered yet](docs/src/pairing.md).
   - Self-hosted email-first route detection (`POST /api/v1/auth/sign-in-route`) with PBKDF2-SHA256 password-derived sign-in (`POST /api/v1/auth/login-params`, `POST /api/v1/auth/login`) so raw passwords never leave the device.
 - **End-to-end encrypted notebooks & rich-text editing:**
   - OneNote-style notebooks, section groups, sections, and pages sealed with `X-Wing` (ML-KEM-768 + X25519) + `ML-DSA-65 + Ed25519` envelopes and AES-256-GCM content v2.

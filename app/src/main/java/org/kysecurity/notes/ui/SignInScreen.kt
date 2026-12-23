@@ -82,6 +82,7 @@ fun SignInScreen(
     savedKeyLost: Boolean = false,
     onRetryUnreadable: () -> Unit = {},
     onRemoveUnreadable: () -> Unit = {},
+    pairingOffered: Boolean = BuildConfig.PAIRING_OFFERED,
 ) {
     val isHostedKrotri = BuildConfig.DEFAULT_HOSTED
     var showPairStep by rememberSaveable { mutableStateOf(false) }
@@ -100,6 +101,7 @@ fun SignInScreen(
     val busy = localBusy || signInBusy || keyringBusy
     val errorMessage = localError ?: signInError
     val noBrowserError = stringResource(R.string.signin_no_browser)
+    val ssoUnavailable = stringResource(R.string.signin_sso_unavailable, BuildConfig.BRAND_NAME)
     val noBrowserForPage = stringResource(R.string.legal_no_browser)
     val scope = rememberCoroutineScope()
 
@@ -108,7 +110,9 @@ fun SignInScreen(
         onClearSignInError()
     }
 
-    if (pendingScannedPairUri != null) {
+    if (!pairingOffered) {
+        showPairStep = false // also one an earlier version saved
+    } else if (pendingScannedPairUri != null) {
         pairUriText = pendingScannedPairUri
         showPairStep = true
         onClearScannedPairUri()
@@ -247,15 +251,17 @@ fun SignInScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                OutlinedButton(
-                                    onClick = {
-                                        onDismissKeyringState()
-                                        showPairStep = true
-                                    },
-                                    enabled = !busy,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(stringResource(R.string.keyring_unverified_continue_qr))
+                                if (pairingOffered) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onDismissKeyringState()
+                                            showPairStep = true
+                                        },
+                                        enabled = !busy,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(stringResource(R.string.keyring_unverified_continue_qr))
+                                    }
                                 }
                             }
                         }
@@ -449,7 +455,9 @@ fun SignInScreen(
                                         clearErrors()
                                         val hostedOrigin = BuildConfig.HOSTED_ORIGIN
                                         if (!onStartKeyringSignIn(hostedOrigin, null, false)) {
-                                            if (onOpenBrowserUrl(authApi.oidcLoginUrl(hostedOrigin))) {
+                                            if (!pairingOffered) {
+                                                localError = ssoUnavailable
+                                            } else if (onOpenBrowserUrl(authApi.oidcLoginUrl(hostedOrigin))) {
                                                 onBrowserSsoOpened()
                                                 showPairStep = true
                                             } else {
@@ -462,27 +470,29 @@ fun SignInScreen(
                                 ) {
                                     Text(stringResource(R.string.signin_with_account, BuildConfig.ACCOUNT_BRAND_NAME))
                                 }
-                                OutlinedButton(
-                                    onClick = {
-                                        showPairStep = true
-                                        clearErrors()
-                                    },
-                                    enabled = !busy,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(stringResource(R.string.signin_enter_pair_link))
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        showPairStep = true
-                                        onRequestScanQr()
-                                    },
-                                    enabled = !busy,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
-                                    Spacer(Modifier.padding(horizontal = 4.dp))
-                                    Text(stringResource(R.string.signin_scan_qr))
+                                if (pairingOffered) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            showPairStep = true
+                                            clearErrors()
+                                        },
+                                        enabled = !busy,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(stringResource(R.string.signin_enter_pair_link))
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            showPairStep = true
+                                            onRequestScanQr()
+                                        },
+                                        enabled = !busy,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
+                                        Spacer(Modifier.padding(horizontal = 4.dp))
+                                        Text(stringResource(R.string.signin_scan_qr))
+                                    }
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -620,13 +630,21 @@ fun SignInScreen(
                                         }
                                     }
 
-                                    SignInRouteKind.SSO -> {
+                                    SignInRouteKind.SSO -> if (!pairingOffered && !browserSignInPossible(serverUrl)) {
+                                        Text(
+                                            text = ssoUnavailable,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    } else {
                                         Button(
                                             onClick = {
                                                 clearErrors()
                                                 val origin = PairUri.parseOrigin(serverUrl) ?: return@Button
                                                 if (!onStartKeyringSignIn(origin, detectedSsoConfig, false)) {
-                                                    if (onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
+                                                    if (!pairingOffered) {
+                                                        localError = ssoUnavailable
+                                                    } else if (onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
                                                         onBrowserSsoOpened()
                                                         showPairStep = true
                                                     } else {
@@ -637,30 +655,34 @@ fun SignInScreen(
                                             enabled = !busy,
                                             modifier = Modifier.fillMaxWidth(),
                                         ) {
-                                            Text(stringResource(R.string.signin_open_sso))
+                                            Text(stringResource(if (pairingOffered) R.string.signin_open_sso else R.string.signin_open_sso_only))
                                         }
-                                        OutlinedButton(
-                                            onClick = {
-                                                showPairStep = true
-                                                onRequestScanQr()
-                                            },
-                                            enabled = !busy,
-                                            modifier = Modifier.fillMaxWidth(),
-                                        ) {
-                                            Text(stringResource(R.string.signin_scan_qr))
+                                        if (pairingOffered) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    showPairStep = true
+                                                    onRequestScanQr()
+                                                },
+                                                enabled = !busy,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) {
+                                                Text(stringResource(R.string.signin_scan_qr))
+                                            }
                                         }
                                     }
                                 }
 
-                                TextButton(
-                                    onClick = {
-                                        showPairStep = true
-                                        clearErrors()
-                                    },
-                                    enabled = !busy,
-                                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                                ) {
-                                    Text(stringResource(R.string.signin_pair_instead))
+                                if (pairingOffered) {
+                                    TextButton(
+                                        onClick = {
+                                            showPairStep = true
+                                            clearErrors()
+                                        },
+                                        enabled = !busy,
+                                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                                    ) {
+                                        Text(stringResource(R.string.signin_pair_instead))
+                                    }
                                 }
                             }
                         }
@@ -686,6 +708,12 @@ fun SignInScreen(
             }
         }
     }
+}
+
+/** Whether this build can finish a sign-in in the browser by itself: only the host its verified link belongs to. */
+internal fun browserSignInPossible(serverUrl: String): Boolean {
+    val host = PairUri.parseOrigin(serverUrl)?.let(KeyringOriginPolicy::hostOf)
+    return host != null && host == KeyringOriginPolicy.callbackHost(BuildConfig.IS_STAGING)
 }
 
 /** Everything on this phone is deleted already; this is only about the server. */
