@@ -191,7 +191,7 @@ fun StoredAccount.toHostedSession(): HostedSession {
         account = if (keyringIssuer.isBlank()) null else KeyringAccount(keyringIssuer, keyringOrgId, keyringSubject, keyringClientId),
         keyringState = keyringState,
         paused = keyringPaused,
-        verifiedAtMs = keyringVerifiedAtMs,
+        verified = keyringVerified,
     )
 }
 
@@ -221,7 +221,7 @@ fun HostedSession.toStoredAccount(): StoredAccount {
         keyringClientId = account?.clientId.orEmpty(),
         keyringState = keyringState,
         keyringPaused = paused,
-        keyringVerifiedAtMs = verifiedAtMs,
+        keyringVerified = verified,
     )
 }
 

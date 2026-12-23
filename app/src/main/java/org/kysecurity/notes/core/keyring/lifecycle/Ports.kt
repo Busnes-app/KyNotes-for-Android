@@ -31,6 +31,16 @@ data class KeyringAccount(
 
 data class SessionIdentity(val origin: String, val token: String)
 
+/** The phone's clocks, read together. */
+data class PhoneTime(
+    /** The wall clock, which the person can set. */
+    val wallMs: Long,
+    /** Since the phone started, asleep or not; nobody can set it. */
+    val elapsedMs: Long,
+    /** Which start of the phone [elapsedMs] counts from. */
+    val boot: Int,
+)
+
 /** A hosted keyring session. Only [KeyringLifecycle] creates, persists or clears one. */
 data class HostedSession(
     val origin: String,
@@ -44,8 +54,8 @@ data class HostedSession(
     val keyringState: String = "",
     /** The server refused this session: locked, with everything kept, until a newer success. */
     val paused: Boolean = false,
-    /** When the server last accepted this session, by this device's clock; 0 if never, which keeps it locked. */
-    val verifiedAtMs: Long = 0L,
+    /** When the server last accepted this session; null if never or not known, which keeps it locked. */
+    val verified: PhoneTime? = null,
 ) {
     val identity: SessionIdentity get() = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token)
 }

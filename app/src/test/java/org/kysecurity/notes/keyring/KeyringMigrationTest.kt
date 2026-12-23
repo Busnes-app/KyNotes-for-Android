@@ -17,7 +17,9 @@ import org.kysecurity.notes.core.keyring.KeyringUiState
 import org.kysecurity.notes.core.keyring.lifecycle.FakeApp
 import org.kysecurity.notes.core.keyring.lifecycle.FakeServer
 import org.kysecurity.notes.core.keyring.lifecycle.FakeVault
+import org.kysecurity.notes.core.keyring.lifecycle.Fx
 import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
+import org.kysecurity.notes.core.keyring.lifecycle.PhoneTime
 import org.kysecurity.notes.core.keyring.lifecycle.RequestOrder
 import org.kysecurity.notes.core.keyring.lifecycle.SessionCheck
 import org.kysecurity.notes.storage.AuthMode
@@ -67,7 +69,7 @@ class KeyringMigrationTest {
         val scope = CoroutineScope(d + SupervisorJob())
         val restored = saved(KeyringOriginPolicy.PROD_NOTES_ORIGIN).migratedToKeyring(false).toHostedSession()
         val server = FakeServer()
-        val lc = KeyringLifecycle(server, vault, app, restored, scope, d, d, callbackHosts = setOf("notes.krotri.app"))
+        val lc = KeyringLifecycle(server, vault, app, restored, scope, d, d, callbackHosts = setOf("notes.krotri.app"), clock = { Fx.at(Fx.START_MS) })
         lc.start()
         lc.unlock()
         advanceUntilIdle()
@@ -90,7 +92,7 @@ class KeyringMigrationTest {
     @Test
     fun pauseAndLastSuccessSurviveTheSavedSession() {
         val session = saved(KeyringOriginPolicy.PROD_NOTES_ORIGIN).migratedToKeyring(false).toHostedSession()
-            .copy(paused = true, verifiedAtMs = 42L)
+            .copy(paused = true, verified = PhoneTime(42L, 41L, 3))
         assertEquals(session, session.toStoredAccount().toHostedSession())
     }
 }

@@ -33,7 +33,10 @@ class KeyringLifecycleTest {
     private val server = FakeServer()
     private val vault = FakeVault()
     private val app = FakeApp()
-    private var nowMs = 1_700_000_000_000L
+    private var nowMs = Fx.START_MS
+
+    /** Set to move the wall clock and the running clock apart, or to restart the phone. */
+    private var phone: PhoneTime? = null
     private val launched = mutableListOf<String>()
     private val scopes = mutableListOf<CoroutineScope>()
 
@@ -56,7 +59,7 @@ class KeyringLifecycleTest {
             workDispatcher = d,
             callbackHosts = setOf("notes.example.test"),
             stagingEnabled = staging,
-            clockMs = { nowMs },
+            clock = { phone ?: Fx.at(nowMs) },
         ).also { it.start(); advanceUntilIdle() }
     }
 
@@ -513,7 +516,69 @@ class KeyringLifecycleTest {
         relaunch.checkAccess()
         advanceUntilIdle()
         assertEquals(KeyringUiState.Ready(2), relaunch.state.value)
-        assertEquals(nowMs, app.persisted!!.verifiedAtMs)
+        assertEquals(Fx.at(nowMs), app.persisted!!.verified)
+    }
+
+    @Test
+    fun settingTheWallClockNeitherLengthensNorShortensThe24Hours() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        val start = Fx.at(Fx.START_MS)
+        val days = 5 * KeyringLifecycle.ACCESS_GRACE_MS
+
+        for (wall in listOf(start.wallMs + days, start.wallMs - days)) {
+            phone = start.copy(wallMs = wall, elapsedMs = start.elapsedMs + KeyringLifecycle.ACCESS_GRACE_MS - 1)
+            lc.checkAccess()
+            advanceUntilIdle()
+            assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        }
+
+        // Set back by a day, the wall clock says no time has passed.
+        phone = start.copy(elapsedMs = start.elapsedMs + KeyringLifecycle.ACCESS_GRACE_MS)
+        lc.checkAccess()
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_OUTAGE, (lc.state.value as KeyringUiState.Locked).reason)
+        assertNull("nothing is published", app.published)
+        val published = app.publishCount
+        val relaunch = lifecycle(restored = Fx.session("tok-0"))
+        relaunch.unlock()
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_OUTAGE, (relaunch.state.value as KeyringUiState.Locked).reason)
+        assertEquals(published, app.publishCount)
+        assertKept()
+    }
+
+    @Test
+    fun aRestartedPhoneOpensOnlyOnceTheServerConfirms() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        val confirmed = Fx.at(Fx.START_MS)
+        // A minute later by either clock: only the count of starts tells.
+        phone = confirmed.copy(wallMs = confirmed.wallMs + 60_000, elapsedMs = confirmed.elapsedMs + 60_000, boot = confirmed.boot + 1)
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_OUTAGE, (lc.state.value as KeyringUiState.Locked).reason)
+        assertEquals("nothing is published", 0, app.publishCount)
+        assertNull("no success is made up", app.persisted)
+        assertKept()
+
+        server.check = SessionCheck.VALID
+        lc.checkAccess()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals("counted from this start of the phone on", phone, app.persisted!!.verified)
+
+        server.check = SessionCheck.TRANSIENT_ERROR
+        app.unpublish()
+        val offline = lifecycle(restored = app.persisted)
+        offline.unlock()
+        advanceUntilIdle()
+        assertEquals("until the next restart it opens offline", KeyringUiState.Ready(2), offline.state.value)
+        assertKept()
     }
 
     @Test
@@ -548,7 +613,7 @@ class KeyringLifecycleTest {
             advanceUntilIdle()
             assertTrue(lc.state.value is KeyringUiState.AwaitingBrowser)
 
-            nowMs = Fx.session("tok-0").verifiedAtMs + KeyringLifecycle.ACCESS_GRACE_MS
+            nowMs = Fx.START_MS + KeyringLifecycle.ACCESS_GRACE_MS
             vault.pending = vault.pending!!.copy(expiresAtMs = nowMs + 60_000)
             val relaunch = lifecycle(restored = Fx.session("tok-0"))
             advanceUntilIdle()
@@ -564,18 +629,18 @@ class KeyringLifecycleTest {
     @Test
     fun aSessionWithoutARecordedSuccessStaysLockedUntilTheServerAccepts() = runTest {
         vault.seed()
-        val lc = lifecycle(restored = Fx.session("tok-0").copy(verifiedAtMs = 0L))
+        val lc = lifecycle(restored = Fx.session("tok-0").copy(verified = null))
         lc.unlock()
         advanceUntilIdle()
         assertEquals(KeyringLifecycle.PAUSED_OUTAGE, (lc.state.value as KeyringUiState.Locked).reason)
         assertNull("no success is made up", app.persisted)
 
         server.check = SessionCheck.VALID
-        val relaunch = lifecycle(restored = Fx.session("tok-0").copy(verifiedAtMs = 0L))
+        val relaunch = lifecycle(restored = Fx.session("tok-0").copy(verified = null))
         relaunch.unlock()
         advanceUntilIdle()
         assertEquals(KeyringUiState.Ready(2), relaunch.state.value)
-        assertEquals("the 24 hours start with a real success", nowMs, app.persisted!!.verifiedAtMs)
+        assertEquals("the 24 hours start with a real success", Fx.at(nowMs), app.persisted!!.verified)
     }
 
     @Test
@@ -708,7 +773,7 @@ class KeyringLifecycleTest {
         val d = StandardTestDispatcher(testScheduler)
         val lc = KeyringLifecycle(
             server, vault, app, Fx.session("tok-0"), CoroutineScope(d + SupervisorJob()).also { scopes += it }, d, d,
-            callbackHosts = setOf("notes.example.test"),
+            callbackHosts = setOf("notes.example.test"), clock = { Fx.at(nowMs) },
         )
         lc.signOut()
         advanceUntilIdle()

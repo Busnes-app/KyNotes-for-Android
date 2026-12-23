@@ -192,11 +192,11 @@ class AccountSwitchTest {
         fun start() = KeyringLifecycle(
             server = keyringServer, vault = FakeVault().apply { seed() }, app = app, restored = store().load()?.toHostedSession(),
             scope = scope, actorDispatcher = dispatcher, workDispatcher = dispatcher,
-            callbackHosts = setOf("notes.example.test"), stagingEnabled = false, clockMs = { now },
+            callbackHosts = setOf("notes.example.test"), stagingEnabled = false, clock = { Fx.at(now) },
         ).also { it.start(); it.unlock() }
 
         for (noteToo in listOf(false, true)) {
-            sessions.save(Fx.session(DeviceCredentialToken.encode("dev-1", "secret"), userId = alice).copy(verifiedAtMs = now).toStoredAccount())
+            sessions.save(Fx.session(DeviceCredentialToken.encode("dev-1", "secret"), userId = alice).copy(verified = Fx.at(now)).toStoredAccount())
             keyringServer.check = SessionCheck.TRANSIENT_ERROR
             fake.published = null
             val offline = start()
@@ -237,6 +237,50 @@ class AccountSwitchTest {
     }
 
     @Test
+    fun aSessionSavedByAnOlderVersionOpensAfterOneCheckAndLosesNothing() = runTest {
+        val file = File(tmp.root, "kynotes_session.sealed")
+        val note = File(tmp.root, "kynotes_session.shut")
+        val older = SessionStore(file, { plain, aad ->
+            val json = JSONObject(String(plain))
+            assertTrue(json.remove("keyringVerifiedElapsedMs") != null && json.remove("keyringVerifiedBoot") != null)
+            seal.seal(json.toString().toByteArray(), aad)
+        }, seal::open, note)
+        older.save(Fx.session(DeviceCredentialToken.encode("dev-1", "secret"), userId = alice).toStoredAccount())
+
+        val sessions = SessionStore(file, seal::seal, seal::open, note)
+        val fake = FakeApp().apply { store += "drafts" }
+        val app = object : HostedAppPort by fake {
+            override fun persistSession(session: HostedSession) = sessions.save(session.toStoredAccount())
+        }
+        val vault = FakeVault().apply { seed() }
+        val keyringServer = FakeServer().apply { check = SessionCheck.TRANSIENT_ERROR }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        val lifecycle = KeyringLifecycle(
+            server = keyringServer, vault = vault, app = app, restored = sessions.load()!!.toHostedSession(),
+            scope = scope, actorDispatcher = dispatcher, workDispatcher = dispatcher,
+            callbackHosts = setOf("notes.example.test"), stagingEnabled = false, clock = { Fx.at(Fx.START_MS) },
+        )
+        lifecycle.start()
+        lifecycle.unlock()
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_OUTAGE, (lifecycle.state.value as KeyringUiState.Locked).reason)
+        assertEquals(0, fake.publishCount)
+
+        keyringServer.check = SessionCheck.VALID
+        keyringServer.checkCalls = 0
+        lifecycle.checkAccess()
+        advanceUntilIdle()
+        assertTrue(lifecycle.state.value is KeyringUiState.Ready)
+        assertEquals("one check is enough", 1, keyringServer.checkCalls)
+        assertEquals(Fx.at(Fx.START_MS), sessions.load()!!.keyringVerified)
+        assertTrue("drafts" in fake.store)
+        assertTrue(fake.wipedStores.isEmpty())
+        assertEquals(0, vault.wipes)
+        scope.cancel()
+    }
+
+    @Test
     fun anUnsentEditOfAPausedAccountIsSentAfterAnotherAccountUsedThePhone() = runTest {
         val cache = EncryptedNoteCache(File(tmp.root, "cache").apply { mkdirs() }, null, seal::seal, seal::open)
         val container = Ids.mint("cnt", SecureRandom())
@@ -259,7 +303,7 @@ class AccountSwitchTest {
         val lifecycle = KeyringLifecycle(
             server = keyringServer, vault = FakeVault().apply { seed() }, app = app, restored = Fx.session("tok-0", userId = alice),
             scope = scope, actorDispatcher = dispatcher, workDispatcher = dispatcher,
-            callbackHosts = setOf("notes.example.test"), stagingEnabled = false, clockMs = { 1_700_000_000_000L },
+            callbackHosts = setOf("notes.example.test"), stagingEnabled = false, clock = { Fx.at(Fx.START_MS) },
         )
         lifecycle.start()
         keyringServer.check = SessionCheck.EXPIRED

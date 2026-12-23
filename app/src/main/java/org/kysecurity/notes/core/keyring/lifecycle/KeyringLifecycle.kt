@@ -55,7 +55,7 @@ class SignInRequest(
  * 1. Not [KeyringUiState.Ready] => nothing published: no identity handle, store or sync.
  * 2. A wipe is final: nothing started before it can persist a session, subkey or E2EE state.
  * 3. Only sign-out or a revocation two endpoints confirm deletes anything, and only once the wipe
- *    is recorded. A refusal or [ACCESS_GRACE_MS] without a success only pauses: the state locks,
+ *    is recorded. A refusal, a restart of the phone or [ACCESS_GRACE_MS] without a success only pauses: the state locks,
  *    everything stays. A refusal outlasts outages; only a success requested after it lifts it.
  *    Every start asks the server once about a restored session.
  * 4. The vault commits a save only for the current epoch, and never deletes another save's files.
@@ -72,7 +72,7 @@ class KeyringLifecycle(
     private val callbackHosts: Set<String>,
     private val stagingEnabled: Boolean = false,
     private val allowLoopbackHttp: Boolean = false,
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clock: () -> PhoneTime,
 ) {
     private val inbox = Channel<Event>(Channel.UNLIMITED)
 
@@ -109,7 +109,7 @@ class KeyringLifecycle(
     /** [RequestOrder] of the newest refusal and success of [session]. */
     private var refusedOrder = 0L
     private var successOrder = 0L
-    private var storedSuccessMs = restored?.verifiedAtMs ?: 0L
+    private var storedSuccess = restored?.verified
     private var probing = false
 
     /** The pause of [session] is only in memory: the saved copy would still open after a restart. */
@@ -268,7 +268,7 @@ class KeyringLifecycle(
             is Event.Adopt -> {
                 bump(settle = null)
                 setState(KeyringUiState.Idle)
-                adopt(event.session.copy(verifiedAtMs = clockMs()))
+                adopt(event.session.copy(verified = clock()))
             }
             is Event.Policy -> {
                 event.apply()
@@ -374,7 +374,7 @@ class KeyringLifecycle(
                     seed = creds.seed,
                     codeVerifier = creds.codeVerifier,
                     codeChallenge = creds.codeChallenge,
-                    expiresAtMs = clockMs() + KeyringProtocol.SEED_TTL_MS,
+                    expiresAtMs = clock().wallMs + KeyringProtocol.SEED_TTL_MS,
                     fresh = req.fresh,
                 )
                 Event.Started(ep, flow, url, req)
@@ -445,7 +445,7 @@ class KeyringLifecycle(
         }
         picker = null
         bump(settle = null)
-        if (clockMs() > flow.expiresAtMs) {
+        if (clock().wallMs > flow.expiresAtMs) {
             flow.wipe()
             (parsed as? CallbackParseResult.Success)?.fragment?.wipe()
             setState(locked("Sign-in expired before completing. Please try again.", flow.origin))
@@ -763,9 +763,9 @@ class KeyringLifecycle(
         val s = session ?: return
         if (e.identity != s.identity || s.paused || e.order < refusedOrder) return
         successOrder = maxOf(successOrder, e.order)
-        val next = s.copy(verifiedAtMs = clockMs())
+        val next = s.copy(verified = clock())
         session = next
-        if (next.verifiedAtMs - storedSuccessMs !in 0 until STORE_SUCCESS_EVERY_MS) save(next)
+        if (!storedSuccess.within(STORE_SUCCESS_EVERY_MS)) save(next)
     }
 
     private fun checkAccessNow() {
@@ -775,7 +775,7 @@ class KeyringLifecycle(
             if (finishWipes() && waiting) setState(KeyringUiState.Idle)
             return
         }
-        // Locked before asking: the retries take minutes, and the 24 hours are over now.
+        // Locked before asking: the retries take minutes, and the confirmation has run out now.
         if (!held && _state.value is KeyringUiState.Ready && overdue(s)) hold(PAUSED_OUTAGE)
         if (held) probe(s, restart = true)
     }
@@ -812,7 +812,7 @@ class KeyringLifecycle(
             SessionCheck.VALID -> {
                 if (e.order < refusedOrder) return probe(s)
                 successOrder = maxOf(successOrder, e.order)
-                val next = s.copy(paused = false, verifiedAtMs = clockMs())
+                val next = s.copy(paused = false, verified = clock())
                 session = next
                 unsavedPause = false
                 save(next)
@@ -861,8 +861,16 @@ class KeyringLifecycle(
         setState(locked(reason, KeyringOriginPolicy.normalizeOrigin(s.origin)))
     }
 
-    private fun overdue(s: HostedSession): Boolean =
-        clockMs() - s.verifiedAtMs !in -CLOCK_SLACK_MS until ACCESS_GRACE_MS
+    private fun overdue(s: HostedSession): Boolean = !s.verified.within(ACCESS_GRACE_MS)
+
+    /**
+     * Counted on the clock nobody can set, so it holds only until the phone restarts. After a
+     * restart nothing counts as confirmed, whatever the wall clock says.
+     */
+    private fun PhoneTime?.within(limitMs: Long): Boolean {
+        val now = clock()
+        return this != null && boot == now.boot && now.elapsedMs - elapsedMs in 0 until limitMs
+    }
 
     /** A sign-in is under way; it replaces the paused session itself, so leave it alone. */
     private fun signingIn(): Boolean = _state.value.inProgress() &&
@@ -934,10 +942,10 @@ class KeyringLifecycle(
     // -- Helpers --
 
     private fun commitSession(next: HostedSession) {
-        val fresh = next.copy(paused = false, verifiedAtMs = clockMs())
+        val fresh = next.copy(paused = false, verified = clock())
         app.persistSession(fresh)
         adopt(fresh)
-        storedSuccessMs = fresh.verifiedAtMs
+        storedSuccess = fresh.verified
     }
 
     /** Makes [next] the live session. A different account's stores stay sealed for its next sign-in. */
@@ -954,7 +962,7 @@ class KeyringLifecycle(
     /** Best effort: a lost success only pauses access sooner. A pause needs more, see [pause]. */
     private fun save(s: HostedSession): Boolean {
         if (s.account == null) return false // adopted, not signed in: the caller's record stays as it is
-        return runCatching { app.persistSession(s) }.onSuccess { storedSuccessMs = s.verifiedAtMs }.isSuccess
+        return runCatching { app.persistSession(s) }.onSuccess { storedSuccess = s.verified }.isSuccess
     }
 
     private fun goReady(restored: Int) {
@@ -1025,7 +1033,7 @@ class KeyringLifecycle(
     }
 
     private fun activeFlow(): PendingNativeFlow? {
-        val now = clockMs()
+        val now = clock().wallMs
         pendingFlow?.let { mem ->
             if (now <= mem.expiresAtMs) return mem
             clearFlow()
@@ -1152,7 +1160,7 @@ class KeyringLifecycle(
         const val LEGACY_KEY_LOCKED_REASON =
             "This account uses a legacy encryption identity that cannot be unlocked with the suite keyring."
         const val PAUSED_REFUSED = "Your session ended. Sign in again with the same account. Your notes and drafts are still on this device."
-        const val PAUSED_OUTAGE = "The server could not be reached for 24 hours. Your notes and drafts are still on this device and open again once it answers."
+        const val PAUSED_OUTAGE = "The server has to confirm this device after a restart, and at least once every 24 hours. Your notes and drafts are still on this device and open as soon as it does."
         const val WIPE_UNFINISHED = "Some data of a signed-out account could not be deleted yet. The app will finish this later, before the next sign-in."
         const val WIPES_UNREADABLE = "The list of signed-out accounts on this device is damaged, so the app can't delete their data or sign in. " +
             "Clear this app's storage in Android's settings, then sign in again. Notes on the server are safe. Drafts on this device that were not sent are lost."
@@ -1160,7 +1168,6 @@ class KeyringLifecycle(
 
         /** How long access survives without any success from the server. */
         const val ACCESS_GRACE_MS = 24 * 60 * 60 * 1000L
-        private const val CLOCK_SLACK_MS = 5 * 60 * 1000L
         private const val STORE_SUCCESS_EVERY_MS = 5 * 60 * 1000L
         private const val PROBE_RETRY_MS = 30_000L
         private const val PROBE_ATTEMPTS = 6

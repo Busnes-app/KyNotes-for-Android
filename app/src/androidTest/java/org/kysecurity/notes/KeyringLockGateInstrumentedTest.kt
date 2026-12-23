@@ -298,7 +298,7 @@ class KeyringLockGateInstrumentedTest {
         keyringSubject = "kyid-sub-1",
         keyringClientId = "kynotes",
         keyringState = "ready",
-        keyringVerifiedAtMs = System.currentTimeMillis(),
+        keyringVerified = testPhoneTime(),
     )
 
     private fun installHarness(account: StoredAccount?, vault: SubkeyVault) {

@@ -34,6 +34,7 @@ import org.kysecurity.notes.keyring.DeviceLockAuthenticator
 import org.kysecurity.notes.keyring.GatedEngineCache
 import org.kysecurity.notes.keyring.KeyringClassifier
 import org.kysecurity.notes.keyring.NotesKeyringCrypto
+import org.kysecurity.notes.keyring.phoneTime
 import org.kysecurity.notes.keyring.restorableFor
 import org.kysecurity.notes.keyring.toHostedSession
 import org.kysecurity.notes.keyring.toStoredAccount
@@ -199,6 +200,7 @@ class KyNotesApp : Application() {
             callbackHosts = callbackHosts,
             stagingEnabled = BuildConfig.IS_STAGING,
             allowLoopbackHttp = allowLoopbackHttp,
+            clock = { phoneTime(this) },
         )
         signInController = SignInController(
             authApi = authApi,
@@ -265,7 +267,7 @@ class KyNotesApp : Application() {
             sessionStore.save(stored)
             // Bookkeeping alone must not make the open screens reload.
             val shown = signInController.account.value
-                ?.copy(keyringPaused = stored.keyringPaused, keyringVerifiedAtMs = stored.keyringVerifiedAtMs)
+                ?.copy(keyringPaused = stored.keyringPaused, keyringVerified = stored.keyringVerified)
             if (shown != stored) signInController.publishHostedAccount(stored)
         }
 

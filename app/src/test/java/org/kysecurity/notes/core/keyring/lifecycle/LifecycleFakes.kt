@@ -27,6 +27,11 @@ internal object Fx {
     val scope = KeyringSubkeyScope(ISSUER, ORG, SUB, CLIENT, KEYRING_VERSION, 1)
     val profile = KeyringProfile("notes-u1", "alice", "Alice", "user", "notes-org1", "ready")
 
+    const val START_MS = 1_700_000_000_000L
+
+    /** The phone's clocks at [wallMs] when nobody has set or restarted it. */
+    fun at(wallMs: Long) = PhoneTime(wallMs, wallMs - START_MS + 3_600_000L, boot = 7)
+
     fun session(token: String, userId: String = "notes-u1") = HostedSession(
         origin = ORIGIN,
         pin = null,
@@ -35,7 +40,7 @@ internal object Fx {
         deviceName = "Android",
         account = account,
         keyringState = "ready",
-        verifiedAtMs = 1_700_000_000_000L,
+        verified = at(START_MS),
     )
 }
 

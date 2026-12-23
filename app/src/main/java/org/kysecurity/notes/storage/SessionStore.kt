@@ -8,6 +8,7 @@ import org.kysecurity.notes.core.WipeTarget
 import org.kysecurity.notes.core.deleteDurably
 import org.kysecurity.notes.core.deleteWithTemp
 import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
+import org.kysecurity.notes.core.keyring.lifecycle.PhoneTime
 import org.kysecurity.notes.core.writeDurably
 import org.kysecurity.notes.keyring.KeyringOriginMemory
 import org.kysecurity.notes.ui.ThemeMode
@@ -44,8 +45,8 @@ data class StoredAccount(
     val keyringClassified: Boolean = false,
     /** Hosted session the server refused: locked, nothing deleted, until a newer success or sign-in. */
     val keyringPaused: Boolean = false,
-    /** When the server last accepted the hosted session, by this device's clock. */
-    val keyringVerifiedAtMs: Long = 0L,
+    /** When the server last accepted the hosted session. */
+    val keyringVerified: PhoneTime? = null,
 )
 
 /** Stores the active account credentials sealed under an Android Keystore AES-256-GCM key. */
@@ -103,7 +104,14 @@ class SessionStore internal constructor(
                 keyringState = json.optString("keyringState", ""),
                 keyringClassified = json.optBoolean("keyringClassified", false),
                 keyringPaused = json.optBoolean("keyringPaused", false) || shutNote.exists(),
-                keyringVerifiedAtMs = json.optLong("keyringVerifiedAtMs", 0L),
+                // A session saved by an older version has only the wall clock, which confirms nothing.
+                keyringVerified = if (json.has("keyringVerifiedElapsedMs") && json.has("keyringVerifiedBoot")) {
+                    PhoneTime(
+                        json.getLong("keyringVerifiedAtMs"), json.getLong("keyringVerifiedElapsedMs"), json.getInt("keyringVerifiedBoot"),
+                    )
+                } else {
+                    null
+                },
             )
         } catch (_: Exception) {
             null
@@ -136,7 +144,9 @@ class SessionStore internal constructor(
             .put("keyringState", account.keyringState)
             .put("keyringClassified", account.keyringClassified)
             .put("keyringPaused", account.keyringPaused)
-            .put("keyringVerifiedAtMs", account.keyringVerifiedAtMs)
+            .put("keyringVerifiedAtMs", account.keyringVerified?.wallMs)
+            .put("keyringVerifiedElapsedMs", account.keyringVerified?.elapsedMs)
+            .put("keyringVerifiedBoot", account.keyringVerified?.boot)
             .toString()
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
