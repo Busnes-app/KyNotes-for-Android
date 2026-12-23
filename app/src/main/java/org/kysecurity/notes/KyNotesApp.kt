@@ -142,6 +142,10 @@ class KyNotesApp : Application() {
             },
         )
         // A sign-out cut short by a crash finishes in the lifecycle's start; its session never comes back.
+        // It opens without asking the server first: up to 24 hours offline are allowed, but only in the boot
+        // that confirmed it. A refusal is kept by the first of four steps that works: saved with the session,
+        // the session deleted, a note that pauses it, or its key deleted (SessionStore.shut). If the phone
+        // takes none of them, they are tried again on every check and return, and those 24 hours still end it.
         val saved = sessionStore.load()?.takeUnless { wiper.covers(it.origin, it.userId, it.deviceId) }
         install(vault, saved?.restorableFor(BuildConfig.IS_STAGING))
     }
