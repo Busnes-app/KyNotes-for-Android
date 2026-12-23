@@ -18,6 +18,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -38,6 +39,7 @@ import org.kysecurity.notes.core.ObjectPayload
 import org.kysecurity.notes.core.PageDraft
 import org.kysecurity.notes.core.PayloadCodec
 import org.kysecurity.notes.core.PendingEdit
+import org.kysecurity.notes.core.DeviceCredentialToken
 import org.kysecurity.notes.core.SessionCredentials
 import org.kysecurity.notes.core.TrustState
 import org.kysecurity.notes.core.WipeTarget
@@ -55,6 +57,8 @@ import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.notes.core.keyring.lifecycle.RequestOrder
 import org.kysecurity.notes.core.keyring.lifecycle.SessionCheck
 import org.kysecurity.notes.core.keyring.lifecycle.SignInRequest
+import org.kysecurity.notes.keyring.toHostedSession
+import org.kysecurity.notes.keyring.toStoredAccount
 import org.kysecurity.notes.core.persistSignIn
 import org.kysecurity.notes.ui.LiveColleagueKeys
 import java.io.File
@@ -143,8 +147,9 @@ class AccountSwitchTest {
     fun aWipeDeletesOnlyItsOwnSessionAndWaitsWhileTheKeystoreCannotAnswer() {
         val file = File(tmp.root, "kynotes_session.sealed")
         val leftover = File(tmp.root, "kynotes_session.sealed.tmp")
-        val sessions = SessionStore(file, seal::seal, seal::open)
-        fun failing(e: Exception) = SessionStore(file, seal::seal) { _, _ -> throw e }
+        val shutNote = File(tmp.root, "kynotes_session.shut")
+        val sessions = SessionStore(file, seal::seal, seal::open, shutNote)
+        fun failing(e: Exception) = SessionStore(file, seal::seal, { _, _ -> throw e }, shutNote)
         fun wipeOf(user: String, device: String = "dev-1") = WipeTarget(origin, user, device, hosted = false)
         sessions.save(account(bob))
         assertTrue("another account's session is not part of the wipe", sessions.clearFor(wipeOf(alice)))
@@ -165,6 +170,69 @@ class AccountSwitchTest {
             sessions.save(account(bob))
             assertTrue("$final", failing(final).clearFor(wipeOf(bob)))
             assertFalse("$final", file.exists())
+        }
+    }
+
+    @Test
+    fun aRefusalThatCannotReplaceOrDeleteTheSessionStaysLockedAcrossRestarts() = runTest {
+        val files = tmp.newFolder("files")
+        val notes = tmp.newFolder("no_backup")
+        val file = File(files, "kynotes_session.sealed")
+        fun store() = SessionStore(file, seal::seal, seal::open, File(notes, "kynotes_session.shut"))
+        val sessions = store()
+        val fake = FakeApp()
+        val app = object : HostedAppPort by fake {
+            override fun persistSession(session: HostedSession) = sessions.save(session.toStoredAccount())
+            override fun dropSavedSession(session: HostedSession) = sessions.shut()
+        }
+        val keyringServer = FakeServer()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(dispatcher + SupervisorJob())
+        var now = 1_700_000_000_000L
+        fun start() = KeyringLifecycle(
+            server = keyringServer, vault = FakeVault().apply { seed() }, app = app, restored = store().load()?.toHostedSession(),
+            scope = scope, actorDispatcher = dispatcher, workDispatcher = dispatcher,
+            callbackHosts = setOf("notes.example.test"), stagingEnabled = false, clockMs = { now },
+        ).also { it.start(); it.unlock() }
+
+        for (noteToo in listOf(false, true)) {
+            sessions.save(Fx.session(DeviceCredentialToken.encode("dev-1", "secret"), userId = alice).copy(verifiedAtMs = now).toStoredAccount())
+            keyringServer.check = SessionCheck.TRANSIENT_ERROR
+            fake.published = null
+            val offline = start()
+            advanceUntilIdle()
+            assertTrue("ordinary offline use opens", offline.state.value is KeyringUiState.Ready)
+
+            assumeTrue(files.setWritable(false) && !files.canWrite())
+            if (noteToo) assumeTrue(notes.setWritable(false))
+            try {
+                val used = store().load()!!.toHostedSession()
+                offline.onRejection(used.origin, used.token, "session_expired", RequestOrder.next())
+                advanceUntilIdle()
+                assertEquals(KeyringLifecycle.PAUSED_REFUSED, (offline.state.value as KeyringUiState.Locked).reason)
+                assertTrue("the test needs a session that won't go", file.exists())
+                if (noteToo) {
+                    // Nothing could be written: the running app goes on trying.
+                    assertFalse(store().load()!!.keyringPaused)
+                    notes.setWritable(true)
+                    offline.checkAccess()
+                    advanceUntilIdle()
+                }
+                now += 60_000
+                fake.published = null
+                val restarted = start()
+                advanceUntilIdle()
+                assertEquals(KeyringLifecycle.PAUSED_REFUSED, (restarted.state.value as KeyringUiState.Locked).reason)
+                files.setWritable(true)
+                keyringServer.check = SessionCheck.VALID
+                restarted.checkAccess()
+                advanceUntilIdle()
+                assertTrue("a valid answer opens it", restarted.state.value is KeyringUiState.Ready)
+                assertFalse("and it stays open", store().load()!!.keyringPaused)
+            } finally {
+                files.setWritable(true)
+                notes.setWritable(true)
+            }
         }
     }
 

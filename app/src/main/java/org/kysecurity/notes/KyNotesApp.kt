@@ -274,7 +274,7 @@ class KyNotesApp : Application() {
 
         // The saved session is this one: only the lifecycle writes hosted sessions, and it is published.
         override fun dropSavedSession(session: HostedSession): Boolean =
-            accountOf(session) != null && sessionStore.clear()
+            accountOf(session) != null && sessionStore.shut()
 
         override fun clearSession(session: HostedSession) {
             clearStagedHostedIdentity()

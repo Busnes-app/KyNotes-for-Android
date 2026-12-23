@@ -111,6 +111,9 @@ class KeyringLifecycle(
     private var successOrder = 0L
     private var storedSuccessMs = restored?.verifiedAtMs ?: 0L
     private var probing = false
+
+    /** The pause of [session] is only in memory: the saved copy would still open after a restart. */
+    private var unsavedPause = false
     private var probeJob: Job? = null
 
     /** Starts the actor. Call once, after everything [app] uses is assigned. */
@@ -804,12 +807,14 @@ class KeyringLifecycle(
     private fun checked(e: Event.Checked) {
         val s = session?.takeIf { it.identity == e.identity } ?: return
         if (e.last) probing = false
+        if (e.check != SessionCheck.VALID) savePause()
         when (e.check) {
             SessionCheck.VALID -> {
                 if (e.order < refusedOrder) return probe(s)
                 successOrder = maxOf(successOrder, e.order)
                 val next = s.copy(paused = false, verifiedAtMs = clockMs())
                 session = next
+                unsavedPause = false
                 save(next)
                 if (held && !signingIn()) {
                     held = false
@@ -832,10 +837,19 @@ class KeyringLifecycle(
         refusedOrder = maxOf(refusedOrder, order)
         val next = s.copy(paused = true)
         session = next
-        // The older copy doesn't know of the refusal, and a restart in an outage would open it.
-        // Without one the next start needs a sign-in; the notes, drafts and keys stay.
-        if (!save(next) && next.account != null) runCatching { app.dropSavedSession(next) }
+        unsavedPause = next.account != null
+        savePause()
         if (!s.paused || !held) hold(PAUSED_REFUSED)
+    }
+
+    /**
+     * The older copy doesn't know of the refusal, and a restart in an outage would open it. Without
+     * one the next start needs a sign-in; the notes, drafts and keys stay. Tried again after
+     * every check of the session, and each return to the app makes one, until it holds.
+     */
+    private fun savePause() {
+        val s = session ?: return
+        if (unsavedPause) unsavedPause = !save(s) && !runCatching { app.dropSavedSession(s) }.getOrDefault(false)
     }
 
     private fun hold(reason: String) {
@@ -930,6 +944,7 @@ class KeyringLifecycle(
     private fun adopt(next: HostedSession?) {
         session = next
         held = false
+        unsavedPause = false
         refusedOrder = 0L
         successOrder = 0L
         probeJob?.cancel()

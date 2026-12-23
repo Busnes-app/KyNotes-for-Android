@@ -5,6 +5,7 @@ import org.json.JSONException
 import org.json.JSONObject
 import org.kysecurity.notes.BuildConfig
 import org.kysecurity.notes.core.WipeTarget
+import org.kysecurity.notes.core.deleteDurably
 import org.kysecurity.notes.core.deleteWithTemp
 import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
 import org.kysecurity.notes.core.writeDurably
@@ -52,10 +53,16 @@ class SessionStore internal constructor(
     private val file: File,
     private val sealBytes: (ByteArray, ByteArray) -> ByteArray,
     private val openBytes: (ByteArray, ByteArray) -> ByteArray,
+    /** While it exists, the saved session starts paused: see [shut]. In another directory than [file]. */
+    private val shutNote: File,
 ) {
-    private constructor(file: File, cipher: KeystoreCipher) : this(file, cipher::seal, cipher::open)
+    private constructor(file: File, cipher: KeystoreCipher, shutNote: File) : this(file, cipher::seal, cipher::open, shutNote)
 
-    constructor(context: Context) : this(File(context.filesDir, "kynotes_session.sealed"), KeystoreCipher(KEY_ALIAS))
+    constructor(context: Context) : this(
+        File(context.filesDir, "kynotes_session.sealed"),
+        KeystoreCipher(KEY_ALIAS),
+        File(context.noBackupFilesDir, "kynotes_session.shut"),
+    )
 
     private fun open(): JSONObject {
         val raw = openBytes(file.readBytes(), AAD)
@@ -95,7 +102,7 @@ class SessionStore internal constructor(
                 keyringClientId = json.optString("keyringClientId", ""),
                 keyringState = json.optString("keyringState", ""),
                 keyringClassified = json.optBoolean("keyringClassified", false),
-                keyringPaused = json.optBoolean("keyringPaused", false),
+                keyringPaused = json.optBoolean("keyringPaused", false) || shutNote.exists(),
                 keyringVerifiedAtMs = json.optLong("keyringVerifiedAtMs", 0L),
             )
         } catch (_: Exception) {
@@ -134,6 +141,8 @@ class SessionStore internal constructor(
         val plaintext = json.toByteArray(StandardCharsets.UTF_8)
         try {
             writeDurably(file, sealBytes(plaintext, AAD))
+            // The session now says itself whether it is paused. A note that stays only asks the server first.
+            shutNote.delete()
         } finally {
             plaintext.fill(0)
         }
@@ -141,7 +150,15 @@ class SessionStore internal constructor(
 
     /** False if the saved session is still there. */
     @Synchronized
-    fun clear(): Boolean = deleteWithTemp(file)
+    fun clear(): Boolean = deleteWithTemp(file).also { if (it) shutNote.delete() }
+
+    /**
+     * For a refusal that can't be saved: the saved session doesn't know of it. Deletes that session
+     * or, if it won't go, leaves a note that makes it start paused, until [save] works again. The
+     * note needs no Keystore. False if neither is certainly on disk.
+     */
+    @Synchronized
+    fun shut(): Boolean = deleteDurably(file) || runCatching { writeDurably(shutNote, byteArrayOf()) }.isSuccess
 
     /**
      * Deletes the saved session if it is [target]'s, or if no one can ever open it. False if it is
@@ -160,7 +177,7 @@ class SessionStore internal constructor(
                 if (!neverOpens(e) && e !is AEADBadTagException && e !is JSONException) return false
             }
         }
-        return deleteWithTemp(file)
+        return clear()
     }
 
     companion object {

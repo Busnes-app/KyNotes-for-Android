@@ -52,6 +52,10 @@ fun deleteFully(file: File): Boolean = file.delete() || !file.exists()
 fun deleteWithTemp(file: File): Boolean =
     listOf(file, File(file.parentFile, "${file.name}.tmp")).map(::deleteFully).all { it }
 
+/** [deleteWithTemp], certain to last a power loss. */
+fun deleteDurably(file: File, syncDir: (File) -> Unit = ::syncDirectory): Boolean =
+    deleteWithTemp(file) && runCatching { file.parentFile?.let { syncOrThrow(it, syncDir) } }.isSuccess
+
 /** One account's sign-in on this device. [hosted] accounts also own the cached keyring subkey. */
 data class WipeTarget(val origin: String, val userId: String, val deviceId: String, val hosted: Boolean)
 
