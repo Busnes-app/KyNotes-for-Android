@@ -1,6 +1,7 @@
 package org.kysecurity.notes
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -252,10 +253,12 @@ class KyNotesApp : Application() {
             clearIdentity = { identityVault.clear() },
             recordSignOut = { account ->
                 recordSignOut(account)
+                workspaceCoordinator.invalidate() // a sync under way sends nothing more
                 ordinary.clear()
             },
             recordRemoval = { account ->
                 recordWipe(account)
+                workspaceCoordinator.invalidate()
                 ordinary.clear()
             },
             // Only the lifecycle may delete the cached subkey: if that is what is left, ask it to.
@@ -274,6 +277,7 @@ class KyNotesApp : Application() {
                 val host = KeyringOriginPolicy.hostOf(origin)
                 host != null && AndroidAppLinkPreflight.check(this, host) is AppLinkPreflightResult.Verified
             },
+            elapsedMs = SystemClock::elapsedRealtime,
         )
         // Last: from here on the lifecycle calls into the port, which uses signInController.
         keyring.start()
@@ -312,6 +316,8 @@ class KyNotesApp : Application() {
                 ?.copy(keyringPaused = stored.keyringPaused, keyringVerified = stored.keyringVerified)
             if (shown != stored) signInController.publishHostedAccount(stored)
         }
+
+        override fun saveSignIn(save: () -> Unit) = signInController.saveHostedSignIn(save)
 
         private fun accountOf(session: HostedSession): StoredAccount? = signInController.account.value
             ?.takeIf { it.hostedKeyring && it.toHostedSession().identity == session.identity }

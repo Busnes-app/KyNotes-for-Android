@@ -140,11 +140,12 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Ends the grace period of a hosted session that stays open through an outage.
+                // Ends the grace period of a hosted session that stays open through an outage, and asks for a paired phone.
                 LaunchedEffect(app.keyring) {
                     while (true) {
                         delay(ACCESS_CHECK_EVERY_MS)
                         app.keyring.checkAccess()
+                        app.signInController.checkRemoval()
                     }
                 }
 
@@ -434,6 +435,7 @@ class MainActivity : ComponentActivity() {
         (application as? KyNotesApp)?.let {
             it.setActiveActivity(this)
             it.owedSignOuts.retry()
+            it.signInController.checkRemoval()
         }
     }
 

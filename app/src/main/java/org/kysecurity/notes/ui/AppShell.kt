@@ -190,7 +190,7 @@ fun AppShell(
     val latestSnapshotsState = rememberUpdatedState(snapshots)
     val latestAttachmentPageVersionState = rememberUpdatedState(attachmentPageVersion)
 
-    val creds = remember(account) {
+    val creds = remember(account, sessionEpoch) {
         SessionCredentials(
             origin = account.origin,
             pin = account.pin,
@@ -198,6 +198,7 @@ fun AppShell(
             csrfToken = account.csrfToken,
             deviceId = account.deviceId,
             deviceSecret = account.deviceSecret,
+            isCurrent = { workspaceCoordinator.isCurrent(sessionEpoch) },
         )
     }
 

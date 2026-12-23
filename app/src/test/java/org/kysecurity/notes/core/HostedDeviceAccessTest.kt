@@ -180,14 +180,17 @@ class HostedDeviceAccessTest {
         assertEquals("nothing is deleted", emptyList<String>(), steps.toList())
         assertEquals("dev-1", controller.account.value?.deviceId)
 
-        // Another sign-in than the one the server refused stays.
+        // Another sign-in than the one the server refused stays. (Each asks for itself at its start.)
         recordable = true
+        answers[pending] = Answer(503)
         controller(saved.copy(deviceSecret = "sec-2"))
         refuse(removed, removed, removed)
-        controller(saved.copy(origin = "https://other.example"))
+        answers[pending] = Answer(503)
+        controller(saved.copy(origin = "http://localhost:${server.address.port}"))
         refuse(removed, removed, removed)
         assertEquals(emptyList<String>(), steps.toList())
 
+        answers[pending] = Answer(503)
         val last = controller()
         refuse(removed, removed, removed)
         assertEquals("the server needs no word of it", listOf("record dev-1", "delete"), steps.toList())

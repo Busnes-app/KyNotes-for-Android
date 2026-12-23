@@ -80,6 +80,8 @@ internal class RecordingPort(private val outcome: VerifyOutcome = VerifyOutcome.
         persisted = session
     }
 
+    override fun saveSignIn(save: () -> Unit) = save()
+
     override fun dropSavedSession(session: HostedSession): Boolean {
         persisted = null
         return true
