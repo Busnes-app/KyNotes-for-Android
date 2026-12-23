@@ -159,6 +159,44 @@ class OwedSignOutsTest {
     }
 
     @Test
+    fun aFailedTryInBetweenBreaksTheSeries() = runTest {
+        for (answer in listOf<(Long?) -> SignOutAnswer>(SignOutAnswer::Unknown, SignOutAnswer::NoRoute)) {
+            for (failed in listOf(SignOutAnswer.Retry, null)) {
+                disk = emptyList()
+                val app = app()
+                val list = list(app)
+                val hour = day / 24
+                answers["dev-1"] = answer(day)
+                list.add(phone)
+                runCurrent()
+                if (failed == null) answers.remove("dev-1") else answers["dev-1"] = failed
+                later(list, hour)
+                assertNull(disk!!.single().doubt)
+                answers["dev-1"] = answer(2 * day + hour)
+                later(list, day)
+                assertEquals("two separate answers", "sec-1", disk!!.single().deviceSecret)
+                answers["dev-1"] = answer(2 * day + 2 * hour)
+                later(list, hour)
+                answers["dev-1"] = answer(3 * day + hour)
+                later(list, day - hour)
+                assertTrue("a day without a gap", disk!!.none { !it.gaveUp })
+                app.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun anAnswerOfAnotherKindWithoutTheTimeBreaksTheSeriesToo() = runTest {
+        val list = list()
+        answers["dev-1"] = SignOutAnswer.Unknown(day)
+        list.add(phone)
+        runCurrent()
+        answers["dev-1"] = SignOutAnswer.NoRoute(null)
+        later(list, 1)
+        assertNull(disk!!.single().doubt)
+    }
+
+    @Test
     fun aDoubtStartsAgainWithAnotherAnswerOrAnEarlierTime() = runTest {
         val list = list()
         answers["dev-1"] = SignOutAnswer.NoRoute(9 * day)

@@ -35,7 +35,7 @@ data class OwedSignOut(
     val gaveUp: Boolean get() = deviceSecret.isEmpty()
 }
 
-/** The first of the answers that count only once the server has repeated them for a day. */
+/** The first of the answers that count only once the server has given them for a day and no other in between. */
 data class SignOutDoubt(
     /** The server lacks the route; otherwise it doesn't know the phone. */
     val noRoute: Boolean,
@@ -252,11 +252,13 @@ class OwedSignOuts(
         val waited = waitedMs + sinceLastTry(time)
         val noRoute = answer is SignOutAnswer.NoRoute
         val server = (answer as? SignOutAnswer.Unknown)?.serverMs ?: (answer as? SignOutAnswer.NoRoute)?.serverMs
-        // Another kind of answer, or a time before the first one, starts again.
-        val since = if (server == null) {
-            doubt
-        } else {
-            doubt?.takeIf { it.noRoute == noRoute && server >= it.serverMs } ?: SignOutDoubt(noRoute, server, waited)
+        val same = doubt?.takeIf { it.noRoute == noRoute }
+        val since = when {
+            // No answer or an outage breaks the series: two locks a day apart would look like one long one.
+            answer == SignOutAnswer.Retry -> null
+            // The same answer without the time proves nothing new. Another kind starts again.
+            server == null -> same
+            else -> same?.takeIf { server >= it.serverMs } ?: SignOutDoubt(noRoute, server, waited)
         }
         val lasted = server != null && since != null && server - since.serverMs >= DOUBT_MS && waited - since.waitedMs >= DOUBT_MS
         return when {
