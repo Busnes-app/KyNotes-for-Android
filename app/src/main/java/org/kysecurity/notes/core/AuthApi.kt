@@ -1,5 +1,7 @@
 package org.kysecurity.notes.core
 
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -632,14 +634,18 @@ class AuthApi(
         )
         return when {
             // The route answers 204; a page some proxy serves with 200 confirms nothing.
-            res.status == 204 -> SignOutAnswer.ENDED
-            res.status != 401 -> SignOutAnswer.RETRY
+            res.status == 204 -> SignOutAnswer.Ended
+            res.status != 401 -> SignOutAnswer.Retry
             else -> when (serverErrorCode(res.headers, res.body)) {
-                "device_revoked", "device_expired", "session_revoked", "session_expired" -> SignOutAnswer.ENDED
-                "unauthenticated" -> SignOutAnswer.UNKNOWN
-                else -> SignOutAnswer.RETRY
+                "device_revoked", "device_expired", "session_revoked", "session_expired" -> SignOutAnswer.Ended
+                "unauthenticated" -> SignOutAnswer.Unknown(serverTimeMs(res.headers))
+                else -> SignOutAnswer.Retry
             }
         }
+    }
+
+    private fun serverTimeMs(headers: Map<String, String>): Long? = headers["date"]?.let {
+        runCatching { ZonedDateTime.parse(it.trim(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() }.getOrNull()
     }
 
     fun myIdentity(rawOrigin: String, sessionCookie: String, pin: String? = null): ServerIdentityRecord? {

@@ -23,6 +23,7 @@ import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 /** What a phone sends with its own credential, and what it does with the server's answers. */
 class HostedDeviceAccessTest {
@@ -88,18 +89,19 @@ class HostedDeviceAccessTest {
             answers[signOut] = a
             return api.revokeOwnDevice(origin, "dev-1", "sec-1")
         }
-        assertEquals(SignOutAnswer.ENDED, answerTo(Answer(204)))
+        assertEquals(SignOutAnswer.Ended, answerTo(Answer(204)))
         assertEquals(Asked(signOut, "dev-1", "sec-1", "shared-v2", null), asked.single())
         for (code in listOf("device_revoked", "device_expired", "session_revoked", "session_expired")) {
-            assertEquals(code, SignOutAnswer.ENDED, answerTo(refusal(401, code)))
+            assertEquals(code, SignOutAnswer.Ended, answerTo(refusal(401, code)))
         }
-        assertEquals(SignOutAnswer.UNKNOWN, answerTo(refusal(401, "unauthenticated")))
+        val unknown = answerTo(refusal(401, "unauthenticated")) as SignOutAnswer.Unknown
+        assertTrue("the server's own clock", abs(unknown.serverMs!! - System.currentTimeMillis()) < 60_000)
         // An outage, a proxy's page, or a server without the route confirms nothing.
         val unclear = listOf(
             Answer(503), Answer(200, "<html>"), Answer(401, "<html>"), Answer(401, """{"code":"device_revoked"}"""),
             refusal(401, "something_new"), refusal(404, "not_found"), refusal(403, "device_revoked"), refusal(429, "busy"),
         )
-        for (a in unclear) assertEquals("$a", SignOutAnswer.RETRY, answerTo(a))
+        for (a in unclear) assertEquals("$a", SignOutAnswer.Retry, answerTo(a))
         assertEquals("not a refusal of a live session", 0, refusals)
     }
 
