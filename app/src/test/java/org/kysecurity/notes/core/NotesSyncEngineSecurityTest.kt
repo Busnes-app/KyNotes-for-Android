@@ -216,15 +216,14 @@ class NotesSyncEngineSecurityTest {
         // Step 2: Compromised server injects an unauthorized steward and rotates to gen 2.
         attackPhase.set(true)
         NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, trust, rng).use { reopenedEngine ->
-            // Sync observes gen 2 floor, but refuses the unauthorized steward's envelope.
+            // Sync sees gen 2 reported, but refuses the unauthorized steward's envelope, so edits wait.
             reopenedEngine.syncAll(creds)
-            assertThrows(GeneralSecurityException::class.java) {
-                reopenedEngine.savePage(
-                    creds,
-                    containerId,
-                    cachedPage.copy(title = "Edited confidential note"),
-                )
-            }
+            val waits = reopenedEngine.savePage(
+                creds,
+                containerId,
+                cachedPage.copy(title = "Edited confidential note"),
+            )
+            assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, (waits as PageSaveOutcome.QueuedOffline).reason)
             assertEquals("Unauthorized steward must never trigger an object upload", 0, objectUploads.get())
 
             // Step 3: Explicit user approval of the steward allows gen 2 writes.
@@ -500,9 +499,8 @@ class NotesSyncEngineSecurityTest {
         NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, reloadedAfterSignIn, rng).use { engine3 ->
             val synced = engine3.syncAll(creds)
             val page = synced[0].pages[0]
-            assertThrows(GeneralSecurityException::class.java) {
-                engine3.savePage(creds, containerId, page.copy(title = "Post-relogin confidential edit"))
-            }
+            val waits = engine3.savePage(creds, containerId, page.copy(title = "Post-relogin confidential edit"))
+            assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, (waits as PageSaveOutcome.QueuedOffline).reason)
             assertEquals(0, objectUploads.get())
         }
     }

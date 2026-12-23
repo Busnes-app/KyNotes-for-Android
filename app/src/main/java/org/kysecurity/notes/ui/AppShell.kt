@@ -370,6 +370,7 @@ fun AppShell(
                 }
                 val recoveredCopies = outcome.rejectedEdits.count { it.recoveredPageId != null }
                 val locallyPreserved = outcome.rejectedEdits.count { it.recoveredPageId == null }
+                val waiting = finalSnapshots.firstOrNull { it.waitsForKey }
                 syncStatus = when {
                     outcome.keptBack != null -> "An edit isn't saved on the server yet: ${outcome.keptBack}"
                     locallyPreserved > 0 && recoveredCopies > 0 ->
@@ -378,6 +379,7 @@ fun AppShell(
                         "$locallyPreserved offline edit(s) preserved in Recovered Offline Edits"
                     recoveredCopies > 0 ->
                         "$recoveredCopies offline edit(s) recovered as copies after remote deletion"
+                    waiting != null -> "“${waiting.notebook.name}” isn't up to date yet. ${NotesSyncEngine.NEWEST_KEY_MISSING}"
                     else -> null
                 }
             } catch (e: Exception) {

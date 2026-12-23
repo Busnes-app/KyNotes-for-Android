@@ -158,6 +158,8 @@ class NotesSyncEngine(
     private val random: SecureRandom = SecureRandom(),
 ) : AutoCloseable {
     private val keyrings = LinkedHashMap<String, Map<Long, ByteArray>>()
+    /** The key number the server reports per notebook. Only makes writing wait; never stored, never a floor. */
+    private val reportedGenerations = LinkedHashMap<String, Long>()
     private val pendingEdits = mutableListOf<PendingEdit>()
     private val rejectedEdits = mutableListOf<RejectedEdit>()
     private val pendingConflictResolutions = LinkedHashSet<String>()
@@ -222,6 +224,8 @@ class NotesSyncEngine(
 
     fun syncAll(creds: SessionCredentials): List<NotebookSnapshot> {
         val containers = client.listContainers(creds)
+        reportedGenerations.clear()
+        for (c in containers) reportedGenerations[c.id] = c.keyGeneration
         return overlayPendingEdits(containers.map { syncContainer(creds, it) })
     }
 
@@ -258,7 +262,10 @@ class NotesSyncEngine(
                         envelopeB64 = b64.encodeToString(env),
                     ),
                 ),
-            )
+            ).also {
+                // The key was sealed for this number and opens under no other.
+                if (it != targetGen) throw IOException("The server gave the new notebook another key number")
+            }
         } catch (e: Exception) {
             // Without a key it would stay an unusable "Untitled notebook".
             if (!removedIfBlank(creds, created)) {
@@ -267,6 +274,7 @@ class NotesSyncEngine(
             throw e
         }
         keyrings[created.id] = mapOf(actualGen to contentKey)
+        reportedGenerations[created.id] = actualGen
         trust.containers[created.id] = ContainerTrustFloor(
             keyGeneration = actualGen,
             sharedGeneration = actualGen,
@@ -1142,7 +1150,7 @@ class NotesSyncEngine(
         val ring = keyrings[containerId] ?: openContainerRing(creds, containerId)
         val serverRaw = client.readObject(creds, objectId)
         val serverKey = ring[serverRaw.keyGeneration]
-            ?: throw GeneralSecurityException("Missing key generation ${serverRaw.keyGeneration} for $containerId")
+            ?: throw newestKeyMissing()
         val serverPlain = String(
             NoteCrypto.openContent(serverKey, containerId, objectId, ContentKind.OBJECT, serverRaw.bytes, !floor.migratedV2).plaintext,
             StandardCharsets.UTF_8,
@@ -1281,13 +1289,16 @@ class NotesSyncEngine(
         if (remote.keyGeneration < prev.keyGeneration || remote.sharedGeneration < prev.sharedGeneration) {
             throw GeneralSecurityException("Server rolled back key generation for ${remote.id}")
         }
-        var floor = prev.copy(
-            keyGeneration = maxOf(prev.keyGeneration, remote.keyGeneration),
-            sharedGeneration = maxOf(prev.sharedGeneration, remote.sharedGeneration),
-        )
-
         val ring = openContainerRing(creds, remote.id)
         keyrings[remote.id] = ring
+        reportedGenerations[remote.id] = remote.keyGeneration
+        // Only a key this phone opened raises the floors. A number the server merely reports would
+        // lock the notebook for good if it was wrong.
+        val newestHeld = ring.keys.maxOrNull() ?: 0L
+        var floor = prev.copy(
+            keyGeneration = maxOf(prev.keyGeneration, newestHeld),
+            sharedGeneration = maxOf(prev.sharedGeneration, minOf(remote.sharedGeneration, newestHeld)),
+        )
         val updatedFloor = trust.containers[remote.id]
         if (updatedFloor != null && updatedFloor.stewardsEstablished) {
             floor = floor.copy(
@@ -1297,17 +1308,23 @@ class NotesSyncEngine(
         }
 
         var notebookName = "Untitled notebook"
-        val metaKey = ring[remote.keyGeneration] ?: ring[remote.sharedGeneration]
-        if (remote.metaCiphertextB64.isNotEmpty() && metaKey != null) {
-            val metaBytes = Base64.getDecoder().decode(remote.metaCiphertextB64)
-            val opened = NoteCrypto.openContent(
-                contentKey = metaKey,
-                containerId = remote.id,
-                boundId = remote.id,
-                kind = ContentKind.CONTAINER_META,
-                sealed = metaBytes,
-                allowV1 = !floor.migratedV2,
-            )
+        fun openMeta(key: ByteArray) = NoteCrypto.openContent(
+            contentKey = key,
+            containerId = remote.id,
+            boundId = remote.id,
+            kind = ContentKind.CONTAINER_META,
+            sealed = Base64.getDecoder().decode(remote.metaCiphertextB64),
+            allowV1 = !floor.migratedV2,
+        )
+        // Newest key first. After a key change the name stays under the older key until somebody seals it again.
+        val opened = if (remote.metaCiphertextB64.isEmpty()) {
+            null
+        } else {
+            ring.keys.sortedDescending().firstNotNullOfOrNull { gen -> runCatching { openMeta(ring.getValue(gen)) }.getOrNull() }
+                // Without the reported key it may simply be under that one.
+                ?: ring[remote.keyGeneration]?.let(::openMeta)
+        }
+        if (opened != null) {
             val metaText = String(opened.plaintext, StandardCharsets.UTF_8)
             if (!JsonDepthGuard.withinLimit(metaText)) {
                 throw GeneralSecurityException("Container metadata exceeds maximum JSON nesting depth for ${remote.id}")
@@ -1397,6 +1414,7 @@ class NotesSyncEngine(
             sections = NotebookHierarchy.sortedSections(sections),
             pages = pages,
             unreadableCount = unreadable,
+            waitsForKey = newestHeld < remote.keyGeneration,
         )
     }
 
@@ -1498,6 +1516,13 @@ class NotesSyncEngine(
         return ring
     }
 
+    /** Handled like the server's own "not now": the edit stays queued with this reason, and the rest goes on. */
+    private fun newestKeyMissing() = ApiException(status = 409, code = "newest_key_missing", message = NEWEST_KEY_MISSING)
+
+    /**
+     * The newest key this phone opened, for writing. Never one older than the server reports: writing
+     * waits until a sync brings that key, or until the server reports the newest opened one again.
+     */
     private fun writeKey(
         creds: SessionCredentials,
         containerId: String,
@@ -1510,8 +1535,15 @@ class NotesSyncEngine(
         }
         val floor = trust.containers[containerId]
         val floorGen = floor?.keyGeneration ?: 0L
-        val newestTrustedGen = ring.keys.maxOrNull()
-            ?: throw GeneralSecurityException("No key available to write to notebook $containerId")
+        // An engine lives for one action, so a save after a restart has no sync before it: ask.
+        val reported = reportedGenerations.getOrPut(containerId) {
+            client.listContainers(creds).firstOrNull { it.id == containerId }?.keyGeneration ?: 0L
+        }
+        val newestTrustedGen = ring.keys.maxOrNull() ?: 0L
+        if (newestTrustedGen < reported) throw newestKeyMissing()
+        if (newestTrustedGen == 0L) {
+            throw GeneralSecurityException("No key available to write to notebook $containerId")
+        }
         if (newestTrustedGen < floorGen) {
             throw GeneralSecurityException("Container $containerId key generation rolled back ($newestTrustedGen < $floorGen)")
         }
@@ -1705,6 +1737,9 @@ class NotesSyncEngine(
 
     companion object {
         const val LOCAL_RECOVERY_CONTAINER_ID = "local_recovery"
+
+        const val NEWEST_KEY_MISSING =
+            "The newest key for this notebook isn't on this phone yet. You can read it, and edits wait here until a sync brings the key."
 
         /**
          * Encodes a container-scoped recovery page ID so orphaned drafts, pending edits, or

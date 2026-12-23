@@ -7,13 +7,11 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
-import java.security.GeneralSecurityException
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
@@ -157,9 +155,8 @@ class KeyChangeTest {
         changed.set(true)
         NotesSyncEngine(client, alice, aliceDevice, orgId, aliceId, trust, rng).use { engine ->
             engine.syncAll(creds)
-            assertThrows(GeneralSecurityException::class.java) {
-                engine.savePage(creds, containerId, cached.copy(title = "Sealed to a key nobody confirmed"))
-            }
+            val waits = engine.savePage(creds, containerId, cached.copy(title = "Sealed to a key nobody confirmed"))
+            assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, (waits as PageSaveOutcome.QueuedOffline).reason)
             assertEquals("Nothing is sealed under an unconfirmed changed key", 0, uploads.get())
             assertEquals(bobNewKey, trust.keyChanges[bob])
             assertNull("A key change clears the verified mark", trust.verifiedStewards[bob])
