@@ -1025,7 +1025,8 @@ fun AppShell(
                                                     Triple(
                                                         updated,
                                                         engine.pendingEditsSnapshot().size,
-                                                        "Saved offline; will sync when online" to null,
+                                                        (outcome.reason?.let { "This edit is saved on this phone, but not on the server yet: $it" }
+                                                            ?: "Saved offline; will sync when online") to null,
                                                     )
                                                 }
                                             }

@@ -136,7 +136,8 @@ data class PendingCopyUpload(
 sealed interface PageSaveOutcome {
     data class Saved(val page: NotePage) : PageSaveOutcome
     data class RecoveredConflict(val serverPage: NotePage, val conflictCopies: List<NotePage>) : PageSaveOutcome
-    data class QueuedOffline(val edit: PendingEdit) : PageSaveOutcome
+    /** Queued to be tried again. [reason] is set if the server answered and can't take it now. */
+    data class QueuedOffline(val edit: PendingEdit, val reason: String? = null) : PageSaveOutcome
 }
 
 /**
@@ -243,6 +244,7 @@ class NotesSyncEngine(
             senderDeviceId = identityDeviceId,
         )
         val b64 = Base64.getEncoder()
+        val b64Decoder = Base64.getDecoder()
         val actualGen = try {
             client.rotateKeys(
                 creds = creds,
@@ -258,11 +260,20 @@ class NotesSyncEngine(
                 ),
             )
         } catch (e: Exception) {
-            // Without a key it would stay an unusable "Untitled notebook". It is still empty, also
-            // if the key did arrive; a phone may delete only a blank one, so then the server keeps it.
-            runCatching { client.deleteContainer(creds, created.id) }
+            // Without a key it would stay an unusable "Untitled notebook".
+            if (!removedIfBlank(creds, created)) {
+                throw IOException("The notebook could not be set up. An \"Untitled notebook\" may be left; delete it in the browser if it is empty.", e)
+            }
             throw e
         }
+        keyrings[created.id] = mapOf(actualGen to contentKey)
+        trust.containers[created.id] = ContainerTrustFloor(
+            keyGeneration = actualGen,
+            sharedGeneration = actualGen,
+            migratedV2 = true,
+            stewardsEstablished = true,
+            authorizedStewards = setOf(userId),
+        )
         val metaJson = JSONObject().put("name", cleanName).put("objects", 2).toString()
         val sealedMeta = NoteCrypto.sealContent(
             contentKey = contentKey,
@@ -289,18 +300,13 @@ class NotesSyncEngine(
             try {
                 sendName()
             } catch (again: ApiException) {
-                // The first one had arrived after all.
                 if (again.code != "version_conflict") throw again
+                // Somebody named it: this app with the first try, or another device. The list tells.
+                val stored = client.listContainers(creds).firstOrNull { it.id == created.id } ?: throw again
+                val ours = runCatching { b64Decoder.decode(stored.metaCiphertextB64) }.getOrNull()
+                if (ours == null || !ours.contentEquals(sealedMeta)) return syncContainer(creds, stored)
             }
         }
-        keyrings[created.id] = mapOf(actualGen to contentKey)
-        trust.containers[created.id] = ContainerTrustFloor(
-            keyGeneration = actualGen,
-            sharedGeneration = actualGen,
-            migratedV2 = true,
-            stewardsEstablished = true,
-            authorizedStewards = setOf(userId),
-        )
         return NotebookSnapshot(
             notebook = NotebookSummary(
                 id = created.id,
@@ -317,6 +323,18 @@ class NotesSyncEngine(
             pages = emptyList(),
         )
     }
+
+    /**
+     * Deletes the notebook just [created], but only while the server still shows it without a key,
+     * a name or content: another device may have filled it since. False if it may be left behind.
+     */
+    private fun removedIfBlank(creds: SessionCredentials, created: RemoteContainer): Boolean = runCatching {
+        val now = client.listContainers(creds).firstOrNull { it.id == created.id } ?: return true
+        val blank = now.keyGeneration == created.keyGeneration && now.sharedGeneration == created.sharedGeneration &&
+            now.metaVersion == created.metaVersion && now.changeSeq == created.changeSeq && now.metaCiphertextB64.isEmpty()
+        if (blank) client.deleteContainer(creds, created.id)
+        blank
+    }.getOrDefault(false)
 
     private fun requireCreatedVersion(oid: String, saved: SaveObjectResult): Long =
         when (saved) {
@@ -529,10 +547,11 @@ class NotesSyncEngine(
         val (key, gen) = try {
             writeKey(creds, containerId)
         } catch (e: ApiException) {
-            if (e.verdict in 500..599 || e.verdict == 429) {
+            val refusedForNow = e.verdict == 409 || e.verdict == 413
+            if (e.verdict in 500..599 || e.verdict == 429 || refusedForNow) {
                 val edit = PendingEdit(containerId, page.id, payload, page.version, effectiveIdempotencyKey)
                 queuePending(edit)
-                return PageSaveOutcome.QueuedOffline(edit)
+                return PageSaveOutcome.QueuedOffline(edit, reason = e.message.takeIf { refusedForNow })
             }
             throw e
         } catch (_: java.io.IOException) {
@@ -568,10 +587,11 @@ class NotesSyncEngine(
                 }
             }
         } catch (e: ApiException) {
-            if (e.verdict in 500..599 || e.verdict == 429) {
+            val refusedForNow = e.verdict == 409 || e.verdict == 413
+            if (e.verdict in 500..599 || e.verdict == 429 || refusedForNow) {
                 val edit = PendingEdit(containerId, page.id, payload, page.version, effectiveIdempotencyKey)
                 queuePending(edit)
-                return PageSaveOutcome.QueuedOffline(edit)
+                return PageSaveOutcome.QueuedOffline(edit, reason = e.message.takeIf { refusedForNow })
             }
             throw e
         } catch (_: java.io.IOException) {
@@ -812,7 +832,12 @@ class NotesSyncEngine(
                     // Preserve conflict boundary: do not rebase newer drafts onto remote content.
                     notifyProgress()
                 }
-                is PageSaveOutcome.QueuedOffline -> break
+                // Too large, storage full, or the notebook's key isn't here yet: this edit stays
+                // queued, and the others and the sync after them go on. Without an answer they wait.
+                is PageSaveOutcome.QueuedOffline -> {
+                    if (outcome.reason == null) break
+                    keptBack = keptBack ?: outcome.reason
+                }
             }
         }
         return FlushResult(

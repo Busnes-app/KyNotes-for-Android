@@ -146,6 +146,12 @@ interface HostedAppPort {
     /** Closes the published state and stops sync; no write survives the return. */
     fun unpublish()
 
+    /**
+     * Tells the server that this sign-in has ended, and keeps trying until it confirms. Keeps only
+     * what that takes. Never throws and never waits for the server.
+     */
+    fun oweSignOut(session: HostedSession)
+
     /** Durably notes that [session]'s saved session, keys and stores must go. Throws if it could not. */
     fun recordWipe(session: HostedSession)
 

@@ -261,7 +261,7 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
         assertNull(vault.active)
         assertNull(app.persisted)
-        assertEquals(listOf("tok-0"), server.logouts)
+        assertEquals(listOf("tok-0"), app.owedSignOuts)
 
         vault.openGate!!.complete(Unit)
         advanceUntilIdle()
@@ -766,7 +766,7 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
         assertEquals(KeyringLifecycle.SIGN_OUT_FAILED, (lc.state.value as KeyringUiState.Locked).reason)
         assertKept()
-        assertTrue(server.logouts.isEmpty())
+        assertTrue(app.owedSignOuts.isEmpty())
 
         app.recordError = null
         lc.signOut()

@@ -104,6 +104,12 @@ internal class RecordingPort(private val outcome: VerifyOutcome = VerifyOutcome.
         published = null
     }
 
+    val owedSignOuts = mutableListOf<String>()
+
+    override fun oweSignOut(session: HostedSession) {
+        owedSignOuts += session.token
+    }
+
     private var recorded = 0
 
     override fun recordWipe(session: HostedSession) {

@@ -3,8 +3,8 @@
 ## Unreleased
 
 - An unexpected server answer or an outage no longer deletes notes, drafts, keys or the sign-in on this phone. Access pauses instead, after a refusal, or when the server hasn't confirmed this phone since its last restart or for 24 hours; the phone's date and time settings play no part. It opens again as soon as the server answers. Only signing out, or a revocation of this phone that two server answers confirm, deletes one account's data. A deletion that can't finish is finished later, and the app says so.
-- Signing out also ends this phone's own access on the server. The copy on this phone is deleted whatever the server answers, also offline.
-- An edit the server can't take now, because storage is full or the organization is paused, stays queued with the reason shown. It no longer holds up the other edits and the sync.
+- Signing out also ends this phone's own access on the server. The copy on this phone is deleted whatever the server answers, also offline. If the server can't be reached, the app keeps asking for up to 90 days and says so on the sign-in screen.
+- An edit the server can't take now, because it is too large, storage is full or the organization is paused, stays queued with the reason shown. It no longer holds up the other edits and the sync.
 - Hosted accounts show no share button: the server makes share links only in the browser. Self-hosted servers and the demo keep it.
 - Settings links accounts on the hosted server to the account page in the browser, where you can delete your Krotri account and everything in all Krotri apps.
 - Unsent drafts are kept per account, so the last edit before a pause or an account switch is saved.

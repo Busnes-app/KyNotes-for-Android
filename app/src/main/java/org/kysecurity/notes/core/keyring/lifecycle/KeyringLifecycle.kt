@@ -602,7 +602,7 @@ class KeyringLifecycle(
                 if (sealed == null) {
                     runCatching { app.unpublish() }
                     vault.discard(e.ownerId)
-                    logout(e.session)
+                    app.oweSignOut(e.session)
                     val err = e.sealError
                     setState(
                         if (err is KeyringUserAuthRequiredException) {
@@ -620,7 +620,7 @@ class KeyringLifecycle(
                 } catch (x: Exception) {
                     runCatching { app.unpublish() }
                     vault.discard(e.ownerId)
-                    logout(e.session)
+                    app.oweSignOut(e.session)
                     setState(locked(x.message ?: "Could not save encryption key to device security hardware.", origin))
                     return
                 }
@@ -629,7 +629,7 @@ class KeyringLifecycle(
             else -> {
                 runCatching { app.unpublish() }
                 vault.discard(e.ownerId)
-                logout(e.session)
+                app.oweSignOut(e.session)
                 setState(verifyFailure(o, origin, e.fresh))
             }
         }
@@ -880,8 +880,10 @@ class KeyringLifecycle(
      * Records the wipe of [s], then ends the session and runs it. False if it could not be
      * recorded: then nothing was deleted and the session stands.
      */
-    private fun tearDown(s: HostedSession): Boolean {
+    private fun tearDown(s: HostedSession, tellServer: Boolean = false): Boolean {
         if (runCatching { app.recordWipe(s) }.isFailure) return false
+        // Before anything is deleted, so the server hears of it even if the app stops here.
+        if (tellServer) app.oweSignOut(s)
         bump(settle = null)
         adopt(null)
         setState(KeyringUiState.Idle)
@@ -907,12 +909,7 @@ class KeyringLifecycle(
             setState(if (finishWipes()) KeyringUiState.Idle else KeyringUiState.Locked(reason = wipeProblem()))
             return
         }
-        if (tearDown(s)) logout(s) else setState(locked(wipeProblem(SIGN_OUT_FAILED), s.origin))
-    }
-
-    /** Best-effort server logout, off the actor; never blocks a wipe. */
-    private fun logout(s: HostedSession) {
-        scope.launch(workDispatcher) { runCatching { server.logout(s.origin, s.token, s.pin) } }
+        if (!tearDown(s, tellServer = true)) setState(locked(wipeProblem(SIGN_OUT_FAILED), s.origin))
     }
 
     // -- Profile refresh --
@@ -1097,12 +1094,12 @@ class KeyringLifecycle(
             is Event.Callback -> e.accepted.complete(false)
             is Event.Handoff -> {
                 e.subkey.fill(0)
-                logout(e.session)
+                app.oweSignOut(e.session)
             }
             is Event.SignInVerified -> {
                 e.sealed?.record?.fill(0)
                 vault.discard(e.ownerId)
-                logout(e.session)
+                app.oweSignOut(e.session)
             }
             is Event.Opened -> (e.result as? SubkeyOpenResult.Loaded)?.subkey?.fill(0)
             is Event.Failed -> e.cleanup()

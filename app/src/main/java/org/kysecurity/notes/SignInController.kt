@@ -61,6 +61,8 @@ class SignInController(
     },
     /** Runs every recorded wipe; false while one is unfinished. A new sign-in waits for it, so it never shares storage with one. */
     private val finishWipes: () -> Boolean = { true },
+    /** Tells the server that a paired phone has signed out, and keeps trying until it confirms. */
+    private val oweSignOut: (StoredAccount) -> Unit = {},
     /** The list of wipes is damaged for good; the error then says how to get out of it. */
     private val wipesUnreadable: () -> Boolean = { false },
     private val hosted: HostedSessionOwner? = null,
@@ -461,17 +463,12 @@ class SignInController(
                 _error.value = wipeProblem(KeyringLifecycle.SIGN_OUT_FAILED)
                 return
             }
+            // Before anything is deleted, so the server hears of it even if the app stops here.
+            if (current.authMode == AuthMode.PAIRED_DEVICE) oweSignOut(current)
             endedLocked()
             current
         }
         if (!finishWipes()) _error.value = wipeProblem(KeyringLifecycle.WIPE_UNFINISHED)
-        if (previous.authMode == AuthMode.PAIRED_DEVICE && previous.deviceId.isNotEmpty() && previous.deviceSecret.isNotEmpty()) {
-            scope.launch(ioDispatcher) {
-                runCatching {
-                    authApi.revokeOwnDevice(previous.origin, previous.deviceId, previous.deviceSecret, previous.pin)
-                }
-            }
-        }
         if (previous.authMode == AuthMode.SESSION && previous.sessionCookie.isNotEmpty()) {
             scope.launch(ioDispatcher) {
                 runCatching {

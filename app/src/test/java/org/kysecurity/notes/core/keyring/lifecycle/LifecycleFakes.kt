@@ -311,6 +311,12 @@ internal class FakeApp : HostedAppPort {
         unpublishCount++
     }
 
+    val owedSignOuts = mutableListOf<String>()
+
+    override fun oweSignOut(session: HostedSession) {
+        owedSignOuts += session.token
+    }
+
     override fun recordWipe(session: HostedSession) {
         recordError?.let { throw it }
         recordedWipes += session

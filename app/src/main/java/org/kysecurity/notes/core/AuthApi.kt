@@ -621,8 +621,8 @@ class AuthApi(
      * Ends this device's own credential on the server. The local copy is already gone, so no answer
      * changes anything here, and a refusal is not reported as one of a live session.
      */
-    fun revokeOwnDevice(rawOrigin: String, deviceId: String, deviceSecret: String, pin: String? = null) {
-        sendRaw(
+    fun revokeOwnDevice(rawOrigin: String, deviceId: String, deviceSecret: String, pin: String? = null): SignOutAnswer {
+        val res = sendRaw(
             requireOrigin(rawOrigin),
             "POST",
             "/api/v1/devices/self/revoke",
@@ -630,6 +630,16 @@ class AuthApi(
             pin = pin,
             notify = false,
         )
+        return when {
+            // The route answers 204; a page some proxy serves with 200 confirms nothing.
+            res.status == 204 -> SignOutAnswer.ENDED
+            res.status != 401 -> SignOutAnswer.RETRY
+            else -> when (serverErrorCode(res.headers, res.body)) {
+                "device_revoked", "device_expired", "session_revoked", "session_expired" -> SignOutAnswer.ENDED
+                "unauthenticated" -> SignOutAnswer.UNKNOWN
+                else -> SignOutAnswer.RETRY
+            }
+        }
     }
 
     fun myIdentity(rawOrigin: String, sessionCookie: String, pin: String? = null): ServerIdentityRecord? {
