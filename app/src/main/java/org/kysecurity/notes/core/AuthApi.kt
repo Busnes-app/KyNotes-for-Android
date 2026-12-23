@@ -813,13 +813,13 @@ class AuthApi(
             }
             val cookies = parseSetCookieValues(response.headers.values("Set-Cookie"))
             val bodyStr = String(bytes, StandardCharsets.UTF_8)
-            var accept: () -> Unit = {}
+            var acceptSuccess: () -> Unit = {}
             if (notify) {
                 val devId = headers.entries.firstOrNull { it.key.equals(HEADER_DEVICE_ID, ignoreCase = true) }?.value.orEmpty()
                 val devSecret = headers.entries.firstOrNull { it.key.equals(HEADER_DEVICE_SECRET, ignoreCase = true) }?.value.orEmpty()
                 val credToken = DeviceCredentialToken.encode(devId, devSecret)
                 if (credToken.isNotEmpty() && response.code in 200..299 && isJson(flatHeaders)) {
-                    accept = { onAuthenticatedSuccess?.invoke(origin, credToken, order) }
+                    acceptSuccess = { onAuthenticatedSuccess?.invoke(origin, credToken, order) }
                 } else if (credToken.isNotEmpty() && (response.code == 401 || response.code == 403)) {
                     notifyAuthenticatedRejection(
                         origin = origin,
@@ -836,7 +836,7 @@ class AuthApi(
                 bodyBytes = bytes,
                 headers = flatHeaders,
                 cookies = cookies,
-                accept = accept,
+                accept = acceptSuccess,
             )
         }
     }
