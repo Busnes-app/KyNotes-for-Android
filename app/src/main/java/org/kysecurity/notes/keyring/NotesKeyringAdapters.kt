@@ -250,7 +250,7 @@ object NotesKeyringCrypto {
             api.myIdentityByDevice(session.origin, deviceId, deviceSecret, session.pin)
         } catch (e: ApiException) {
             if (e.status == 403 && e.code == "legacy_key") return VerifyOutcome.LegacyKey
-            if ((e.status == 401 || e.status == 403) && e.code != null) return VerifyOutcome.Failed(e.message)
+            if ((e.status == 401 || e.status == 403) && e.fromServer && e.code != null) return VerifyOutcome.Failed(e.message)
             // 5xx, or a refusal the server did not write itself: fall back to cached keyring/1 ciphertext when unlocking offline.
             val cached = loadCachedRecord(session.origin, session.profile.id)
                 ?: return VerifyOutcome.Failed(e.message)

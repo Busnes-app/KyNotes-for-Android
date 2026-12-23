@@ -550,6 +550,7 @@ class AuthApi(
         return if (first == SessionCheckStatus.REVOKED) ask("/api/v1/me/identity") else first
     }
 
+    /** The server always answers this route with a plain array, `[]` or items that carry a `containerId`. */
     private fun isPendingList(res: RawResponse): Boolean = isJson(res.headers) &&
         runCatching { JSONArray(res.body).let { a -> (0 until a.length()).all { a.getJSONObject(it).has("containerId") } } }
             .getOrDefault(false)

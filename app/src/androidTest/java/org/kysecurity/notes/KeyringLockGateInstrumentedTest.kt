@@ -206,7 +206,7 @@ class KeyringLockGateInstrumentedTest {
                                     .toString()
                             }
                             // Every start asks once whether this device still has access.
-                            path == "/api/v1/sync/pending" && method == "GET" -> 200 to "{}"
+                            path == "/api/v1/sync/pending" && method == "GET" -> 200 to "[]"
                             path.startsWith("/api/v1/containers") ||
                                 path.startsWith("/api/v1/sync") ||
                                 path.startsWith("/api/v1/me/identity") ||
