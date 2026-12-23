@@ -1020,13 +1020,22 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun differentAccountOnReauthLeavesTheOldAccountsStoresAlone() = runTest {
+    fun anotherAccountIsRefusedUntilTheOneOnThisPhoneSignsOut() = runTest {
         app.store += "drafts"
-        val lc = lifecycle(restored = Fx.session("tok-0", userId = "someone-else"))
+        val lc = lifecycle(restored = Fx.session("tok-0", userId = "notes-u2").copy(account = Fx.account.copy(subject = "someone-else")))
+        val saved = app.persisted
         signIn(lc)
-        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals(KeyringLifecycle.ANOTHER_ACCOUNT, (lc.state.value as KeyringUiState.Locked).reason)
+        assertEquals("nothing was saved", saved, app.persisted)
+        assertEquals("its access ends again", 1, app.owedSignOuts.size)
         assertTrue(app.wipedStores.isEmpty())
         assertTrue("drafts" in app.store)
+
+        lc.signOut()
+        advanceUntilIdle()
+        assertFalse("drafts" in app.store)
+        signIn(lc)
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
     }
 
     @Test

@@ -27,6 +27,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +55,7 @@ import org.kysecurity.notes.ui.KyNotesTheme
 import org.kysecurity.notes.ui.LiveColleagueKeys
 import org.kysecurity.notes.ui.SettingsScreen
 import org.kysecurity.notes.ui.SignInScreen
+import org.kysecurity.notes.ui.SignOutDialog
 
 private const val ACCESS_CHECK_EVERY_MS = 15 * 60 * 1000L
 
@@ -86,6 +88,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             KyNotesTheme(selection = themeSelection) {
+                app.starts.collectAsState().value // takes the controllers below anew once they are replaced
                 val active = app.signInController.account.collectAsState().value
                 val allDrafts by app.drafts.drafts.collectAsState()
                 val draftPersistenceError by app.drafts.persistenceError.collectAsState()
@@ -94,6 +97,8 @@ class MainActivity : ComponentActivity() {
                 val signInBusy by app.signInController.busy.collectAsState()
                 val signInError by app.signInController.error.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
+                val savedUnreadable by app.signInController.unreadable.collectAsState()
+                val savedKeyLost by app.signInController.savedKeyLost.collectAsState()
                 val restoredCheckFailed by app.signInController.restoredCheckFailed.collectAsState()
                 val keyringState by app.keyring.state.collectAsState()
                 val hasCachedSubkey by app.keyring.hasCachedSubkey.collectAsState()
@@ -125,13 +130,21 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                val performSignOut: () -> Unit = {
+                // Names the account it asks about, so it never outlives that one and never asks the next.
+                val activeKey = active?.let { "${it.origin}\n${it.userId}\n${it.deviceId}" }
+                var askSignOutOf by rememberSaveable { mutableStateOf<String?>(null) }
+                LaunchedEffect(activeKey) { if (askSignOutOf != activeKey) askSignOutOf = null }
+                val signOutNow: () -> Unit = {
+                    askSignOutOf = null
                     showSettings = false
                     // Demo drafts live only in memory; every other account's go with its recorded wipe,
                     // which keeps TrustStore pins, steward approvals and generation floors.
                     if (active?.authMode == AuthMode.DEMO) app.clearDemoDrafts()
                     app.signInController.signOut()
                 }
+                // Also from the lock screen, whatever closed it: it is the only way for another account to use this phone.
+                val performSignOut: () -> Unit = { if (active?.authMode == AuthMode.DEMO) signOutNow() else askSignOutOf = activeKey }
+                if (activeKey != null && askSignOutOf == activeKey) SignOutDialog(onConfirm = signOutNow, onDismiss = { askSignOutOf = null })
 
                 // The sign-in screen shows these itself; a signed-in one has nowhere else to.
                 LaunchedEffect(signInError, active != null) {
@@ -173,6 +186,10 @@ class MainActivity : ComponentActivity() {
                         keyringState = keyringState,
                         signOutNotice = signOutNotice,
                         onDismissSignOutNotice = { app.owedSignOuts.dismiss() },
+                        savedUnreadable = savedUnreadable,
+                        savedKeyLost = savedKeyLost,
+                        onRetryUnreadable = { app.signInController.retryUnreadable() },
+                        onRemoveUnreadable = { app.signInController.removeUnreadable() },
                         onStartKeyringSignIn = { origin, ssoCfg, fresh ->
                             startKeyringSignIn(origin, ssoCfg, fresh)
                         },

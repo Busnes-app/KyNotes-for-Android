@@ -26,10 +26,12 @@ import org.kysecurity.notes.core.ReviewFailure
 import org.kysecurity.notes.core.ReviewPairing
 import org.kysecurity.notes.core.SessionCheckStatus
 import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
+import org.kysecurity.notes.core.keyring.lifecycle.HostedSession
 import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.notes.core.keyring.lifecycle.SignOutNotSavedException
 import org.kysecurity.notes.core.persistSignIn
 import org.kysecurity.notes.keyring.ServerMode
+import org.kysecurity.notes.keyring.toHostedSession
 import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.HeldIdentity
 import org.kysecurity.notes.storage.StoredAccount
@@ -75,6 +77,14 @@ class SignInController(
     private val finishWipes: () -> Boolean = { true },
     /** The list of wipes is damaged for good; the error then says how to get out of it. */
     private val wipesUnreadable: () -> Boolean = { false },
+    /** A session is saved but can't be opened, so nobody knows whose data this phone holds. */
+    private val savedUnreadable: () -> Boolean = { false },
+    /** [savedUnreadable], and trying again can't help. Reads the file and the key storage: never on the main thread. */
+    private val savedLostForGood: () -> Boolean = { false },
+    /** Durably notes that all accounts' data must go; [finishWipes] deletes it. Throws if that could not be saved. */
+    private val recordRemoveAll: () -> Unit = {},
+    /** The saved session opens again: starts over with it, in place of this controller. */
+    private val reopen: () -> Unit = {},
     private val hosted: HostedSessionOwner? = null,
     private val isHostedKeyringOrigin: (String) -> Boolean = { false },
     private val isAppLinkVerified: (String) -> Boolean = { false },
@@ -105,6 +115,14 @@ class SignInController(
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
+    private val _unreadable = MutableStateFlow(_account.value == null && savedUnreadable())
+    /** Nobody can sign in while this is true: see [retryUnreadable] and [removeUnreadable]. */
+    val unreadable: StateFlow<Boolean> = _unreadable.asStateFlow()
+
+    private val _savedKeyLost = MutableStateFlow(false)
+    /** [unreadable], and trying again can't help. False until that was looked up. */
+    val savedKeyLost: StateFlow<Boolean> = _savedKeyLost.asStateFlow()
+
     private val _awaitingSsoPair = MutableStateFlow(false)
     val awaitingSsoPair: StateFlow<Boolean> = _awaitingSsoPair.asStateFlow()
 
@@ -134,6 +152,11 @@ class SignInController(
         if (_account.value != null) {
             validateRestoredSession()
             checkRemoval()
+        }
+        if (_unreadable.value) {
+            scope.launch(ioDispatcher) {
+                synchronized(sessionMutationLock) { if (_unreadable.value) _savedKeyLost.value = savedLostForGood() }
+            }
         }
     }
 
@@ -387,19 +410,70 @@ class SignInController(
     /**
      * The generation a sign-in starts from. Throws while a recorded wipe is unfinished: it could later
      * take what the sign-in saves. Throws too while another account is signed in: that one must end first,
-     * with everything it stored. Asked at the start and again, under the same lock, right before saving.
+     * with everything it stored; only a hosted account itself may renew its session, as [renewing]. A saved
+     * session that can't be opened counts as another account's. Asked at the start and again, under the same
+     * lock, right before saving.
      */
-    private fun readyToSignIn(renewsHosted: Boolean = false): Long = synchronized(sessionMutationLock) {
+    private fun readyToSignIn(renewing: HostedSession? = null): Long = synchronized(sessionMutationLock) {
         check(finishWipes()) { wipeProblem(KeyringLifecycle.WIPE_UNFINISHED) }
         val current = _account.value
-        check(current == null || current.authMode == AuthMode.DEMO || (renewsHosted && current.hostedKeyring)) { SIGN_OUT_FIRST }
+        if (current == null || current.authMode == AuthMode.DEMO) {
+            check(!savedUnreadable()) { SAVED_UNREADABLE }
+        } else {
+            check(renewing != null && current.hostedKeyring) { SIGN_OUT_FIRST }
+            check(current.toHostedSession().isRenewedBy(renewing)) { KeyringLifecycle.ANOTHER_ACCOUNT }
+        }
         sessionGeneration
     }
 
-    /** Saves a sign-in the keyring lifecycle completed. Throws, saving nothing, while a recorded wipe is unfinished. */
-    fun saveHostedSignIn(save: () -> Unit) = synchronized(sessionMutationLock) {
-        readyToSignIn(renewsHosted = true)
+    /** Runs [save] for a sign-in the keyring lifecycle completed. Throws, saving nothing, if [readyToSignIn] does. */
+    fun saveHostedSignIn(session: HostedSession, save: () -> Unit) = synchronized(sessionMutationLock) {
+        readyToSignIn(renewing = session)
         save()
+    }
+
+    /** Tries to open the saved session again: the phone's key storage may have been locked for a moment. */
+    fun retryUnreadable() = whileUnreadable { _error.value = STILL_UNREADABLE }
+
+    /**
+     * Deletes all this app stored on this phone, because the person asked to. As with a sign-out, nothing is
+     * deleted before that is recorded, and a sign-in waits for it. The session is kept if it opens after all.
+     */
+    fun removeUnreadable() = whileUnreadable {
+        try {
+            recordRemoveAll()
+        } catch (_: Exception) {
+            _error.value = wipeProblem(REMOVE_NOT_SAVED)
+            return@whileUnreadable
+        }
+        sessionGeneration++
+        _unreadable.value = false
+        // The lifecycle also deletes the cached subkey, and says if anything is left.
+        if (hosted != null) hosted.signOut() else finishWipes()
+    }
+
+    private fun whileUnreadable(stillIs: () -> Unit) {
+        if (!_busy.compareAndSet(expect = false, update = true)) return
+        scope.launch(ioDispatcher) {
+            try {
+                synchronized(sessionMutationLock) {
+                    _error.value = null
+                    when {
+                        !_unreadable.value -> Unit
+                        savedUnreadable() -> {
+                            _savedKeyLost.value = savedLostForGood()
+                            stillIs()
+                        }
+                        else -> {
+                            _unreadable.value = false
+                            reopen()
+                        }
+                    }
+                }
+            } finally {
+                _busy.value = false
+            }
+        }
     }
 
     private fun wipeProblem(otherwise: String) = if (wipesUnreadable()) KeyringLifecycle.WIPES_UNREADABLE else otherwise
@@ -618,6 +692,9 @@ class SignInController(
         private const val REMOVAL_CHECK_EVERY_MS = 15 * 60 * 1000L
         const val SIGN_IN_INTERRUPTED = "This sign-in was interrupted. Try again."
         const val SIGN_OUT_FIRST = "Another account is signed in. Sign out first."
-        const val PHONE_REMOVED = "This phone was removed from your account, so its notes were deleted from this phone. Sign in again to use it."
+        const val PHONE_REMOVED = "Your account no longer exists or was disabled, so its notes were deleted from this phone."
+        const val SAVED_UNREADABLE = "This phone holds an account that can't be opened right now. Try again, or remove its data first."
+        const val STILL_UNREADABLE = "The account still can't be opened. Nothing was deleted."
+        const val REMOVE_NOT_SAVED = "The data could not be removed. Nothing was deleted. Try again."
     }
 }

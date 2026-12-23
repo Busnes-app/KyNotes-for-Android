@@ -279,6 +279,8 @@ jobs:
           proof = seen.get('org.kysecurity.notes.KeyringDeviceProofTest', set())
           assert len(gate) >= 8, f'Expected >=8 KeyringLockGateInstrumentedTest cases, got {sorted(gate)}'
           assert len(proof) >= 6, f'Expected >=6 KeyringDeviceProofTest cases, got {sorted(proof)}'
+          unreadable = seen.get('org.kysecurity.notes.UnreadableAccountTest', set())
+          assert len(unreadable) >= 3, f'Expected >=3 UnreadableAccountTest cases, got {sorted(unreadable)}'
           print(f'Verified {len(gate)} KeyringLockGateInstrumentedTest and {len(proof)} KeyringDeviceProofTest cases passed.')
           PY
       - name: dependency verification metadata is unchanged

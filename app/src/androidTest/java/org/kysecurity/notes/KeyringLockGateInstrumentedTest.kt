@@ -17,6 +17,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -598,7 +599,7 @@ class KeyringLockGateInstrumentedTest {
     }
 
     @Test
-    fun accountSwitchKeepsPreviousStoresAndPreservesNewStagedIdentityToReady() = runBlocking<Unit> {
+    fun anotherAccountIsRefusedUntilTheSavedOneSignsOut() = runBlocking<Unit> {
         // Start with a previous hosted account ("usr-previous") that has cached snapshots and identity cache.
         val prevAccount = hostedAccount().copy(
             userId = "usr-previous",
@@ -628,31 +629,44 @@ class KeyringLockGateInstrumentedTest {
         )
         assertNotNull(app.keyringIdentityCache.load(testOrigin, "usr-previous"))
 
-        // Re-authenticate as a different account ("usr-gate") through the native keyring flow.
-        val chrome = BrowserAllowList.findByPackage("com.android.chrome")!!
-        assertTrue(
-            app.keyring.beginSignIn(
-                SignInRequest(
-                    origin = testOrigin,
-                    advert = KeyringAdvert(hostedMode = true, issuer = testOrigin, clientId = "kynotes"),
-                    preflight = AppLinkPreflightResult.Verified,
-                    browsers = BrowserSelection.Direct(chrome),
-                    launcher = { _, _ -> true },
-                ),
-            ),
-        )
-        app.keyring.awaitState { it is KeyringUiState.AwaitingBrowser }
-
+        // Sign in as a different account ("usr-gate") through the native keyring flow.
         val subkey = ByteArray(32) { (0x66 + it).toByte() }
-        val (info, aad) = CanonicalTranscript.handoffTranscript(nativeBinding(), 1, "26142ca4-a93c-4dc3-b314-dad35b7fb82f")
-        val sealed = PqCrypto.xwingSeal(KeyringProtocol.decodeStrictBase64UrlNoPad(nativeKeyringPk)!!, info, aad, subkey)
-        val callback = "$testOrigin/auth/android/callback?code=gate-code-1&state=$nativeState" +
-            "#kh=${KeyringProtocol.encodeBase64UrlNoPad(sealed)}&kh_pk=xwing:1&kh_kv=1&kh_rv=26142ca4-a93c-4dc3-b314-dad35b7fb82f"
-        assertTrue(app.keyring.deliverCallback(callback).await())
+        suspend fun signInAsAnother(): KeyringUiState {
+            val chrome = BrowserAllowList.findByPackage("com.android.chrome")!!
+            assertTrue(
+                app.keyring.beginSignIn(
+                    SignInRequest(
+                        origin = testOrigin,
+                        advert = KeyringAdvert(hostedMode = true, issuer = testOrigin, clientId = "kynotes"),
+                        preflight = AppLinkPreflightResult.Verified,
+                        browsers = BrowserSelection.Direct(chrome),
+                        launcher = { _, _ -> true },
+                    ),
+                ),
+            )
+            app.keyring.awaitState { it is KeyringUiState.AwaitingBrowser }
+            val (info, aad) = CanonicalTranscript.handoffTranscript(nativeBinding(), 1, "26142ca4-a93c-4dc3-b314-dad35b7fb82f")
+            val sealed = PqCrypto.xwingSeal(KeyringProtocol.decodeStrictBase64UrlNoPad(nativeKeyringPk)!!, info, aad, subkey)
+            val callback = "$testOrigin/auth/android/callback?code=gate-code-1&state=$nativeState" +
+                "#kh=${KeyringProtocol.encodeBase64UrlNoPad(sealed)}&kh_pk=xwing:1&kh_kv=1&kh_rv=26142ca4-a93c-4dc3-b314-dad35b7fb82f"
+            assertTrue(app.keyring.deliverCallback(callback).await())
+            return app.keyring.awaitState { it is KeyringUiState.Ready || it is KeyringUiState.Locked }
+        }
 
-        val done = app.keyring.awaitState { it is KeyringUiState.Ready || it is KeyringUiState.Locked }
-        assertTrue("account switch must reach Ready (not fail in prepare); got $done", done is KeyringUiState.Ready)
-        assertNotNull("switching accounts must not touch the previous account's stores", app.keyringIdentityCache.load(testOrigin, "usr-previous"))
+        val refused = signInAsAnother()
+        assertEquals(KeyringLifecycle.ANOTHER_ACCOUNT, (refused as? KeyringUiState.Locked)?.reason)
+        assertNotNull("a refused account must not touch the saved one's stores", app.keyringIdentityCache.load(testOrigin, "usr-previous"))
+        assertNull("a refused account must leave nothing", app.keyringIdentityCache.load(testOrigin, "usr-gate"))
+        assertEquals("usr-previous", app.signInController.account.value?.userId)
+        assertFalse(app.hasPublishedHostedIdentityForTest())
+
+        app.keyring.signOut()
+        app.keyring.awaitState { it is KeyringUiState.Idle }
+        // The state changes before the files are deleted.
+        withTimeout(10_000) { while (app.keyringIdentityCache.load(testOrigin, "usr-previous") != null) delay(50) }
+
+        val done = signInAsAnother()
+        assertTrue("after the sign-out the other account must reach Ready; got $done", done is KeyringUiState.Ready)
         assertNotNull("incoming account identity cache must be stored", app.keyringIdentityCache.load(testOrigin, "usr-gate"))
         val active = app.signInController.account.value
         assertEquals("usr-gate", active?.userId)
@@ -661,7 +675,7 @@ class KeyringLockGateInstrumentedTest {
         assertNotNull("incoming account identity must be readable at Ready", held)
         assertEquals("usr-gate", held!!.userId)
         held.close()
-        assertEquals("account switch must not issue container/sync/attachment traffic", emptyList<String>(), forbiddenApiHits.toList())
+        assertEquals("signing in must not issue container/sync/attachment traffic", emptyList<String>(), forbiddenApiHits.toList())
         vault.wipe()
     }
 

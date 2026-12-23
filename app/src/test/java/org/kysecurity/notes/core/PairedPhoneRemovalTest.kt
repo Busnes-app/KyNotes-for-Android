@@ -8,6 +8,7 @@ import kotlinx.coroutines.SupervisorJob
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -17,6 +18,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.kysecurity.notes.SignInController
+import org.kysecurity.notes.core.keyring.lifecycle.Fx
 import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
 import org.kysecurity.notes.core.keyring.lifecycle.PhoneTime
 import org.kysecurity.notes.keyring.ServerMode
@@ -250,7 +252,7 @@ class PairedPhoneRemovalTest {
             assertNull(c.account.value)
             assertTrue("nothing was saved", data.list().orEmpty().isEmpty())
             var saved = false
-            assertThrows(IllegalStateException::class.java) { c.saveHostedSignIn { saved = true } }
+            assertThrows(IllegalStateException::class.java) { c.saveHostedSignIn(Fx.session("tok")) { saved = true } }
             assertFalse(saved)
 
             // Once that wipe can finish, it does so before the sign-in saves, and takes nothing of it.
@@ -260,9 +262,10 @@ class PairedPhoneRemovalTest {
             val now = c.account.value!!
             assertTrue(wiper.finish { false })
             assertEquals("signed in as ${now.deviceId}", dataOf(now.userId).readText())
-            assertThrows(IllegalStateException::class.java) { c.saveHostedSignIn { error("beside another account") } }
+            val refused = assertThrows(IllegalStateException::class.java) { c.saveHostedSignIn(Fx.session("tok")) { error("saved") } }
+            assertNotEquals("saved", refused.message)
             c.signOut()
-            c.saveHostedSignIn { saved = true }
+            c.saveHostedSignIn(Fx.session("tok")) { saved = true }
             assertTrue(saved)
         }
     }

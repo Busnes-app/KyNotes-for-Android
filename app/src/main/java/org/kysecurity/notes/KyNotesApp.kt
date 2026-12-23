@@ -6,6 +6,9 @@ import androidx.activity.ComponentActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.kysecurity.notes.core.AccountWiper
 import org.kysecurity.notes.core.AuthApi
@@ -117,6 +120,11 @@ class KyNotesApp : Application() {
         private set
     lateinit var drafts: DraftStore
         private set
+    private lateinit var subkeyVault: SubkeyVault
+
+    private val _starts = MutableStateFlow(0)
+    /** Goes up when [keyring] and [signInController] are replaced: a screen must then take them anew. */
+    val starts: StateFlow<Int> = _starts.asStateFlow()
 
     override fun onCreate() {
         super.onCreate()
@@ -169,9 +177,14 @@ class KyNotesApp : Application() {
         // that confirmed it. A refusal is kept by the first of four steps that works: saved with the session,
         // the session deleted, a note that pauses it, or its key deleted (SessionStore.shut). If the phone
         // takes none of them, they are tried again on every check and return, and those 24 hours still end it.
-        val saved = stored?.takeUnless { wiper.covers(it.origin, it.userId, it.deviceId) }
-        install(vault, saved?.restorableFor(BuildConfig.IS_STAGING))
+        subkeyVault = vault
+        startWith(stored)
         owedSignOuts.retry()
+    }
+
+    private fun startWith(stored: StoredAccount?) {
+        val saved = stored?.takeUnless { wiper.covers(it.origin, it.userId, it.deviceId) }
+        install(subkeyVault, saved?.restorableFor(BuildConfig.IS_STAGING))
     }
 
     private fun signOutTraces(session: StoredAccount?) = SignOutTraces(
@@ -190,6 +203,10 @@ class KyNotesApp : Application() {
 
     /** Deletes everything stored for one account and nothing of any other. False if something is left. */
     private fun erase(target: WipeTarget): Boolean {
+        if (target == WipeTarget.EVERYTHING) {
+            workspaceCoordinator.invalidate()
+            return listOf(sessionStore.clear(), noteCache.clearAll(), keyringIdentityCache.clearAll(), identityVault.clearAll()).all { it }
+        }
         workspaceCoordinator.invalidateForWipe(target.origin to target.userId)
         drafts.forget(target.origin, target.userId)
         return listOf(
@@ -265,6 +282,14 @@ class KyNotesApp : Application() {
             // Only the lifecycle may delete the cached subkey: if that is what is left, ask it to.
             finishWipes = { wiper.finish { false }.also { if (!it) keyring.checkAccess() } },
             wipesUnreadable = { wiper.unreadable },
+            // One whose removal is recorded already only waits for that.
+            savedUnreadable = { sessionStore.unreadable && wiper.recorded?.contains(WipeTarget.EVERYTHING) != true },
+            savedLostForGood = { sessionStore.lostForGood },
+            recordRemoveAll = { wiper.record(WipeTarget.EVERYTHING) },
+            reopen = {
+                startWith(sessionStore.load())
+                _starts.value++
+            },
             hosted = keyringOwner,
             isHostedKeyringOrigin = { origin ->
                 KeyringOriginPolicy.isPinnedHostedOrigin(origin, BuildConfig.IS_STAGING)
@@ -318,7 +343,7 @@ class KyNotesApp : Application() {
             if (shown != stored) signInController.publishHostedAccount(stored)
         }
 
-        override fun saveSignIn(save: () -> Unit) = signInController.saveHostedSignIn(save)
+        override fun saveSignIn(session: HostedSession, save: () -> Unit) = signInController.saveHostedSignIn(session, save)
 
         private fun accountOf(session: HostedSession): StoredAccount? = signInController.account.value
             ?.takeIf { it.hostedKeyring && it.toHostedSession().identity == session.identity }
