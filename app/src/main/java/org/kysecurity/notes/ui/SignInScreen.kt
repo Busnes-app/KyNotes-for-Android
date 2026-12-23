@@ -48,8 +48,10 @@ import org.kysecurity.notes.R
 import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.PairUri
 import org.kysecurity.notes.core.SignInRouteKind
+import org.kysecurity.notes.core.SignOutNotice
 import org.kysecurity.notes.core.SsoConfig
 import org.kysecurity.notes.core.keyring.AllowedBrowser
+import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
 import org.kysecurity.notes.core.keyring.KeyringUiState
 
 @Composable
@@ -73,6 +75,8 @@ fun SignInScreen(
     onPickKeyringBrowser: (AllowedBrowser) -> Unit = {},
     onOpenAppLinkSettings: (packageName: String) -> Unit = {},
     onDismissKeyringState: () -> Unit = {},
+    signOutNotice: SignOutNotice? = null,
+    onDismissSignOutNotice: () -> Unit = {},
 ) {
     val isHostedKrotri = BuildConfig.DEFAULT_HOSTED
     var showPairStep by rememberSaveable { mutableStateOf(false) }
@@ -138,6 +142,7 @@ fun SignInScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                signOutNotice?.let { SignOutNoticeCard(it, onDismissSignOutNotice) }
 
                 when (val ks = keyringState) {
                     is KeyringUiState.NoCallback -> {
@@ -669,6 +674,26 @@ fun SignInScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/** Everything on this phone is deleted already; this is only about the server. */
+@Composable
+internal fun SignOutNoticeCard(notice: SignOutNotice, onDismiss: () -> Unit) {
+    val host = KeyringOriginPolicy.hostOf(notice.origin) ?: stringResource(R.string.signout_server)
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(if (notice.gaveUp) R.string.signout_gave_up else R.string.signout_pending, host),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (notice.gaveUp) {
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.signout_ok)) }
             }
         }
     }

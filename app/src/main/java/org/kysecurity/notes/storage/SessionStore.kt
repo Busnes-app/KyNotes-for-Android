@@ -69,6 +69,9 @@ class SessionStore internal constructor(
         File(context.noBackupFilesDir, "kynotes_session.shut"),
     )
 
+    /** Also true for a session that [load] can't read. */
+    val exists: Boolean get() = file.exists()
+
     private fun open(): JSONObject {
         val raw = openBytes(file.readBytes(), AAD)
         return try {

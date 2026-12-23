@@ -90,6 +90,7 @@ class MainActivity : ComponentActivity() {
                 val allDrafts by app.drafts.drafts.collectAsState()
                 val draftPersistenceError by app.drafts.persistenceError.collectAsState()
                 val pageDrafts = active?.let { allDrafts[it.origin to it.userId] }.orEmpty()
+                val signOutNotice by app.owedSignOuts.notice.collectAsState()
                 val signInBusy by app.signInController.busy.collectAsState()
                 val signInError by app.signInController.error.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
@@ -169,6 +170,8 @@ class MainActivity : ComponentActivity() {
                             app.signInController.enterDemo()
                         },
                         keyringState = keyringState,
+                        signOutNotice = signOutNotice,
+                        onDismissSignOutNotice = { app.owedSignOuts.dismiss() },
                         onStartKeyringSignIn = { origin, ssoCfg, fresh ->
                             startKeyringSignIn(origin, ssoCfg, fresh)
                         },
@@ -274,6 +277,7 @@ class MainActivity : ComponentActivity() {
                                     keyringState = keyringState,
                                     requireDeviceLockForKeyring = requireDeviceLockForKeyring,
                                     onToggleRequireDeviceLockForKeyring = toggleRequireDeviceLock,
+                                    onOpenUrl = { url -> openExternalHttps(url) },
                                     onUnlockKeyring = {
                                         showSettings = false
                                         val locked = keyringState as? KeyringUiState.Locked
@@ -382,6 +386,7 @@ class MainActivity : ComponentActivity() {
                                 keyringState = keyringState,
                                 requireDeviceLockForKeyring = requireDeviceLockForKeyring,
                                 onToggleRequireDeviceLockForKeyring = toggleRequireDeviceLock,
+                                onOpenUrl = { url -> openExternalHttps(url) },
                                 onUnlockKeyring = {
                                     showSettings = false
                                     app.keyring.unlock()
@@ -426,7 +431,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        (application as? KyNotesApp)?.setActiveActivity(this)
+        (application as? KyNotesApp)?.let {
+            it.setActiveActivity(this)
+            it.owedSignOuts.retry()
+        }
     }
 
     override fun onStop() {

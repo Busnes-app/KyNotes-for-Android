@@ -261,7 +261,7 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
         assertNull(vault.active)
         assertNull(app.persisted)
-        assertEquals(listOf("tok-0"), server.logouts)
+        assertEquals(listOf("tok-0"), app.owedSignOuts)
 
         vault.openGate!!.complete(Unit)
         advanceUntilIdle()
@@ -766,13 +766,45 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
         assertEquals(KeyringLifecycle.SIGN_OUT_FAILED, (lc.state.value as KeyringUiState.Locked).reason)
         assertKept()
-        assertTrue(server.logouts.isEmpty())
+        assertTrue(app.owedSignOuts.isEmpty())
 
         app.recordError = null
         lc.signOut()
         advanceUntilIdle()
         assertEquals(listOf("notes-u1"), app.wipedStores)
         assertEquals(KeyringUiState.Idle, lc.state.value)
+    }
+
+    @Test
+    fun aSignOutTheServerCouldNotBeToldOfHasNotStarted() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        app.saveError = SignOutNotSavedException()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.signOut()
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.SIGN_OUT_NOT_SAVED, (lc.state.value as KeyringUiState.Locked).reason)
+        assertKept()
+        assertTrue(app.owedSignOuts.isEmpty())
+
+        app.saveError = null
+        lc.signOut()
+        advanceUntilIdle()
+        assertEquals(listOf("tok-0"), app.owedSignOuts)
+        assertEquals(listOf("notes-u1"), app.wipedStores)
+        assertEquals(KeyringUiState.Idle, lc.state.value)
+    }
+
+    @Test
+    fun aRevocationTheServerConfirmedNeedsNoRoomForItsPart() = runTest {
+        vault.seed()
+        app.saveError = SignOutNotSavedException()
+        server.check = SessionCheck.REVOKED
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", "device_revoked")
+        advanceUntilIdle()
+        assertEquals(listOf("notes-u1"), app.wipedStores)
+        assertTrue(app.owedSignOuts.isEmpty())
     }
 
     @Test

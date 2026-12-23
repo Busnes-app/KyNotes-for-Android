@@ -135,9 +135,9 @@ class AuthApiKeyringServer(
     }
 
     override suspend fun logout(origin: String, token: String, pin: String?) {
-        // kynotes-server has no device-authenticated logout route (cookie sessions only;
-        // back-channel logout revokes native devices server-side).
         recentExchanges.remove(token)
+        val (deviceId, deviceSecret) = DeviceCredentialToken.decode(token) ?: return
+        mapped { api().revokeOwnDevice(origin, deviceId, deviceSecret, pin) }
     }
 
     private inline fun <T> mapped(block: () -> T): T = try {

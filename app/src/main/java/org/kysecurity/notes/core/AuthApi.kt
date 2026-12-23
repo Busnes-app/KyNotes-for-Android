@@ -1,5 +1,7 @@
 package org.kysecurity.notes.core
 
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -147,8 +149,15 @@ class ApiException(
     /** False when something in between answered, such as a proxy's 404 page. [status] is still what it said. */
     val fromServer: Boolean = true,
 ) : IOException(message) {
-    /** The status to act on: an answer that is not the server's own is an outage, so it never drops or moves an edit. */
-    val verdict: Int get() = if (fromServer) status else 502
+    /**
+     * The status to act on. An answer that is not the server's own is an outage, and so is a paused
+     * organization or person: neither ever drops or moves an edit.
+     */
+    val verdict: Int get() = when {
+        !fromServer -> 502
+        status == 403 && code == "org_not_active" -> 503
+        else -> status
+    }
 }
 
 /**
@@ -610,6 +619,36 @@ class AuthApi(
         if (res.status !in 200..299 && res.status != 401) throw toApiException(res)
     }
 
+    /**
+     * Ends this device's own credential on the server. The local copy is already gone, so no answer
+     * changes anything here, and a refusal is not reported as one of a live session.
+     */
+    fun revokeOwnDevice(rawOrigin: String, deviceId: String, deviceSecret: String, pin: String? = null): SignOutAnswer {
+        val res = sendRaw(
+            requireOrigin(rawOrigin),
+            "POST",
+            "/api/v1/devices/self/revoke",
+            headers = deviceAuthHeaders(deviceId, deviceSecret),
+            pin = pin,
+            notify = false,
+        )
+        return when {
+            // The route answers 204; a page some proxy serves with 200 confirms nothing.
+            res.status == 204 -> SignOutAnswer.Ended
+            res.status == 404 || res.status == 405 -> SignOutAnswer.NoRoute(serverTimeMs(res.headers))
+            res.status != 401 -> SignOutAnswer.Retry
+            else -> when (serverErrorCode(res.headers, res.body)) {
+                "device_revoked", "device_expired", "session_revoked", "session_expired" -> SignOutAnswer.Ended
+                "unauthenticated" -> SignOutAnswer.Unknown(serverTimeMs(res.headers))
+                else -> SignOutAnswer.Retry
+            }
+        }
+    }
+
+    private fun serverTimeMs(headers: Map<String, String>): Long? = headers["date"]?.let {
+        runCatching { ZonedDateTime.parse(it.trim(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() }.getOrNull()
+    }
+
     fun myIdentity(rawOrigin: String, sessionCookie: String, pin: String? = null): ServerIdentityRecord? {
         val origin = requireOrigin(rawOrigin)
         val res = send(
@@ -794,7 +833,8 @@ class AuthApi(
         val reqBuilder = Request.Builder()
             .url(fullUrl)
             .header("Accept", accept)
-        if (method in setOf("POST", "PUT", "PATCH", "DELETE")) {
+        val byDevice = headers.keys.any { it.equals(HEADER_DEVICE_ID, ignoreCase = true) }
+        if (byDevice || method in setOf("POST", "PUT", "PATCH", "DELETE")) {
             reqBuilder.header("X-Kynotes-Key-Scheme", KEY_SCHEME)
         }
         for ((k, v) in headers) reqBuilder.header(k, v)

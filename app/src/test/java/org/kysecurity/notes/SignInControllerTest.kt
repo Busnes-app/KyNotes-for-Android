@@ -16,6 +16,7 @@ import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.AuthenticatedRejection
 import org.kysecurity.notes.core.PairUri
 import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
+import org.kysecurity.notes.core.keyring.lifecycle.SignOutNotSavedException
 import org.kysecurity.notes.keyring.ServerMode
 import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.StoredAccount
@@ -398,7 +399,7 @@ class SignInControllerTest {
 
     private fun ordinaryController(
         saved: AtomicReference<StoredAccount?>,
-        recordWipe: (StoredAccount) -> Unit,
+        recordSignOut: (StoredAccount) -> Unit,
         finishWipes: () -> Boolean = { true },
         wipesUnreadable: Boolean = false,
     ) = SignInController(
@@ -406,7 +407,7 @@ class SignInControllerTest {
         loadSession = { saved.get() },
         saveSession = { saved.set(it) },
         clearSession = { saved.set(null) },
-        recordWipe = recordWipe,
+        recordSignOut = recordSignOut,
         finishWipes = finishWipes,
         wipesUnreadable = { wipesUnreadable },
         advertisesKeyring = { _, _ -> ServerMode.UNKNOWN },
@@ -425,7 +426,7 @@ class SignInControllerTest {
         var recordable = false
         val controller = ordinaryController(
             saved,
-            recordWipe = { if (!recordable) throw java.io.IOException("disk full") },
+            recordSignOut = { if (!recordable) throw java.io.IOException("disk full") },
             finishWipes = { false },
         )
         controller.signOut()
@@ -442,6 +443,21 @@ class SignInControllerTest {
     }
 
     @Test
+    fun ordinarySignOutHasNotStartedIfTheServersPartCannotBeSaved() {
+        val saved = AtomicReference<StoredAccount?>(ordinaryAccount)
+        val finished = AtomicInteger()
+        val controller = ordinaryController(
+            saved,
+            recordSignOut = { throw SignOutNotSavedException() },
+            finishWipes = { finished.incrementAndGet(); true },
+        )
+        controller.signOut()
+        await { controller.error.value == KeyringLifecycle.SIGN_OUT_NOT_SAVED }
+        assertEquals("dev-1", controller.account.value?.deviceId)
+        assertEquals("nothing was deleted", 0, finished.get())
+    }
+
+    @Test
     fun signOutLeavesTheCallersThreadRunsOnceAndKeepsTheAccountUntilItsWipeIsRecorded() {
         val saved = AtomicReference<StoredAccount?>(ordinaryAccount)
         val threads = java.util.concurrent.ConcurrentLinkedQueue<Thread>()
@@ -453,7 +469,7 @@ class SignInControllerTest {
         val finishes = AtomicInteger()
         val controller = ordinaryController(
             saved,
-            recordWipe = {
+            recordSignOut = {
                 threads += Thread.currentThread()
                 records.incrementAndGet()
                 recording.countDown()
@@ -488,7 +504,7 @@ class SignInControllerTest {
     @Test
     fun signInWaitsForAnUnfinishedWipe() {
         val saved = AtomicReference<StoredAccount?>(null)
-        val controller = ordinaryController(saved, recordWipe = {}, finishWipes = { false })
+        val controller = ordinaryController(saved, recordSignOut = {}, finishWipes = { false })
         controller.signInWithPassword("https://notes.selfhosted.test", "alice", "pw".toCharArray())
         val deadline = System.currentTimeMillis() + 3000
         while (controller.busy.value && System.currentTimeMillis() < deadline) Thread.sleep(10)
@@ -501,7 +517,7 @@ class SignInControllerTest {
         val saved = AtomicReference<StoredAccount?>(ordinaryAccount)
         val controller = ordinaryController(
             saved,
-            recordWipe = { throw java.io.IOException("damaged") },
+            recordSignOut = { throw java.io.IOException("damaged") },
             finishWipes = { false },
             wipesUnreadable = true,
         )
