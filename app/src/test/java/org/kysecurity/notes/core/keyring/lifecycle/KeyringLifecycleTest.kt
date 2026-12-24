@@ -528,6 +528,31 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun anOpenScreenIsClosedByTimeAloneAndAsksNothingBefore() = runTest {
+        vault.seed()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        server.checkCalls = 0
+        nowMs += KeyringLifecycle.ACCESS_GRACE_MS - 1
+        lc.checkTime()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals(0, server.checkCalls)
+
+        nowMs += 1
+        lc.checkTime()
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_OUTAGE, (lc.state.value as KeyringUiState.Locked).reason)
+        val asked = server.checkCalls
+        assertTrue("the server is asked at once", asked > 0)
+
+        repeat(3) { lc.checkTime() }
+        advanceUntilIdle()
+        assertEquals("a pause is not asked about every time", asked, server.checkCalls)
+    }
+
+    @Test
     fun settingTheWallClockNeitherLengthensNorShortensThe24Hours() = runTest {
         vault.seed()
         app.store += "drafts"

@@ -58,6 +58,7 @@ import org.kysecurity.notes.ui.SignInScreen
 import org.kysecurity.notes.ui.SignOutDialog
 
 private const val ACCESS_CHECK_EVERY_MS = 15 * 60 * 1000L
+private const val TIME_CHECK_EVERY_MS = 30 * 1000L
 
 class MainActivity : ComponentActivity() {
     private var scannedPairUri by mutableStateOf<String?>(null)
@@ -153,7 +154,15 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Ends the grace period of a hosted session that stays open through an outage, and asks for a paired phone.
+                // Ends the grace period of a hosted session that stays open through an outage.
+                LaunchedEffect(app.keyring) {
+                    while (true) {
+                        delay(TIME_CHECK_EVERY_MS)
+                        app.keyring.checkTime()
+                    }
+                }
+
+                // Asks again while access is paused, and for a paired phone.
                 LaunchedEffect(app.keyring) {
                     while (true) {
                         delay(ACCESS_CHECK_EVERY_MS)
