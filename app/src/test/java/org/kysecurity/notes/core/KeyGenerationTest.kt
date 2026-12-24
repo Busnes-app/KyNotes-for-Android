@@ -350,15 +350,19 @@ class KeyGenerationTest {
         assertEquals("Plans", sync().notebook.name)
     }
 
-    @Test
-    fun aRecordFromTheVersionBeforeCountsOnlyUpToAKeyThisPhoneCanOpen() {
-        sync()
-        // The version before stored the number the server named, opened or not, and no digests.
+    /** The version before stored the number the server named, opened or not, and no digests. */
+    private fun recordFromTheVersionBefore(number: Long) {
         disk = JSONObject(disk).also { all ->
             val mine = all.getJSONObject("containers").getJSONObject(notebook)
             for (name in listOf("digests", "retired")) mine.remove(name)
-            mine.put("keyGeneration", 9L).put("sharedGeneration", 9L)
+            mine.put("keyGeneration", number).put("sharedGeneration", number)
         }.toString()
+    }
+
+    @Test
+    fun aRecordFromTheVersionBeforeCountsOnlyUpToAKeyThisPhoneCanOpen() {
+        sync()
+        recordFromTheVersionBefore(9L)
 
         // While no key opens at all, nothing is decided and nothing is written.
         held = emptyList()
@@ -366,6 +370,26 @@ class KeyGenerationTest {
         assertEquals(9L, floor().first)
 
         held = listOf(1L)
+        val page = sync().pages.single()
+        assertEquals("The older key only reads", 1L to 1L, floor())
+        assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, (edit(page) as PageSaveOutcome.QueuedOffline).reason)
+        // Each call has an engine of its own, as after a restart.
+        assertTrue(sync().waitsForKey)
+        assertEquals(0, engine { it.flushPendingEditsDetailed(creds) }.flushedCount)
+        assertEquals(1, queue.size)
+        assertTrue(saves.isEmpty())
+
+        held = listOf(1L, 2L)
+        report(2L)
+        assertEquals(1, engine { it.flushPendingEditsDetailed(creds) }.flushedCount)
+        assertEquals(listOf(pageId to 2L), saves)
+        assertEquals(2L to 1L, floor())
+    }
+
+    @Test
+    fun aRecordFromTheVersionBeforeWithTheNumberOfTheOpenedKeyLetsWritingGoOn() {
+        sync()
+        recordFromTheVersionBefore(1L)
         val page = sync().pages.single()
         assertEquals(1L to 0L, floor())
         assertTrue(edit(page) is PageSaveOutcome.Saved)

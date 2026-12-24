@@ -22,7 +22,8 @@ data class ContainerTrustFloor(
     val digests: Map<Long, String> = emptyMap(),
     /**
      * False for a record of an app version that stored the number the server named, opened or not. It counts
-     * only up to the newest key this phone opens at the next chance, and nothing is written before that.
+     * only up to the newest key this phone opens at the next chance, and nothing is written before that. If that
+     * key is older than the number, it only reads.
      */
     val proven: Boolean = true,
 )
@@ -1583,7 +1584,13 @@ class NotesSyncEngine(
         val base = if (before.proven || newestOpened == 0L) {
             before
         } else {
-            before.copy(keyGeneration = minOf(before.keyGeneration, newestOpened), sharedGeneration = minOf(before.sharedGeneration, 1L), proven = true)
+            before.copy(
+                keyGeneration = minOf(before.keyGeneration, newestOpened),
+                sharedGeneration = minOf(before.sharedGeneration, 1L),
+                // The higher number was named once, so only a key newer than the opened one is written with.
+                retired = if (newestOpened < before.keyGeneration) maxOf(before.retired, newestOpened) else before.retired,
+                proven = true,
+            )
         }
         val floor = base.copy(
             keyGeneration = maxOf(base.keyGeneration, newestOpened),
