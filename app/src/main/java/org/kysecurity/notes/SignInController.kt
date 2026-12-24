@@ -77,7 +77,12 @@ class SignInController(
     private val finishWipes: () -> Boolean = { true },
     /** The list of wipes is damaged for good; the error then says how to get out of it. */
     private val wipesUnreadable: () -> Boolean = { false },
-    /** A session is saved but can't be opened, so nobody knows whose data this phone holds. */
+    /**
+     * The read that gave [loadSession] its answer found a saved session and couldn't open it, so nobody knows
+     * whose data this phone holds. Taken from that read, never from another: the key storage may work again by then.
+     */
+    startedUnreadable: Boolean = false,
+    /** Whether that is so now. */
     private val savedUnreadable: () -> Boolean = { false },
     /** [savedUnreadable], and trying again can't help. Reads the file and the key storage: never on the main thread. */
     private val savedLostForGood: () -> Boolean = { false },
@@ -115,8 +120,11 @@ class SignInController(
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
-    private val _unreadable = MutableStateFlow(_account.value == null && savedUnreadable())
-    /** Nobody can sign in while this is true: see [retryUnreadable] and [removeUnreadable]. */
+    private val _unreadable = MutableStateFlow(_account.value == null && startedUnreadable)
+    /**
+     * Nobody can sign in while this is true, even if the session would open by now: only [retryUnreadable]
+     * and [removeUnreadable] end it.
+     */
     val unreadable: StateFlow<Boolean> = _unreadable.asStateFlow()
 
     private val _savedKeyLost = MutableStateFlow(false)
@@ -411,14 +419,14 @@ class SignInController(
      * The generation a sign-in starts from. Throws while a recorded wipe is unfinished: it could later
      * take what the sign-in saves. Throws too while another account is signed in: that one must end first,
      * with everything it stored; only a hosted account itself may renew its session, as [renewing]. A saved
-     * session that can't be opened counts as another account's. Asked at the start and again, under the same
+     * session that can't be opened, or couldn't at this start, counts as another account's. Asked at the start and again, under the same
      * lock, right before saving.
      */
     private fun readyToSignIn(renewing: HostedSession? = null): Long = synchronized(sessionMutationLock) {
         check(finishWipes()) { wipeProblem(KeyringLifecycle.WIPE_UNFINISHED) }
         val current = _account.value
         if (current == null || current.authMode == AuthMode.DEMO) {
-            check(!savedUnreadable()) { SAVED_UNREADABLE }
+            check(!_unreadable.value && !savedUnreadable()) { SAVED_UNREADABLE }
         } else {
             check(renewing != null && current.hostedKeyring) { SIGN_OUT_FIRST }
             check(current.toHostedSession().isRenewedBy(renewing)) { KeyringLifecycle.ANOTHER_ACCOUNT }

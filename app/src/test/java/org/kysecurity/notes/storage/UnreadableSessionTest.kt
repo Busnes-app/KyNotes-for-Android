@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.test.StandardTestDispatcher
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -49,15 +50,23 @@ class UnreadableSessionTest {
         !stuck && sessions.clear() && deleteFully(drafts)
     }
 
-    /** One start of the app. */
-    private fun controller(wiper: AccountWiper = wiper(), io: CoroutineDispatcher = Dispatchers.Unconfined) = SignInController(
+    private fun removesEverything(wiper: AccountWiper) = wiper.recorded?.contains(WipeTarget.EVERYTHING) == true
+
+    /** One start of the app; [loaded] is what its only read of the session gave. */
+    private fun controller(
+        wiper: AccountWiper = wiper(),
+        io: CoroutineDispatcher = Dispatchers.Unconfined,
+        loaded: StoredAccount? = sessions.load(),
+        usable: (StoredAccount) -> StoredAccount? = { it },
+    ) = SignInController(
         authApi = api,
-        loadSession = { sessions.load()?.takeUnless { wiper.covers(it.origin, it.userId, it.deviceId) } },
+        loadSession = { loaded?.takeUnless { wiper.covers(it.origin, it.userId, it.deviceId) }?.let(usable) },
         saveSession = sessions::save,
         clearSession = { sessions.clear() },
         finishWipes = { wiper.finish { true } },
         wipesUnreadable = { wiper.unreadable },
-        savedUnreadable = { sessions.unreadable && wiper.recorded?.contains(WipeTarget.EVERYTHING) != true },
+        startedUnreadable = loaded == null && sessions.exists && !removesEverything(wiper),
+        savedUnreadable = { sessions.unreadable && !removesEverything(wiper) },
         savedLostForGood = { sessions.lostForGood },
         recordRemoveAll = { wiper.record(WipeTarget.EVERYTHING) },
         reopen = { reopened++ },
@@ -95,6 +104,48 @@ class UnreadableSessionTest {
             assertKept()
         }
         assertEquals(0, reopened)
+    }
+
+    @Test
+    fun aKeyThatWorksAgainLetsNobodyElseInBeforeTheSessionIsOpened() {
+        saveAlice()
+        val before = file.readBytes()
+        val bob = alice.copy(token = "tok-b", profile = alice.profile.copy(id = "bob"), account = alice.account!!.copy(subject = "bob"))
+
+        // It works again after the start, or already right after the first read.
+        keyFails = ProviderException("Keystore is busy")
+        val later = controller()
+        val firstRead = sessions.load()
+        keyFails = null
+        for (c in listOf(later, controller(loaded = firstRead))) {
+            assertTrue(c.unreadable.value)
+            assertFalse(c.savedKeyLost.value)
+            for (next in listOf(bob, alice)) {
+                val refused = assertThrows(IllegalStateException::class.java) {
+                    c.saveHostedSignIn(next) { sessions.save(next.toStoredAccount()) }
+                }
+                assertEquals(SignInController.SAVED_UNREADABLE, refused.message)
+            }
+            c.pairDevice(PairUri(origin = "http://127.0.0.1:1", token = "tok", pin = null))
+            assertEquals(SignInController.SAVED_UNREADABLE, c.error.value)
+            c.signInWithPassword("http://127.0.0.1:1", "bob", "correct horse".toCharArray())
+            assertEquals(SignInController.SAVED_UNREADABLE, c.error.value)
+            assertTrue(c.unreadable.value)
+            assertArrayEquals(before, file.readBytes())
+            assertKept()
+        }
+        assertEquals(0, reopened)
+        later.retryUnreadable()
+        assertEquals(1, reopened)
+        assertEquals("alice", controller().account.value?.userId)
+    }
+
+    @Test
+    fun aSessionThatWasReadButIsNotForThisBuildIsNotCalledUnreadable() {
+        saveAlice()
+        val c = controller(usable = { null })
+        assertNull(c.account.value)
+        assertFalse(c.unreadable.value)
     }
 
     @Test

@@ -182,10 +182,17 @@ class KyNotesApp : Application() {
         owedSignOuts.retry()
     }
 
+    /** [stored] is what [SessionStore.load] just returned: null with a saved session there means it couldn't be opened. */
     private fun startWith(stored: StoredAccount?) {
         val saved = stored?.takeUnless { wiper.covers(it.origin, it.userId, it.deviceId) }
-        install(subkeyVault, saved?.restorableFor(BuildConfig.IS_STAGING))
+        install(
+            subkeyVault,
+            saved?.restorableFor(BuildConfig.IS_STAGING),
+            unreadable = stored == null && sessionStore.exists && !removesEverything(),
+        )
     }
+
+    private fun removesEverything() = wiper.recorded?.contains(WipeTarget.EVERYTHING) == true
 
     private fun signOutTraces(session: StoredAccount?) = SignOutTraces(
         wipes = wiper.recorded,
@@ -223,6 +230,7 @@ class KyNotesApp : Application() {
         port: HostedAppPort = hostedPort,
         callbackHosts: Set<String> = setOfNotNull(KeyringOriginPolicy.callbackHost(BuildConfig.IS_STAGING)),
         allowLoopbackHttp: Boolean = false,
+        unreadable: Boolean = false,
     ) {
         keyring = KeyringLifecycle(
             server = AuthApiKeyringServer(
@@ -261,6 +269,7 @@ class KyNotesApp : Application() {
         signInController = SignInController(
             authApi = authApi,
             loadSession = { restored },
+            startedUnreadable = unreadable,
             saveSession = { sessionStore.save(it) },
             clearSession = {
                 ordinary.clear()
@@ -283,7 +292,7 @@ class KyNotesApp : Application() {
             finishWipes = { wiper.finish { false }.also { if (!it) keyring.checkAccess() } },
             wipesUnreadable = { wiper.unreadable },
             // One whose removal is recorded already only waits for that.
-            savedUnreadable = { sessionStore.unreadable && wiper.recorded?.contains(WipeTarget.EVERYTHING) != true },
+            savedUnreadable = { sessionStore.unreadable && !removesEverything() },
             savedLostForGood = { sessionStore.lostForGood },
             recordRemoveAll = { wiper.record(WipeTarget.EVERYTHING) },
             reopen = {
@@ -473,10 +482,11 @@ class KyNotesApp : Application() {
         ordinary.clear()
         authApi = testAuthApi
         notesClient = NotesClient(testAuthApi)
+        val unreadable = restored == null && sessionStore.unreadable && !removesEverything()
         if (testCallbackHosts == null) {
-            install(testVault, restored, testPort, allowLoopbackHttp = allowLoopbackHttp)
+            install(testVault, restored, testPort, allowLoopbackHttp = allowLoopbackHttp, unreadable = unreadable)
         } else {
-            install(testVault, restored, testPort, testCallbackHosts, allowLoopbackHttp = allowLoopbackHttp)
+            install(testVault, restored, testPort, testCallbackHosts, allowLoopbackHttp, unreadable)
         }
         return backup
     }
