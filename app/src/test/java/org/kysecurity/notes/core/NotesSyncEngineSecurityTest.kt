@@ -37,6 +37,15 @@ class NotesSyncEngineSecurityTest {
         server.stop(0)
     }
 
+    private fun notebookList(vararg ids: String, generation: Long = 1L): ByteArray = JSONArray().apply {
+        for (id in ids) {
+            put(
+                JSONObject().put("id", id).put("kind", "workbook").put("metaVersion", 1L).put("changeSeq", 1L)
+                    .put("keyGeneration", generation).put("sharedGeneration", generation),
+            )
+        }
+    }.toString().toByteArray(StandardCharsets.UTF_8)
+
     @Test
     fun establishedNotebookRefusesUnauthorizedStewardAndBlocksPageUpload() {
         val orgId = "org_test_01"
@@ -290,6 +299,7 @@ class NotesSyncEngineSecurityTest {
                     objectUploads.incrementAndGet()
                     JSONObject().put("version", 2L).put("commitReceipt", "r").toString().toByteArray(StandardCharsets.UTF_8)
                 }
+                method == "GET" && path == "/api/v1/containers" -> notebookList(containerId)
                 else -> "[]".toByteArray(StandardCharsets.UTF_8)
             }
             ex.responseHeaders.add("Content-Type", "application/json")
@@ -302,9 +312,8 @@ class NotesSyncEngineSecurityTest {
         val trust = TrustState()
         NotesSyncEngine(client, aliceUserId, sharedDeviceId, orgId, aliceIdentity, trust, rng).use { engine ->
             val page = NotePage(pageId, "Title", NoteDocument.empty().toWireJson(), null, "a0", 0, 1L, "", null)
-            assertThrows(GeneralSecurityException::class.java) {
-                engine.savePage(creds, containerId, page)
-            }
+            val waiting = engine.savePage(creds, containerId, page) as PageSaveOutcome.QueuedOffline
+            assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, waiting.reason)
             assertEquals(0, objectUploads.get())
         }
     }
@@ -559,6 +568,7 @@ class NotesSyncEngineSecurityTest {
                             .put("envelope", b64.encodeToString(envGen1)),
                     )
                     .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/containers" -> notebookList(containerId)
                 else -> "[]".toByteArray(StandardCharsets.UTF_8)
             }
             ex.responseHeaders.add("Content-Type", "application/json")
@@ -813,6 +823,7 @@ class NotesSyncEngineSecurityTest {
                             .put("keyGeneration", 1L),
                     )
                     .toString().toByteArray(StandardCharsets.UTF_8)
+                method == "GET" && path == "/api/v1/containers" -> notebookList(containerId)
                 else -> "[]".toByteArray(StandardCharsets.UTF_8)
             }
             ex.responseHeaders.add("Content-Type", "application/json")
@@ -978,6 +989,12 @@ class NotesSyncEngineSecurityTest {
                     ex.sendResponseHeaders(200, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
                 }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
                 else -> {
                     val b = "[]".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
@@ -1055,7 +1072,7 @@ class NotesSyncEngineSecurityTest {
                         .put("id", containerId)
                         .put("kind", "workbook")
                         .put("keyGeneration", 1L)
-                        .put("sharedGeneration", 0L)
+                        .put("sharedGeneration", 1L)
                         .put("metaVersion", 1L)
                         .put("changeSeq", 1L)
                         .put("migratedV2", true)
@@ -1524,6 +1541,12 @@ class NotesSyncEngineSecurityTest {
                     ex.sendResponseHeaders(200, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
                 }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
                 else -> {
                     val b = "[]".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
@@ -1899,6 +1922,12 @@ class NotesSyncEngineSecurityTest {
                     ex.sendResponseHeaders(200, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
                 }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
                 else -> {
                     val b = "[]".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
@@ -2083,6 +2112,12 @@ class NotesSyncEngineSecurityTest {
                     val parsed = PayloadCodec.parse(String(opened.plaintext, StandardCharsets.UTF_8)) as ObjectPayload.Page
                     createdTitles.add(parsed.title)
                     val b = """{"version":1,"commitReceipt":"rec-$oid"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(200, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -2303,6 +2338,12 @@ class NotesSyncEngineSecurityTest {
                         ex.sendResponseHeaders(200, b.size.toLong())
                         ex.responseBody.use { it.write(b) }
                     }
+                }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
                 }
                 else -> {
                     val b = "[]".toByteArray(StandardCharsets.UTF_8)
@@ -2545,6 +2586,12 @@ class NotesSyncEngineSecurityTest {
                     ex.sendResponseHeaders(200, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
                 }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
                 else -> {
                     val b = "[]".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
@@ -2705,6 +2752,12 @@ class NotesSyncEngineSecurityTest {
                     ex.sendResponseHeaders(200, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
                 }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
                 else -> {
                     val b = "[]".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
@@ -2803,6 +2856,12 @@ class NotesSyncEngineSecurityTest {
                     ex.requestBody.readBytes()
                     healthySaved = true
                     val b = """{"version":4,"commitReceipt":"rec-healthy-403"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(200, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -2971,6 +3030,12 @@ class NotesSyncEngineSecurityTest {
                         ex.sendResponseHeaders(200, b.size.toLong())
                         ex.responseBody.use { it.write(b) }
                     }
+                }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId, generation = 2L)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
                 }
                 else -> {
                     val b = "[]".toByteArray(StandardCharsets.UTF_8)
@@ -3219,6 +3284,12 @@ class NotesSyncEngineSecurityTest {
                             ex.responseBody.use { it.write(b) }
                         }
                     }
+                }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
                 }
                 else -> {
                     val b = "[]".toByteArray(StandardCharsets.UTF_8)
@@ -3470,6 +3541,12 @@ class NotesSyncEngineSecurityTest {
                     copyPutAttempts.add(oid to idemKey)
                     committedByIdem.putIfAbsent(idemKey, oid to 1L)
                     val b = """{"version":1,"commitReceipt":"rec-$oid"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(200, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -3749,6 +3826,12 @@ class NotesSyncEngineSecurityTest {
                         ex.sendResponseHeaders(404, b.size.toLong())
                         ex.responseBody.use { it.write(b) }
                     }
+                }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
                 }
                 else -> {
                     val b = "[]".toByteArray(StandardCharsets.UTF_8)
@@ -4570,6 +4653,12 @@ class NotesSyncEngineSecurityTest {
                         }
                     }
                 }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
                 else -> {
                     val b = "[]".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
@@ -4869,6 +4958,12 @@ class NotesSyncEngineSecurityTest {
                         ex.responseBody.use { it.write(b) }
                     }
                 }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerA, containerB)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
                 else -> {
                     val b = "[]".toByteArray(StandardCharsets.UTF_8)
                     ex.responseHeaders.add("Content-Type", "application/json")
@@ -5020,6 +5115,12 @@ class NotesSyncEngineSecurityTest {
                 method == "PUT" && path == "/api/v1/objects/$missingPageId" -> {
                     ex.requestBody.readBytes()
                     val b = """{"version":3,"commitReceipt":"rec-missing-3"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(200, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -5257,6 +5358,12 @@ class NotesSyncEngineSecurityTest {
                         StandardCharsets.UTF_8,
                     )
                     val b = """{"version":1,"commitReceipt":"rec-copy"}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
+                }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(200, b.size.toLong())
                     ex.responseBody.use { it.write(b) }
@@ -5541,6 +5648,12 @@ class NotesSyncEngineSecurityTest {
                     ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-04T00:00:00Z")
                     ex.sendResponseHeaders(200, serverPageCt.size.toLong())
                     ex.responseBody.use { it.write(serverPageCt) }
+                }
+                method == "GET" && path == "/api/v1/containers" -> {
+                    val b = notebookList(containerId)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, b.size.toLong())
+                    ex.responseBody.use { it.write(b) }
                 }
                 else -> {
                     val b = "[]".toByteArray(StandardCharsets.UTF_8)

@@ -18,6 +18,13 @@ data class ContainerTrustFloor(
     val authorizedStewards: Set<String> = emptySet(),
     /** The newest key this phone had opened when the server first named a higher one. Nothing is written with it or an older one again. */
     val retired: Long = 0,
+    /** Key number to the SHA-256 of the key accepted for it. Never replaced: another key for the same number is refused, also after a restart. */
+    val digests: Map<Long, String> = emptyMap(),
+    /**
+     * False for a record of an app version that stored the number the server named, opened or not. It counts
+     * only up to the newest key this phone opens at the next chance, and nothing is written before that.
+     */
+    val proven: Boolean = true,
 )
 
 data class TrustState(
@@ -47,7 +54,9 @@ object TrustStateCodec {
                     .put("migratedV2", f.migratedV2)
                     .put("stewardsEstablished", f.stewardsEstablished)
                     .put("authorizedStewards", stewardsArr)
-                    .put("retired", f.retired),
+                    .put("retired", f.retired)
+                    // Its absence marks a record from before (see proven).
+                    .apply { if (f.proven) put("digests", JSONObject(f.digests.mapKeys { it.key.toString() })) },
             )
         }
         val pins = JSONObject()
@@ -94,6 +103,8 @@ object TrustStateCodec {
                     stewardsEstablished = established,
                     authorizedStewards = stewards.toSet(),
                     retired = f.optLong("retired", 0),
+                    digests = f.optJSONObject("digests")?.let { d -> d.keys().asSequence().associate { it.toLong() to d.getString(it) } }.orEmpty(),
+                    proven = f.has("digests") || keyGen == 0L,
                 )
             }
         }
@@ -163,10 +174,16 @@ class NotesSyncEngine(
     private val random: SecureRandom = SecureRandom(),
     /** Krotri always names the organization, so an answer without one is refused there. */
     private val orgIdRequired: Boolean = BuildConfig.DEFAULT_HOSTED,
+    /** Puts [trust] on the disk, or throws. Nothing is written with a key before what decided about it is stored. */
+    private val saveTrust: (TrustState) -> Unit = {},
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : AutoCloseable {
     private val keyrings = LinkedHashMap<String, Map<Long, ByteArray>>()
-    /** The key number the server reports per notebook. Only makes writing wait; never stored, never a floor. */
-    private val reportedGenerations = LinkedHashMap<String, Long>()
+    private class Reported(val generation: Long, val shared: Long)
+    /** What the server last said about each notebook's key. Only makes writing wait; never stored, never a floor. */
+    private val reported = LinkedHashMap<String, Reported>()
+    private var listedAtMs: Long? = null
+    private var storedTrust = TrustStateCodec.serialize(trust)
     private val pendingEdits = mutableListOf<PendingEdit>()
     private val rejectedEdits = mutableListOf<RejectedEdit>()
     private val pendingConflictResolutions = LinkedHashSet<String>()
@@ -229,10 +246,24 @@ class NotesSyncEngine(
         pendingEdits.removeAll { it.containerId == containerId && it.objectId == objectId }
     }
 
-    fun syncAll(creds: SessionCredentials): List<NotebookSnapshot> {
-        val containers = client.listContainers(creds)
-        observe(containers)
-        return overlayPendingEdits(containers.map { syncContainer(creds, it) })
+    /**
+     * [onRefused] decides what to show of a notebook whose answer can't be accepted, so the others still sync.
+     * Without it the first such notebook ends the sync. A failed request always does.
+     */
+    fun syncAll(
+        creds: SessionCredentials,
+        onRefused: ((containerId: String, cause: Exception) -> NotebookSnapshot?)? = null,
+    ): List<NotebookSnapshot> {
+        val containers = listed(creds)
+        val synced = containers.mapNotNull { c ->
+            try {
+                syncContainer(creds, c)
+            } catch (e: Exception) {
+                if (onRefused == null || e is IOException) throw e
+                onRefused(c.id, e)
+            }
+        }
+        return overlayPendingEdits(synced)
     }
 
     fun overlayPendingEdits(snapshots: List<NotebookSnapshot>): List<NotebookSnapshot> =
@@ -256,6 +287,15 @@ class NotesSyncEngine(
         val b64 = Base64.getEncoder()
         val b64Decoder = Base64.getDecoder()
         val actualGen = try {
+            trust.containers[created.id] = ContainerTrustFloor(
+                keyGeneration = targetGen,
+                sharedGeneration = 1L,
+                migratedV2 = true,
+                stewardsEstablished = true,
+                authorizedStewards = setOf(userId),
+                digests = mapOf(targetGen to SharingAndAttachments.sha256Hex(contentKey)),
+            )
+            storeTrust()
             client.rotateKeys(
                 creds = creds,
                 containerId = created.id,
@@ -273,6 +313,7 @@ class NotesSyncEngine(
                 if (it != targetGen) throw IOException("The server gave the new notebook another key number")
             }
         } catch (e: Exception) {
+            trust.containers.remove(created.id)
             // Without a key it would stay an unusable "Untitled notebook".
             if (!removedIfBlank(creds, created)) {
                 throw IOException("The notebook could not be set up. An \"Untitled notebook\" may be left; delete it in the browser if it is empty.", e)
@@ -280,14 +321,7 @@ class NotesSyncEngine(
             throw e
         }
         keyrings[created.id] = mapOf(actualGen to contentKey)
-        reportedGenerations[created.id] = actualGen
-        trust.containers[created.id] = ContainerTrustFloor(
-            keyGeneration = actualGen,
-            sharedGeneration = actualGen,
-            migratedV2 = true,
-            stewardsEstablished = true,
-            authorizedStewards = setOf(userId),
-        )
+        reported[created.id] = Reported(actualGen, actualGen)
         val metaJson = JSONObject().put("name", cleanName).put("objects", 2).toString()
         val sealedMeta = NoteCrypto.sealContent(
             contentKey = contentKey,
@@ -298,6 +332,7 @@ class NotesSyncEngine(
             random = random,
         )
         val sendName = {
+            requireWritable(created.id, actualGen)
             client.patchContainerMeta(
                 creds = creds,
                 containerId = created.id,
@@ -316,7 +351,7 @@ class NotesSyncEngine(
             } catch (again: ApiException) {
                 if (again.code != "version_conflict") throw again
                 // Somebody named it: this app with the first try, or another device. The list tells.
-                val stored = client.listContainers(creds).firstOrNull { it.id == created.id } ?: throw again
+                val stored = listed(creds).firstOrNull { it.id == created.id } ?: throw again
                 val ours = runCatching { b64Decoder.decode(stored.metaCiphertextB64) }.getOrNull()
                 if (ours == null || !ours.contentEquals(sealedMeta)) return syncContainer(creds, stored)
             }
@@ -343,7 +378,7 @@ class NotesSyncEngine(
      * a name or content: another device may have filled it since. False if it may be left behind.
      */
     private fun removedIfBlank(creds: SessionCredentials, created: RemoteContainer): Boolean = runCatching {
-        val now = client.listContainers(creds).firstOrNull { it.id == created.id } ?: return true
+        val now = listed(creds).firstOrNull { it.id == created.id } ?: return true
         val blank = now.keyGeneration == created.keyGeneration && now.sharedGeneration == created.sharedGeneration &&
             now.metaVersion == created.metaVersion && now.changeSeq == created.changeSeq && now.metaCiphertextB64.isEmpty()
         if (blank) client.deleteContainer(creds, created.id)
@@ -385,6 +420,7 @@ class NotesSyncEngine(
             plaintext = PayloadCodec.serialize(payload).toByteArray(StandardCharsets.UTF_8),
             random = random,
         )
+        requireWritable(containerId, gen)
         val saved = client.saveObject(creds, oid, sealed, 0L, gen, UUID.randomUUID().toString())
         val ver = requireCreatedVersion(oid, saved)
         return Section(id = oid, title = payload.title, color = payload.color, order = order, group = group, version = ver)
@@ -415,6 +451,7 @@ class NotesSyncEngine(
             plaintext = PayloadCodec.serialize(payload).toByteArray(StandardCharsets.UTF_8),
             random = random,
         )
+        requireWritable(containerId, gen)
         val saved = client.saveObject(creds, oid, sealed, 0L, gen, UUID.randomUUID().toString())
         val ver = requireCreatedVersion(oid, saved)
         return SectionGroup(id = oid, title = payload.title, color = payload.color, order = order, group = parentGroup, version = ver)
@@ -451,6 +488,7 @@ class NotesSyncEngine(
             plaintext = PayloadCodec.serialize(payload).toByteArray(StandardCharsets.UTF_8),
             random = random,
         )
+        requireWritable(containerId, gen)
         val saved = client.saveObject(creds, oid, sealed, 0L, gen, UUID.randomUUID().toString())
         val ver = requireCreatedVersion(oid, saved)
         return NotePage(
@@ -585,6 +623,7 @@ class NotesSyncEngine(
                 plaintext = payloadBytes,
                 random = random,
             )
+            requireWritable(containerId, keyGen)
             return client.saveObject(creds, page.id, sealed, page.version, keyGen, effectiveIdempotencyKey)
         }
         val result = try {
@@ -976,6 +1015,7 @@ class NotesSyncEngine(
                     plaintext = payloadBytes,
                     random = random,
                 )
+                requireWritable(containerId, kg)
                 return client.saveObject(creds, target.objectId, sealed, 0L, kg, target.idempotencyKey)
             }
             return try {
@@ -1293,26 +1333,13 @@ class NotesSyncEngine(
     }
 
     private fun syncContainer(creds: SessionCredentials, remote: RemoteContainer): NotebookSnapshot {
-        val prev = trust.containers[remote.id] ?: ContainerTrustFloor()
-        if (remote.keyGeneration < prev.keyGeneration || remote.sharedGeneration < prev.sharedGeneration) {
+        val before = trust.containers[remote.id]
+        if (before?.proven == true && (remote.keyGeneration < before.keyGeneration || remote.sharedGeneration < before.sharedGeneration)) {
             throw GeneralSecurityException("Server rolled back key generation for ${remote.id}")
         }
         val ring = openContainerRing(creds, remote.id)
         keyrings[remote.id] = ring
-        // Only a key this phone opened raises the floors. A number the server merely reports would
-        // lock the notebook for good if it was wrong.
-        val newestHeld = ring.keys.maxOrNull() ?: 0L
-        var floor = prev.copy(
-            keyGeneration = maxOf(prev.keyGeneration, newestHeld),
-            sharedGeneration = maxOf(prev.sharedGeneration, if (newestHeld > 0L) 1L else 0L),
-        ).retiredBy(remote.keyGeneration)
-        val updatedFloor = trust.containers[remote.id]
-        if (updatedFloor != null && updatedFloor.stewardsEstablished) {
-            floor = floor.copy(
-                stewardsEstablished = true,
-                authorizedStewards = updatedFloor.authorizedStewards,
-            )
-        }
+        var floor = trust.containers.getValue(remote.id)
 
         var notebookName = "Untitled notebook"
         fun openMeta(key: ByteArray) = NoteCrypto.openContent(
@@ -1421,7 +1448,7 @@ class NotesSyncEngine(
             sections = NotebookHierarchy.sortedSections(sections),
             pages = pages,
             unreadableCount = unreadable,
-            waitsForKey = newestHeld < remote.keyGeneration || (newestHeld in 1L..floor.retired),
+            waitsForKey = writableGeneration(remote.id) == null,
         )
     }
 
@@ -1501,10 +1528,14 @@ class NotesSyncEngine(
         val ring = LinkedHashMap<Long, ByteArray>()
         // Post-quantum envelopes first. The older kinds only open keys from before the newest accepted one, as history.
         val (current, older) = envelopes.partition { it.alg == EnvelopeCrypto.PQ_ENVELOPE_ALG }
-        var newest = floor?.keyGeneration ?: 0L
+        // A number from before (not proven) may only let history open, and only if no post-quantum key says more.
+        var newest = floor?.keyGeneration?.takeIf { floor.proven } ?: 0L
+        var accepted = 0L
+        val digests = LinkedHashMap(floor?.digests.orEmpty())
         for (env in current + older) {
             if (env.deviceId != identityDeviceId || env.keyGeneration <= 0L || env.keyGeneration in ring) continue
-            if (env.alg != EnvelopeCrypto.PQ_ENVELOPE_ALG && env.keyGeneration >= newest) continue
+            val postQuantum = env.alg == EnvelopeCrypto.PQ_ENVELOPE_ALG
+            if (!postQuantum && env.keyGeneration >= (newest.takeIf { it > 0L } ?: floor?.keyGeneration ?: 0L)) continue
             val raw = runCatching { Base64.getDecoder().decode(env.envelopeB64) }.getOrNull() ?: continue
             val senderDeviceId = runCatching { EnvelopeCrypto.envelopeSender(env.alg, raw) }.getOrNull() ?: continue
             val senderPub = trustedSenders[senderDeviceId] ?: continue
@@ -1520,12 +1551,52 @@ class NotesSyncEngine(
                     senderPublicKey = senderPub,
                 )
             }.getOrNull() ?: continue
-            if (ck.size == 32) {
-                ring[env.keyGeneration] = ck
+            if (ck.size != 32) continue
+            val digest = SharingAndAttachments.sha256Hex(ck)
+            if (digests.getOrPut(env.keyGeneration) { digest } != digest) {
+                ck.fill(0)
+                continue
+            }
+            ring[env.keyGeneration] = ck
+            if (postQuantum) {
                 newest = maxOf(newest, env.keyGeneration)
+                accepted = maxOf(accepted, env.keyGeneration)
             }
         }
+        accept(containerId, accepted, digests)
         return ring
+    }
+
+    /**
+     * Only a key this phone opened raises the floors. A number the server merely reports would lock the
+     * notebook for good if it was wrong.
+     */
+    private fun accept(containerId: String, newestOpened: Long, digests: Map<Long, String>) {
+        val before = trust.containers[containerId] ?: ContainerTrustFloor()
+        val base = if (before.proven || newestOpened == 0L) {
+            before
+        } else {
+            before.copy(keyGeneration = minOf(before.keyGeneration, newestOpened), sharedGeneration = minOf(before.sharedGeneration, 1L), proven = true)
+        }
+        val floor = base.copy(
+            keyGeneration = maxOf(base.keyGeneration, newestOpened),
+            sharedGeneration = maxOf(base.sharedGeneration, if (newestOpened > 0L) 1L else 0L),
+            digests = digests,
+        )
+        trust.containers[containerId] = reported[containerId]?.let { floor.retiredBy(it.generation) } ?: floor
+        storeTrustForReading()
+    }
+
+    private fun storeTrust() {
+        val now = TrustStateCodec.serialize(trust)
+        if (now == storedTrust) return
+        saveTrust(trust)
+        storedTrust = now
+    }
+
+    /** Reading goes on if this fails; [writeKey] tries again and lets nothing be written until it worked. */
+    private fun storeTrustForReading() {
+        runCatching { storeTrust() }
     }
 
     /** Handled like the server's own "not now": the edit stays queued with this reason, and the rest goes on. */
@@ -1533,51 +1604,60 @@ class NotesSyncEngine(
 
     /** This floor once the server named [reported]: a number above the newest opened key retires that key. The number itself is never kept. */
     private fun ContainerTrustFloor.retiredBy(reported: Long) =
-        if (keyGeneration in 1L until reported) copy(retired = maxOf(retired, keyGeneration)) else this
+        if (proven && keyGeneration in 1L until reported) copy(retired = maxOf(retired, keyGeneration)) else this
 
-    /** Every notebook list from the server passes here before it is used. */
-    private fun observe(containers: List<RemoteContainer>) {
-        reportedGenerations.clear()
+    /** The server's notebook list. Every one is read through here, so no answer about a key is missed. */
+    private fun listed(creds: SessionCredentials): List<RemoteContainer> {
+        val askedAt = clockMs()
+        val containers = client.listContainers(creds)
+        reported.clear()
         for (c in containers) {
-            reportedGenerations[c.id] = c.keyGeneration
+            reported[c.id] = Reported(c.keyGeneration, c.sharedGeneration)
             trust.containers.computeIfPresent(c.id) { _, floor -> floor.retiredBy(c.keyGeneration) }
         }
+        listedAtMs = askedAt
+        storeTrustForReading()
+        return containers
     }
 
     /**
-     * The newest key this phone opened, for writing. Never one older than the server reports, and never one
-     * that was retired: once the server named a newer key, writing waits until a sync brings a newer one, also if
-     * the server goes back to the old number. An owner's or administrator's browser makes that key by itself.
+     * The number of the only key new content may be sealed with: the newest this phone opened, while the server
+     * names exactly that one, and never a retired one. Null means edits wait, also for a notebook the server left
+     * out of its list or named with a lower number. An owner's or administrator's browser makes the next key by itself.
      */
+    private fun writableGeneration(containerId: String): Long? {
+        val now = reported[containerId] ?: return null
+        val floor = trust.containers[containerId] ?: return null
+        val current = floor.proven && now.shared > 0L && now.generation == floor.keyGeneration && now.generation > floor.retired
+        return now.generation.takeIf { current && keyrings[containerId]?.containsKey(it) == true }
+    }
+
+    /** Asked right before every request that carries something sealed with key [generation]. */
+    private fun requireWritable(containerId: String, generation: Long) {
+        if (writableGeneration(containerId) != generation) throw newestKeyMissing()
+    }
+
+    private fun lookAgainIfOld(creds: SessionCredentials) {
+        if (listedAtMs.let { it == null || clockMs() - it > LIST_FRESH_MS }) listed(creds)
+    }
+
+    /** The key for writing, see [writableGeneration]. What decided about it is on the disk when this returns. */
     private fun writeKey(
         creds: SessionCredentials,
         containerId: String,
         forceRefresh: Boolean = false,
     ): Pair<ByteArray, Long> {
-        val ring = if (forceRefresh) {
-            openContainerRing(creds, containerId).also { keyrings[containerId] = it }
-        } else {
-            keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
+        if (forceRefresh || containerId !in keyrings) keyrings[containerId] = openContainerRing(creds, containerId)
+        // An engine lives for one action, so a save after a restart has no sync before it: ask. Ask again after a
+        // refusal, and in a long queue.
+        if (forceRefresh) listed(creds) else lookAgainIfOld(creds)
+        val generation = writableGeneration(containerId) ?: throw newestKeyMissing()
+        try {
+            storeTrust()
+        } catch (_: Exception) {
+            throw ApiException(status = 409, code = "trust_not_saved", message = TRUST_NOT_SAVED)
         }
-        // An engine lives for one action, so a save after a restart has no sync before it: ask. Ask again after a refusal.
-        if (forceRefresh || containerId !in reportedGenerations) observe(client.listContainers(creds))
-        val reported = reportedGenerations.getOrPut(containerId) { 0L }
-        val floor = trust.containers[containerId]
-        val floorGen = floor?.keyGeneration ?: 0L
-        val newestTrustedGen = ring.keys.maxOrNull() ?: 0L
-        if (newestTrustedGen < reported || newestTrustedGen in 1L..(floor?.retired ?: 0L)) throw newestKeyMissing()
-        if (newestTrustedGen == 0L) {
-            throw GeneralSecurityException("No key available to write to notebook $containerId")
-        }
-        if (newestTrustedGen < floorGen) {
-            throw GeneralSecurityException("Container $containerId key generation rolled back ($newestTrustedGen < $floorGen)")
-        }
-        val key = ring[newestTrustedGen]
-            ?: throw GeneralSecurityException("Missing key generation $newestTrustedGen for $containerId")
-        if (newestTrustedGen > floorGen) {
-            trust.containers[containerId] = (floor ?: ContainerTrustFloor()).copy(keyGeneration = newestTrustedGen)
-        }
-        return key to newestTrustedGen
+        return keyrings.getValue(containerId).getValue(generation) to generation
     }
 
     fun uploadAttachment(
@@ -1599,6 +1679,7 @@ class NotesSyncEngine(
             random = random,
         )
         val expectedDigest = SharingAndAttachments.sha256Hex(sealedBody)
+        requireWritable(containerId, gen)
         val session = client.createUpload(
             creds = creds,
             containerId = containerId,
@@ -1611,6 +1692,7 @@ class NotesSyncEngine(
         while (offset < sealedBody.size) {
             val end = minOf(offset + chunkSize, sealedBody.size)
             val slice = sealedBody.copyOfRange(offset, end)
+            requireWritable(containerId, gen)
             client.uploadChunk(creds, session.uploadId, chunkIndex, slice)
             offset = end
             chunkIndex++
@@ -1629,6 +1711,9 @@ class NotesSyncEngine(
             plaintext = metaJson,
             random = random,
         )
+        // The chunks may have taken minutes. Only this step makes them part of the notebook.
+        lookAgainIfOld(creds)
+        requireWritable(containerId, gen)
         val finalized = client.finalizeUpload(
             creds = creds,
             uploadId = session.uploadId,
@@ -1762,6 +1847,12 @@ class NotesSyncEngine(
 
     companion object {
         const val LOCAL_RECOVERY_CONTAINER_ID = "local_recovery"
+
+        /** The notebook list is read again before an edit, and before an upload is finished, if the last look is older than this. */
+        const val LIST_FRESH_MS = 5_000L
+
+        const val TRUST_NOT_SAVED =
+            "This phone couldn't store what it knows about the notebook's keys. Edits wait here until it can."
 
         const val NEWEST_KEY_MISSING =
             "The newest key for this notebook isn't on this phone yet. You can read it, and edits wait here until a sync brings the key."

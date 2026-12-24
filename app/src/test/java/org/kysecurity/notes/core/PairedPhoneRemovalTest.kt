@@ -417,7 +417,7 @@ class PairedPhoneRemovalTest {
             generation = 1L, recipientDeviceId = dev, senderPrivateKey = keys.privateKey, senderDeviceId = dev,
         )
         answers["GET /api/v1/containers"] = {
-            Answer(200, """[{"id":"$notebook","kind":"workbook","metaVersion":1,"changeSeq":1,"keyGeneration":1,"sharedGeneration":0}]""")
+            Answer(200, """[{"id":"$notebook","kind":"workbook","metaVersion":1,"changeSeq":1,"keyGeneration":1,"sharedGeneration":1}]""")
         }
         answers["GET /api/v1/containers/$notebook/members"] = { Answer(200, "[]") }
         answers["GET /api/v1/containers/$notebook/envelopes"] = {

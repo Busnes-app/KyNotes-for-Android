@@ -13,6 +13,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
@@ -34,7 +35,7 @@ class KeyGenerationTest {
     private val pageId = Ids.mint("obj", rng)
     private val otherPageId = Ids.mint("obj", rng)
     private val identity = IdentityCrypto.generatePqIdentity(random = rng)
-    private val keys = (1L..3L).associateWith { ByteArray(32).also(rng::nextBytes) }
+    private val keys = (1L..3L).associateWithTo(LinkedHashMap()) { ByteArray(32).also(rng::nextBytes) }
 
     /** What the server says about [notebook]; [other] always stays at its first key. */
     @Volatile private var reported = 1L
@@ -44,6 +45,17 @@ class KeyGenerationTest {
     @Volatile private var pageUnder = 1L
     /** Key numbers the server only has in an older kind of envelope. */
     @Volatile private var classical = emptyList<Long>()
+
+    /** Another key for number 1 of [notebook], in an envelope listed first. */
+    @Volatile private var extraFirst: ByteArray? = null
+    @Volatile private var listsMine = true
+    @Volatile private var lists = 0
+    @Volatile private var onSave: () -> Unit = {}
+
+    private val upload = Ids.mint("obj", rng).replaceFirst("obj", "ups")
+    @Volatile private var chunks = 0
+    @Volatile private var finished = 0
+    @Volatile private var onChunk: () -> Unit = {}
 
     /** Object ID to the key number each accepted save named. */
     private val saves = mutableListOf<Pair<String, Long>>()
@@ -60,14 +72,36 @@ class KeyGenerationTest {
                 ex.requestMethod == "PUT" && path.startsWith("objects/") -> {
                     ex.requestBody.readBytes()
                     val gen = ex.requestHeaders.entries.first { it.key.equals("X-Kynotes-Key-Generation", true) }.value.first().toLong()
+                    onSave()
                     synchronized(saves) { saves += path.removePrefix("objects/") to gen }
                     """{"version":2,"commitReceipt":"r"}""".toByteArray()
                 }
+                path == "containers/$notebook/uploads" -> """{"uploadId":"$upload","chunkBytes":1024,"nextChunk":0}""".toByteArray()
+                path == "uploads/$upload" -> {
+                    ex.requestBody.readBytes()
+                    chunks++
+                    onChunk()
+                    "{}".toByteArray()
+                }
+                path.startsWith("uploads/$upload/") -> {
+                    finished++
+                    status = 409
+                    """{"code":"already_exists"}""".toByteArray()
+                }
                 path == "containers" -> JSONArray()
-                    .put(container(notebook, "Plans", reported, shared, metaUnder))
+                    .apply {
+                        lists++
+                        if (listsMine) put(container(notebook, "Plans", reported, shared, metaUnder))
+                    }
                     .put(container(other, "Other", 1L, 1L, 1L)).toString().toByteArray()
                 path.endsWith("/members") -> "[]".toByteArray()
                 path.endsWith("/envelopes") -> JSONArray().apply {
+                    extraFirst?.takeIf { cid == notebook }?.let {
+                        put(
+                            JSONObject().put("id", "x").put("deviceId", device).put("keyGeneration", 1L)
+                                .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG).put("envelope", b64.encodeToString(envelope(cid, 1L, it))),
+                        )
+                    }
                     for (gen in if (cid == other) emptyList() else classical) {
                         put(
                             JSONObject().put("id", "c$gen").put("deviceId", device).put("keyGeneration", gen)
@@ -113,8 +147,8 @@ class KeyGenerationTest {
         contentKey = key, containerId = cid, boundId = id, kind = kind, plaintext = text.toByteArray(), random = rng,
     )
 
-    private fun envelope(cid: String, gen: Long) = EnvelopeCrypto.sealPqEnvelope(
-        contentKey = keys.getValue(gen),
+    private fun envelope(cid: String, gen: Long, key: ByteArray = keys.getValue(gen)) = EnvelopeCrypto.sealPqEnvelope(
+        contentKey = key,
         recipientPublicKey = identity.publicKey,
         orgId = org,
         containerId = cid,
@@ -138,21 +172,32 @@ class KeyGenerationTest {
         .put("metaCiphertext", b64.encodeToString(seal(keys.getValue(metaKey), id, id, ContentKind.CONTAINER_META, """{"name":"$name","objects":2}""")))
         .put("keyGeneration", gen).put("sharedGeneration", shared)
 
-    /** The app makes an engine for each action and keeps only the trust state and the queue. */
-    private var trust = TrustState()
+    /** The app makes an engine for each action and keeps only the trust state on the disk and the queue. */
+    private var disk = TrustStateCodec.serialize(TrustState())
+    private val trust get() = TrustStateCodec.parse(disk, user)
     private var queue = emptyList<PendingEdit>()
+    private var diskFull = false
+    private var nowMs = 0L
 
-    private fun <T> engine(block: (NotesSyncEngine) -> T): T =
-        NotesSyncEngine(client, user, device, org, identity, TrustStateCodec.parse(TrustStateCodec.serialize(trust), user), rng).use { engine ->
+    private fun save(trust: TrustState) {
+        if (diskFull) throw IOException("No space left on device")
+        disk = TrustStateCodec.serialize(trust)
+    }
+
+    private fun <T> engine(endsWithoutSaving: Boolean = false, block: (NotesSyncEngine) -> T): T {
+        val opened = trust
+        return NotesSyncEngine(client, user, device, org, identity, opened, rng, saveTrust = ::save, clockMs = { nowMs }).use { engine ->
             engine.loadPendingEdits(queue)
             try {
                 block(engine)
             } finally {
-                trust = engine.trust
+                if (!endsWithoutSaving) save(engine.trust)
                 queue = engine.pendingEditsSnapshot()
             }
         }
+    }
 
+    private fun stored(cid: String) = trust.containers.getValue(cid)
     private fun sync() = engine { it.syncAll(creds) }.first { it.notebook.id == notebook }
     private fun floor() = trust.containers.getValue(notebook).let { it.keyGeneration to it.retired }
     private fun edit(page: NotePage, cid: String = notebook) = engine { it.savePage(creds, cid, page.copy(title = "Edited")) }
@@ -223,6 +268,32 @@ class KeyGenerationTest {
         assertEquals(1L to 1L, floor())
     }
 
+    /** A save or the queue opens the key and hears of a newer one, with no sync in between and a restart after it. */
+    @Test
+    fun aKeyFirstOpenedByASaveIsRetiredTooIfTheServerNamesANewerOne() {
+        val start = sync().pages.single().let { it to disk }
+        val routes = listOf<(NotePage) -> Unit>(
+            { edit(it) },
+            { page ->
+                queue = listOf(PendingEdit(notebook, pageId, ObjectPayload.Page("Edited", page.body, null, "a0", 0, emptyMap()), 1L, "k1"))
+                engine { it.flushPendingEditsDetailed(creds) }
+            },
+        )
+        held = listOf(1L, 2L)
+        for (known in listOf(true, false)) for (route in routes) {
+            disk = if (known) start.second else TrustStateCodec.serialize(TrustState())
+            queue = emptyList()
+            report(3L)
+            route(start.first)
+            assertEquals(2L to 2L, floor())
+
+            report(2L)
+            assertTrue(sync().waitsForKey)
+            assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, engine { it.flushPendingEditsDetailed(creds) }.keptBack)
+            assertTrue(saves.isEmpty())
+        }
+    }
+
     @Test
     fun aNumberBelowAnOpenedKeyIsRefused() {
         held = listOf(1L, 2L)
@@ -231,7 +302,7 @@ class KeyGenerationTest {
         report(1L)
         held = listOf(1L)
         assertThrows(GeneralSecurityException::class.java) { sync() }
-        assertThrows(GeneralSecurityException::class.java) { edit(page) }
+        assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, (edit(page) as PageSaveOutcome.QueuedOffline).reason)
         assertTrue(saves.isEmpty())
         assertEquals(2L to 0L, floor())
     }
@@ -280,15 +351,136 @@ class KeyGenerationTest {
     }
 
     @Test
-    fun aFloorAnEarlierVersionStoredTooHighStaysAndHoldsBackOnlyItsOwnNotebook() {
-        val page = sync().pages.single()
-        trust.containers[notebook] = trust.containers.getValue(notebook).copy(keyGeneration = 2L, sharedGeneration = 2L)
-        report(2L)
+    fun aRecordFromTheVersionBeforeCountsOnlyUpToAKeyThisPhoneCanOpen() {
+        sync()
+        // The version before stored the number the server named, opened or not, and no digests.
+        disk = JSONObject(disk).also { all ->
+            val mine = all.getJSONObject("containers").getJSONObject(notebook)
+            for (name in listOf("digests", "retired")) mine.remove(name)
+            mine.put("keyGeneration", 9L).put("sharedGeneration", 9L)
+        }.toString()
+
+        // While no key opens at all, nothing is decided and nothing is written.
+        held = emptyList()
         assertTrue(sync().waitsForKey)
+        assertEquals(9L, floor().first)
+
+        held = listOf(1L)
+        val page = sync().pages.single()
+        assertEquals(1L to 0L, floor())
+        assertTrue(edit(page) is PageSaveOutcome.Saved)
+        assertEquals(listOf(pageId to 1L), saves)
+    }
+
+    @Test
+    fun anotherKeyForAnAcceptedNumberIsRefusedAfterARestart() {
+        val page = sync().pages.single()
+        val first = keys.getValue(1L)
+        keys[1L] = ByteArray(32).also(rng::nextBytes)
+        assertTrue(engine { it.syncAll(creds) }.first { it.notebook.id == notebook }.waitsForKey)
         assertTrue(edit(page) is PageSaveOutcome.QueuedOffline)
-        assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, engine { it.flushPendingEditsDetailed(creds) }.keptBack)
-        assertEquals(2L, trust.containers.getValue(notebook).keyGeneration)
+        assertTrue(saves.isEmpty())
+        // The accepted key still counts, also if the server lists the other one first.
+        extraFirst = keys.getValue(1L)
+        keys[1L] = first
+        assertTrue(edit(page) is PageSaveOutcome.Saved)
+    }
+
+    @Test
+    fun whatDecidesAboutAKeyIsOnTheDiskBeforeAnythingIsWrittenWithIt() {
+        val page = sync().pages.single()
+        held = listOf(1L, 2L)
+        report(2L)
+        onSave = { assertEquals("accepted", 2L, stored(notebook).keyGeneration) }
+        assertTrue(edit(page) is PageSaveOutcome.Saved)
+        // The app ends right after the server named a newer key: only what is on the disk counts afterwards.
+        report(3L)
+        engine(endsWithoutSaving = true) { it.savePage(creds, notebook, page) }
+        assertEquals(2L, stored(notebook).retired)
+        report(2L)
+        assertTrue(edit(page) is PageSaveOutcome.QueuedOffline)
+        assertEquals(1, saves.size)
+    }
+
+    @Test
+    fun ifThatCannotBeStoredNothingIsWrittenAndTheEditWaits() {
+        val page = sync().pages.single()
+        held = listOf(1L, 2L)
+        report(2L)
+        diskFull = true
+        val outcome = engine(endsWithoutSaving = true) { it.savePage(creds, notebook, page.copy(title = "Edited")) }
+        assertEquals(NotesSyncEngine.TRUST_NOT_SAVED, (outcome as PageSaveOutcome.QueuedOffline).reason)
+        assertThrows(ApiException::class.java) { engine(endsWithoutSaving = true) { it.createSection(creds, notebook, "New") } }
+        assertTrue(saves.isEmpty())
+        assertEquals("Reading goes on", 1, engine(endsWithoutSaving = true) { it.syncAll(creds) }.first { it.notebook.id == notebook }.pages.size)
+        diskFull = false
+        assertEquals(1, engine { it.flushPendingEditsDetailed(creds) }.flushedCount)
+        assertEquals(listOf(pageId to 2L), saves)
+    }
+
+    @Test
+    fun aLongQueueLooksAgainAndStopsForTheNotebookThatMovedOn() {
+        val page = sync().pages.single()
+        val otherEdit = PendingEdit(other, otherPageId, ObjectPayload.Page("Other", page.body, null, "a0", 0, emptyMap()), 1L, "k2")
+        val mine = PendingEdit(notebook, pageId, ObjectPayload.Page("Mine", page.body, null, "a0", 0, emptyMap()), 1L, "k1")
+        queue = listOf(otherEdit, mine)
+        onSave = { nowMs += NotesSyncEngine.LIST_FRESH_MS + 1; report(2L) }
+        val flush = engine { it.flushPendingEditsDetailed(creds) }
+        assertEquals(1, flush.flushedCount)
+        assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, flush.keptBack)
+        assertEquals(listOf(otherPageId to 1L), saves)
+        assertEquals(pageId, queue.single().objectId)
+    }
+
+    @Test
+    fun aListThatIsRecentIsNotAskedForAgain() {
+        val page = sync().pages.single()
+        lists = 0
+        queue = listOf(notebook to pageId, other to otherPageId).map { (cid, oid) ->
+            PendingEdit(cid, oid, ObjectPayload.Page("P", page.body, null, "a0", 0, emptyMap()), 1L, oid)
+        }
+        assertEquals(2, engine { it.flushPendingEditsDetailed(creds) }.flushedCount)
+        assertEquals(1, lists)
+    }
+
+    @Test
+    fun aLongUploadIsNotFinishedOnceTheNotebookMovedOn() {
+        sync()
+        val send = { engine { it.uploadAttachment(creds, notebook, pageId, 1L, "a", "text/plain", ByteArray(1500)) } }
+        assertThrows(ApiException::class.java) { send() }
+        assertEquals("the server's own answer", 2 to 1, chunks to finished)
+
+        onChunk = { nowMs += NotesSyncEngine.LIST_FRESH_MS + 1; report(2L) }
+        lists = 0
+        val e = assertThrows(ApiException::class.java) { send() }
+        assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, e.message)
+        assertEquals("nothing is asked for each chunk", 2, lists)
+        assertEquals(4 to 1, chunks to finished)
+        assertEquals(1L to 1L, floor())
+    }
+
+    @Test
+    fun aNotebookMissingFromTheListGetsNothingWritten() {
+        val page = sync().pages.single()
+        listsMine = false
+        assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, (edit(page) as PageSaveOutcome.QueuedOffline).reason)
+        assertThrows(ApiException::class.java) { engine { it.uploadAttachment(creds, notebook, pageId, 1L, "a", "text/plain", ByteArray(3)) } }
+        assertTrue(saves.isEmpty())
+        listsMine = true
+        assertEquals(1, engine { it.flushPendingEditsDetailed(creds) }.flushedCount)
+    }
+
+    @Test
+    fun aNotebookThatIsRefusedDoesNotStopTheOthers() {
+        held = listOf(1L, 2L)
+        report(2L)
+        val before = sync()
         report(1L)
-        assertThrows(GeneralSecurityException::class.java) { sync() }
+        var refused: Pair<String, Exception>? = null
+        val all = engine { it.syncAll(creds) { id, cause -> before.also { refused = id to cause } } }
+        assertEquals(setOf("Plans", "Other"), all.map { it.notebook.name }.toSet())
+        assertEquals(notebook, refused?.first)
+        assertTrue(refused?.second is GeneralSecurityException)
+        assertEquals(1, engine { it.syncAll(creds) { _, _ -> null } }.size)
     }
 }
