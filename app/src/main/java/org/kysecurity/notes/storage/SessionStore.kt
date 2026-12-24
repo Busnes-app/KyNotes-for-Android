@@ -69,6 +69,20 @@ class SessionStore internal constructor(
         File(context.noBackupFilesDir, "kynotes_session.shut"),
     )
 
+    /** Also true for a session that [load] can't read. */
+    val exists: Boolean get() = file.exists()
+
+    /** A session is saved, but it can't be opened now or ever: whose it is stays unknown. */
+    @get:Synchronized
+    val unreadable: Boolean get() = file.exists() && load() == null
+
+    /** [unreadable], and trying again can't help: its key is gone or the file is damaged. */
+    @get:Synchronized
+    val lostForGood: Boolean get() = file.exists() && runCatching { open() }.exceptionOrNull().let { it is Exception && isLost(it) }
+
+    // Every session is sealed under one key and label, so a bad tag means it is damaged.
+    private fun isLost(e: Exception) = neverOpens(e) || e is AEADBadTagException || e is JSONException
+
     private fun open(): JSONObject {
         val raw = openBytes(file.readBytes(), AAD)
         return try {
@@ -170,8 +184,8 @@ class SessionStore internal constructor(
      * For a refusal that can't be saved: the saved session doesn't know of it. Deletes that session
      * or, if it won't go, leaves a note that makes it start paused, until [save] works again. The
      * note needs no Keystore. If the disk takes neither, the session's key goes: no one can open the
-     * session then, and the next start needs a sign-in. Notes, drafts and the identity have keys of
-     * their own. False if none of the three certainly worked.
+     * session then, and the next start says so ([unreadable]). Notes, drafts and the identity have keys
+     * of their own. False if none of the three certainly worked.
      */
     @Synchronized
     fun shut(): Boolean = deleteDurably(file) ||
@@ -191,8 +205,7 @@ class SessionStore internal constructor(
                     saved.optString("deviceId") == target.deviceId
                 if (!mine) return true
             } catch (e: Exception) {
-                // Every session is sealed under one key and label, so a bad tag means it is damaged.
-                if (!neverOpens(e) && e !is AEADBadTagException && e !is JSONException) return false
+                if (!isLost(e)) return false
             }
         }
         return clear()

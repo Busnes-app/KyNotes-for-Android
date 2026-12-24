@@ -1,5 +1,7 @@
 package org.kysecurity.notes.core
 
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -259,6 +261,7 @@ class AuthApi(
         require(cleanUser.isNotEmpty()) { "Enter your username or email" }
         val params = loginParams(origin, cleanUser, pin)
         val keys = LoginDerivation.deriveLoginKeys(password, params.loginSalt, params.iterations)
+        var session = "" to ""
         try {
             val payload = JSONObject()
                 .put("username", cleanUser)
@@ -269,6 +272,7 @@ class AuthApi(
                 keys.close()
                 throw toApiException(res)
             }
+            session = res.cookies["kynotes_session"].orEmpty() to res.cookies["csrf_token"].orEmpty()
             val json = parseJson(res.body)
             val userObj = json.optJSONObject("user")
                 ?: throw ApiException(res.status, "invalid_response", "Server omitted user profile")
@@ -307,6 +311,8 @@ class AuthApi(
             )
         } catch (t: Throwable) {
             keys.close()
+            // The server signed in, but this sign-in can't be used.
+            if (session.first.isNotEmpty()) runCatching { logout(origin, session.first, session.second, pin) }
             throw t
         }
     }
@@ -543,7 +549,8 @@ class AuthApi(
                 res.status == 200 && path == PENDING_PATH && isPendingList(res) -> SessionCheckStatus.VALID
                 res.status != 401 && res.status != 403 -> SessionCheckStatus.TRANSIENT_ERROR
                 else -> when (serverErrorCode(res.headers, res.body)) {
-                    "device_revoked" -> SessionCheckStatus.REVOKED
+                    // Only a 401 may delete anything; with any other status it ends access and no more.
+                    "device_revoked" -> if (res.status == 401) SessionCheckStatus.REVOKED else SessionCheckStatus.EXPIRED
                     // An ended session says nothing about the device: a new sign-in opens everything again.
                     "session_revoked", "session_expired", "device_expired" -> SessionCheckStatus.EXPIRED
                     "unauthenticated" -> SessionCheckStatus.UNAUTHENTICATED
@@ -621,8 +628,8 @@ class AuthApi(
      * Ends this device's own credential on the server. The local copy is already gone, so no answer
      * changes anything here, and a refusal is not reported as one of a live session.
      */
-    fun revokeOwnDevice(rawOrigin: String, deviceId: String, deviceSecret: String, pin: String? = null) {
-        sendRaw(
+    fun revokeOwnDevice(rawOrigin: String, deviceId: String, deviceSecret: String, pin: String? = null): SignOutAnswer {
+        val res = sendRaw(
             requireOrigin(rawOrigin),
             "POST",
             "/api/v1/devices/self/revoke",
@@ -630,6 +637,21 @@ class AuthApi(
             pin = pin,
             notify = false,
         )
+        return when {
+            // The route answers 204; a page some proxy serves with 200 confirms nothing.
+            res.status == 204 -> SignOutAnswer.Ended
+            res.status == 404 || res.status == 405 -> SignOutAnswer.NoRoute(serverTimeMs(res.headers))
+            res.status != 401 -> SignOutAnswer.Retry
+            else -> when (serverErrorCode(res.headers, res.body)) {
+                "device_revoked", "device_expired", "session_revoked", "session_expired" -> SignOutAnswer.Ended
+                "unauthenticated" -> SignOutAnswer.Unknown(serverTimeMs(res.headers))
+                else -> SignOutAnswer.Retry
+            }
+        }
+    }
+
+    private fun serverTimeMs(headers: Map<String, String>): Long? = headers["date"]?.let {
+        runCatching { ZonedDateTime.parse(it.trim(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() }.getOrNull()
     }
 
     fun myIdentity(rawOrigin: String, sessionCookie: String, pin: String? = null): ServerIdentityRecord? {
@@ -974,6 +996,6 @@ class AuthApi(
         const val HEADER_DEVICE_ID = "X-Kynotes-Device-Id"
         const val HEADER_DEVICE_SECRET = "X-Kynotes-Device-Secret"
         private const val PENDING_PATH = "/api/v1/sync/pending"
-        private const val MAX_RESPONSE_BYTES = 1024 * 1024
+        internal const val MAX_RESPONSE_BYTES = 1024 * 1024
     }
 }

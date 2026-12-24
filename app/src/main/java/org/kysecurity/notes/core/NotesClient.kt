@@ -3,6 +3,7 @@ package org.kysecurity.notes.core
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
@@ -13,6 +14,8 @@ data class SessionCredentials(
     val csrfToken: String,
     val deviceId: String = "",
     val deviceSecret: String = "",
+    /** False once this sign-in was paused, ended or removed: nothing more is sent with it. */
+    val isCurrent: () -> Boolean = { true },
 ) {
     fun authHeaders(includeCsrf: Boolean): Map<String, String> = buildMap {
         if (sessionCookie.isNotEmpty()) {
@@ -31,6 +34,9 @@ data class SessionCredentials(
         }
     }
 }
+
+/** The sign-in a request belongs to is over, so it was not sent. */
+class SignInEndedException : IOException("This sign-in has ended.")
 
 data class RemoteContainer(
     val id: String,
@@ -137,13 +143,27 @@ data class RemoteShareLink(
  * reads apply uniformly.
  */
 class NotesClient(private val authApi: AuthApi) {
+    /** Every signed-in request. One that is part of a longer sync must not go out after the sign-in ended. */
+    private fun send(
+        creds: SessionCredentials,
+        method: String,
+        path: String,
+        bodyBytes: ByteArray? = null,
+        contentType: String = "application/json; charset=utf-8",
+        accept: String = "application/json",
+        headers: Map<String, String> = emptyMap(),
+        maxResponseBytes: Int = AuthApi.MAX_RESPONSE_BYTES,
+    ): AuthApi.RawResponse {
+        if (!creds.isCurrent()) throw SignInEndedException()
+        return authApi.sendRaw(creds.origin, method, path, bodyBytes, contentType, accept, headers, creds.pin, maxResponseBytes)
+    }
+
     fun listContainers(creds: SessionCredentials): List<RemoteContainer> {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "GET",
             path = "/api/v1/containers",
             headers = creds.authHeaders(includeCsrf = false),
-            pin = creds.pin,
         )
         requireOk(res)
         val arr = parseArray(res.body)
@@ -159,13 +179,12 @@ class NotesClient(private val authApi: AuthApi) {
 
     fun createContainer(creds: SessionCredentials, kind: String = "workbook"): RemoteContainer {
         val body = JSONObject().put("kind", kind).toString().toByteArray(StandardCharsets.UTF_8)
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "POST",
             path = "/api/v1/containers",
             bodyBytes = body,
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         requireOk(res)
         return parseContainer(parseObject(res.body))
@@ -184,35 +203,32 @@ class NotesClient(private val authApi: AuthApi) {
             .put("keyGeneration", keyGeneration)
             .toString()
             .toByteArray(StandardCharsets.UTF_8)
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "PATCH",
             path = "/api/v1/containers/${enc(containerId)}",
             bodyBytes = body,
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         requireOk(res)
     }
 
     fun deleteContainer(creds: SessionCredentials, containerId: String) {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "DELETE",
             path = "/api/v1/containers/${enc(containerId)}",
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         requireOk(res)
     }
 
     fun listMembers(creds: SessionCredentials, containerId: String): List<RemoteMember> {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "GET",
             path = "/api/v1/containers/${enc(containerId)}/members",
             headers = creds.authHeaders(includeCsrf = false),
-            pin = creds.pin,
         )
         requireOk(res)
         val arr = parseArray(res.body)
@@ -228,12 +244,11 @@ class NotesClient(private val authApi: AuthApi) {
     }
 
     fun userPublicIdentity(creds: SessionCredentials, userId: String): ServerIdentityRecord? {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "GET",
             path = "/api/v1/users/${enc(userId)}/identity",
             headers = creds.authHeaders(includeCsrf = false),
-            pin = creds.pin,
         )
         if (res.status == 404 && authApi.isServersOwn(res)) return null
         requireOk(res)
@@ -249,12 +264,11 @@ class NotesClient(private val authApi: AuthApi) {
     }
 
     fun listEnvelopes(creds: SessionCredentials, containerId: String): List<RemoteEnvelope> {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "GET",
             path = "/api/v1/containers/${enc(containerId)}/envelopes",
             headers = creds.authHeaders(includeCsrf = false),
-            pin = creds.pin,
         )
         requireOk(res)
         val arr = parseArray(res.body)
@@ -282,13 +296,12 @@ class NotesClient(private val authApi: AuthApi) {
             )
         }
         val body = JSONObject().put("envelopes", arr).toString().toByteArray(StandardCharsets.UTF_8)
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "PUT",
             path = "/api/v1/containers/${enc(containerId)}/envelopes",
             bodyBytes = body,
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         requireOk(res)
     }
@@ -314,13 +327,12 @@ class NotesClient(private val authApi: AuthApi) {
             .put("envelopes", arr)
             .toString()
             .toByteArray(StandardCharsets.UTF_8)
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "POST",
             path = "/api/v1/containers/${enc(containerId)}/key-rotations",
             bodyBytes = body,
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         requireOk(res)
         return parseObject(res.body).optLong("keyGeneration", expectedGeneration + 1L)
@@ -332,12 +344,11 @@ class NotesClient(private val authApi: AuthApi) {
         since: String = "0",
         limit: Int = 1000,
     ): RemoteChangesPage {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "GET",
             path = "/api/v1/containers/${enc(containerId)}/changes?limit=$limit&since=${enc(since)}",
             headers = creds.authHeaders(includeCsrf = false),
-            pin = creds.pin,
         )
         requireOk(res)
         val json = parseObject(res.body)
@@ -362,13 +373,12 @@ class NotesClient(private val authApi: AuthApi) {
 
     fun createObject(creds: SessionCredentials, containerId: String, kind: String = "note"): String {
         val body = JSONObject().put("kind", kind).toString().toByteArray(StandardCharsets.UTF_8)
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "POST",
             path = "/api/v1/containers/${enc(containerId)}/objects",
             bodyBytes = body,
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         requireOk(res)
         val id = parseObject(res.body).optString("id", "")
@@ -380,13 +390,12 @@ class NotesClient(private val authApi: AuthApi) {
 
     fun readObject(creds: SessionCredentials, objectId: String, version: Long? = null): RemoteObjectRead {
         val query = if (version != null) "?version=$version" else ""
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "GET",
             path = "/api/v1/objects/${enc(objectId)}$query",
             accept = "application/octet-stream",
             headers = creds.authHeaders(includeCsrf = false),
-            pin = creds.pin,
             maxResponseBytes = MAX_OBJECT_BYTES,
         )
         requireOk(res)
@@ -409,15 +418,14 @@ class NotesClient(private val authApi: AuthApi) {
         headers["X-Kynotes-Base-Version"] = baseVersion.toString()
         headers["X-Kynotes-Key-Generation"] = keyGeneration.toString()
         headers["Idempotency-Key"] = idempotencyKey
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "PUT",
             path = "/api/v1/objects/${enc(objectId)}",
             bodyBytes = ciphertext,
             contentType = "application/octet-stream",
             accept = "application/json",
             headers = headers,
-            pin = creds.pin,
         )
         if (res.status == 409 && authApi.isServersOwn(res)) {
             val json = parseObject(res.body)
@@ -440,24 +448,22 @@ class NotesClient(private val authApi: AuthApi) {
     }
 
     fun deleteObject(creds: SessionCredentials, objectId: String) {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "DELETE",
             path = "/api/v1/objects/${enc(objectId)}",
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         if (res.status == 404 && authApi.isServersOwn(res)) return
         requireOk(res)
     }
 
     fun listConflicts(creds: SessionCredentials, objectId: String): List<RemoteConflict> {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "GET",
             path = "/api/v1/objects/${enc(objectId)}/conflicts",
             headers = creds.authHeaders(includeCsrf = false),
-            pin = creds.pin,
         )
         requireOk(res)
         val arr = parseArray(res.body)
@@ -475,13 +481,12 @@ class NotesClient(private val authApi: AuthApi) {
     }
 
     fun readConflict(creds: SessionCredentials, conflictId: String): ByteArray {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "GET",
             path = "/api/v1/conflicts/${enc(conflictId)}",
             accept = "application/octet-stream",
             headers = creds.authHeaders(includeCsrf = false),
-            pin = creds.pin,
             maxResponseBytes = MAX_OBJECT_BYTES,
         )
         requireOk(res)
@@ -489,12 +494,11 @@ class NotesClient(private val authApi: AuthApi) {
     }
 
     fun resolveConflict(creds: SessionCredentials, conflictId: String) {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "POST",
             path = "/api/v1/conflicts/${enc(conflictId)}/resolve",
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         requireOk(res)
     }
@@ -511,13 +515,12 @@ class NotesClient(private val authApi: AuthApi) {
             .put("kind", "attachment")
             .toString()
             .toByteArray(StandardCharsets.UTF_8)
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "POST",
             path = "/api/v1/containers/${enc(containerId)}/uploads",
             bodyBytes = body,
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         requireOk(res)
         val json = parseObject(res.body)
@@ -543,14 +546,13 @@ class NotesClient(private val authApi: AuthApi) {
             putAll(creds.authHeaders(includeCsrf = true))
             put("X-Kynotes-Chunk-Index", chunkIndex.toString())
         }
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "PATCH",
             path = "/api/v1/uploads/${enc(uploadId)}",
             bodyBytes = bytes,
             contentType = "application/octet-stream",
             headers = headers,
-            pin = creds.pin,
         )
         requireOk(res)
     }
@@ -566,13 +568,12 @@ class NotesClient(private val authApi: AuthApi) {
             .put("keyGeneration", keyGeneration)
             .toString()
             .toByteArray(StandardCharsets.UTF_8)
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "POST",
             path = "/api/v1/uploads/${enc(uploadId)}/finalize",
             bodyBytes = body,
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         requireOk(res)
         val json = parseObject(res.body)
@@ -598,24 +599,22 @@ class NotesClient(private val authApi: AuthApi) {
             .put("objectVersion", objectVersion)
             .toString()
             .toByteArray(StandardCharsets.UTF_8)
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "POST",
             path = "/api/v1/objects/${enc(objectId)}/attachments",
             bodyBytes = body,
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         requireOk(res)
     }
 
     fun listObjectAttachments(creds: SessionCredentials, objectId: String): List<RemoteAttachment> {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "GET",
             path = "/api/v1/objects/${enc(objectId)}/attachments",
             headers = creds.authHeaders(includeCsrf = false),
-            pin = creds.pin,
         )
         requireOk(res)
         val arr = parseArray(res.body)
@@ -631,13 +630,12 @@ class NotesClient(private val authApi: AuthApi) {
     }
 
     fun downloadAttachment(creds: SessionCredentials, attachmentId: String): ByteArray {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "GET",
             path = "/api/v1/attachments/${enc(attachmentId)}",
             accept = "application/octet-stream",
             headers = creds.authHeaders(includeCsrf = false),
-            pin = creds.pin,
             maxResponseBytes = MAX_ATTACHMENT_BYTES,
         )
         requireOk(res)
@@ -645,12 +643,11 @@ class NotesClient(private val authApi: AuthApi) {
     }
 
     fun deleteObjectAttachment(creds: SessionCredentials, objectId: String, attachmentId: String) {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "DELETE",
             path = "/api/v1/objects/${enc(objectId)}/attachments/${enc(attachmentId)}",
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         if (res.status == 404 && authApi.isServersOwn(res)) return
         requireOk(res)
@@ -666,13 +663,12 @@ class NotesClient(private val authApi: AuthApi) {
             .put("expiresAt", expiresAtIso)
             .toString()
             .toByteArray(StandardCharsets.UTF_8)
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "POST",
             path = "/api/v1/share-links",
             bodyBytes = body,
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         requireOk(res)
         val json = parseObject(res.body)
@@ -689,12 +685,11 @@ class NotesClient(private val authApi: AuthApi) {
     }
 
     fun listShareLinks(creds: SessionCredentials): List<RemoteShareLink> {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "GET",
             path = "/api/v1/share-links",
             headers = creds.authHeaders(includeCsrf = false),
-            pin = creds.pin,
         )
         requireOk(res)
         val arr = parseArray(res.body)
@@ -710,12 +705,11 @@ class NotesClient(private val authApi: AuthApi) {
     }
 
     fun revokeShareLink(creds: SessionCredentials, linkId: String) {
-        val res = authApi.sendRaw(
-            rawOrigin = creds.origin,
+        val res = send(
+            creds = creds,
             method = "DELETE",
             path = "/api/v1/share-links/${enc(linkId)}",
             headers = creds.authHeaders(includeCsrf = true),
-            pin = creds.pin,
         )
         requireOk(res)
     }

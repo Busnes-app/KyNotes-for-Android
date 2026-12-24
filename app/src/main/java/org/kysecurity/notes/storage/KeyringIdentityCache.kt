@@ -3,6 +3,7 @@ package org.kysecurity.notes.storage
 import android.content.Context
 import org.json.JSONObject
 import org.kysecurity.notes.core.ServerIdentityRecord
+import org.kysecurity.notes.core.deleteFully
 import org.kysecurity.notes.core.deleteWithTemp
 import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
 import org.kysecurity.notes.core.keyring.KeyringProtocol
@@ -81,10 +82,9 @@ class KeyringIdentityCache(internal val dir: File) {
         return deleteWithTemp(fileFor(norm, userId))
     }
 
+    /** False if any is left. */
     @Synchronized
-    fun clearAll() {
-        dir.listFiles()?.forEach { it.delete() }
-    }
+    fun clearAll(): Boolean = dir.listFiles().orEmpty().map(::deleteFully).all { it }
 
     private fun fileFor(normOrigin: String, userId: String): File {
         val digest = MessageDigest.getInstance("SHA-256")

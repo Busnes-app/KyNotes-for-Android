@@ -77,6 +77,43 @@ class SourceRulesTest {
         }
     }
 
+    /**
+     * An answer that arrives after its account ended must write nothing. So every write to an account's
+     * stores sits in the coordinator's guard, with the epoch the work began in and not today's.
+     */
+    @Test
+    fun accountStoresAreWrittenOnlyThroughTheGuard() {
+        val callers = sources.filter { "/storage/" !in it.path }
+        val writes = callers.flatMap { f ->
+            val text = f.readText()
+            Regex("""\b(trustStore|noteCache)\.save\(""").findAll(text).map { f.name to enclosingCalls(text, it.range.first) }.toList()
+        }
+        assertEquals("a new caller belongs here once it is guarded", listOf("AppShell.kt", "AppShell.kt", "AppShell.kt", "AppShell.kt", "ColleagueKeys.kt"), writes.map { it.first }.sorted())
+        for ((file, enclosing) in writes) {
+            assertTrue("$file: $enclosing", enclosing.any { Regex("""\.writeIfCurrent\((sessionEpoch|epoch)\)$""").containsMatchIn(it) })
+        }
+        for (name in listOf("AppShell.kt", "ColleagueKeys.kt")) {
+            val text = sources.single { it.name == name }.readText()
+            val epoch = Regex("""va[lr] (sessionEpoch|epoch) = .*currentEpoch\(\).*""").findAll(text).map { it.value.trim() }.toList()
+            assertEquals("$name takes the epoch once, when the account opens: $epoch", 1, epoch.size)
+        }
+        // Drafts: only through DraftStore, which has its own guard and its own tests.
+        val drafts = callers.flatMap { f -> f.readLines().filter { "saveDrafts" in it }.map { f.name to it.trim() } }
+        assertEquals(1, drafts.size)
+        assertTrue("$drafts", drafts.single().second.startsWith("drafts = DraftStore(workspaceCoordinator, noteCache::saveDrafts)"))
+    }
+
+    /** What stands before each `{` around [at], from the inside out. */
+    private fun enclosingCalls(text: String, at: Int): List<String> {
+        val found = mutableListOf<String>()
+        var depth = 0
+        for (i in at downTo 0) when (text[i]) {
+            '}' -> depth++
+            '{' -> if (depth > 0) depth-- else found += text.substring(text.lastIndexOf('\n', i) + 1, i).trim()
+        }
+        return found
+    }
+
     @Test
     fun coreHasNoAndroidImports() {
         val core = sources.filter { it.path.contains("/core/") }

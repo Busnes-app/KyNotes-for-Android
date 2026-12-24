@@ -109,6 +109,8 @@ private data class SyncOutcome(
     val rejectedEdits: List<RejectedEdit>,
     val keyChanges: List<ColleagueKey> = emptyList(),
     val keptBack: String? = null,
+    /** Set if a notebook's answer could not be accepted; the others synced. */
+    val refused: String? = null,
 )
 
 /**
@@ -190,7 +192,7 @@ fun AppShell(
     val latestSnapshotsState = rememberUpdatedState(snapshots)
     val latestAttachmentPageVersionState = rememberUpdatedState(attachmentPageVersion)
 
-    val creds = remember(account) {
+    val creds = remember(account, sessionEpoch) {
         SessionCredentials(
             origin = account.origin,
             pin = account.pin,
@@ -198,6 +200,7 @@ fun AppShell(
             csrfToken = account.csrfToken,
             deviceId = account.deviceId,
             deviceSecret = account.deviceSecret,
+            isCurrent = { workspaceCoordinator.isCurrent(sessionEpoch) },
         )
     }
 
@@ -213,6 +216,12 @@ fun AppShell(
                 orgId = identity.orgId,
                 identity = identity.keyPair,
                 trust = durableTrust,
+                saveTrust = { trust ->
+                    val stored = workspaceCoordinator.writeIfCurrent(sessionEpoch) {
+                        trustStore.save(account.origin, account.userId, trust)
+                    }
+                    check(stored) { "The session ended" }
+                },
             ).use { engine ->
                 if (cached != null) {
                     engine.loadPendingEdits(cached.pendingEdits)
@@ -238,7 +247,8 @@ fun AppShell(
     ) {
         if (account.userId.isNotBlank()) {
             workspaceCoordinator.writeIfCurrent(sessionEpoch) {
-                trustStore.save(account.origin, account.userId, engine.trust)
+                // The queue is stored even if the trust state can't be: a waiting edit must not depend on it.
+                val trustSaved = runCatching { trustStore.save(account.origin, account.userId, engine.trust) }
                 noteCache.save(
                     account.origin,
                     account.userId,
@@ -251,6 +261,7 @@ fun AppShell(
                         pendingCopyUploads = engine.pendingCopyUploadsSnapshot(),
                     ),
                 )
+                trustSaved.getOrThrow()
             }
         }
     }
@@ -330,7 +341,16 @@ fun AppShell(
                                 )
                                 persistCache(checkpointSnapshots, engine)
                             }
-                            val fresh = engine.syncAll(creds)
+                            var refused: String? = null
+                            val fresh = engine.syncAll(creds) { id, _ ->
+                                val kept = (partialOutcome?.snapshots ?: cached?.snapshots).orEmpty().firstOrNull { it.notebook.id == id }
+                                refused = refused ?: if (kept == null) {
+                                    "A notebook couldn't be checked and isn't shown."
+                                } else {
+                                    "“${kept.notebook.name}” couldn't be checked. It stays as this phone last had it."
+                                }
+                                kept
+                            }
                             val overlaidFresh = NotesSyncEngine.applyOfflineOverlays(
                                 snapshots = fresh,
                                 pendingEdits = engine.pendingEditsSnapshot(),
@@ -346,6 +366,7 @@ fun AppShell(
                                 rejectedEdits = flush.rejectedEdits,
                                 keyChanges = engine.colleagueKeys().filter { it.changedTo != null },
                                 keptBack = flush.keptBack,
+                                refused = refused,
                             )
                         } ?: SyncOutcome(
                             snapshots = NotesSyncEngine.applyOfflineOverlays(
@@ -370,6 +391,7 @@ fun AppShell(
                 }
                 val recoveredCopies = outcome.rejectedEdits.count { it.recoveredPageId != null }
                 val locallyPreserved = outcome.rejectedEdits.count { it.recoveredPageId == null }
+                val waiting = finalSnapshots.firstOrNull { it.waitsForKey }
                 syncStatus = when {
                     outcome.keptBack != null -> "An edit isn't saved on the server yet: ${outcome.keptBack}"
                     locallyPreserved > 0 && recoveredCopies > 0 ->
@@ -378,6 +400,8 @@ fun AppShell(
                         "$locallyPreserved offline edit(s) preserved in Recovered Offline Edits"
                     recoveredCopies > 0 ->
                         "$recoveredCopies offline edit(s) recovered as copies after remote deletion"
+                    outcome.refused != null -> outcome.refused
+                    waiting != null -> "“${waiting.notebook.name}” isn't up to date yet. ${NotesSyncEngine.NEWEST_KEY_MISSING}"
                     else -> null
                 }
             } catch (e: Exception) {
@@ -1025,7 +1049,8 @@ fun AppShell(
                                                     Triple(
                                                         updated,
                                                         engine.pendingEditsSnapshot().size,
-                                                        "Saved offline; will sync when online" to null,
+                                                        (outcome.reason?.let { "This edit is saved on this phone, but not on the server yet: $it" }
+                                                            ?: "Saved offline; will sync when online") to null,
                                                     )
                                                 }
                                             }

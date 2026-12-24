@@ -80,6 +80,8 @@ internal class RecordingPort(private val outcome: VerifyOutcome = VerifyOutcome.
         persisted = session
     }
 
+    override fun saveSignIn(session: HostedSession, save: () -> Unit) = save()
+
     override fun dropSavedSession(session: HostedSession): Boolean {
         persisted = null
         return true
@@ -102,6 +104,17 @@ internal class RecordingPort(private val outcome: VerifyOutcome = VerifyOutcome.
 
     override fun unpublish() {
         published = null
+    }
+
+    val owedSignOuts = mutableListOf<String>()
+
+    override fun oweSignOut(session: HostedSession) {
+        owedSignOuts += session.token
+    }
+
+    override fun recordSignOut(session: HostedSession) {
+        recordWipe(session)
+        owedSignOuts += session.token
     }
 
     private var recorded = 0

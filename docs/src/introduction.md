@@ -22,6 +22,6 @@ KyNotes for Android is pre-release software (`0.1.0`, `versionCode = 1`). See [V
 ## Where to go next
 
 - [Getting started](getting-started.md) — sign in with Krotri Account, connect to a self-hosted server, or try offline demo mode.
-- [Device pairing](pairing.md) — pair a phone via `kynotes://pair` QR code or Krotri store-review code.
+- [Device pairing](pairing.md) — not offered yet; what stays for phones paired earlier.
 - [Notebooks, pages and offline sync](notebooks.md) — create and edit encrypted notebooks, search locally, and resolve conflicts.
 - [Attachments, sharing and colleague keys](sharing.md) — manage encrypted attachments, share links, and colleague safety numbers.

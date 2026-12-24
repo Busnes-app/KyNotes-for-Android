@@ -203,6 +203,9 @@ class KeyringLifecycle(
     /** Asks the server again if access is paused or the grace period is over, and retries unfinished wipes. */
     fun checkAccess() = post(Event.CheckAccess)
 
+    /** For an open screen, often: closes it once the grace period is over. Until then, and while access is paused, nothing is asked. */
+    fun checkTime() = post(Event.CheckTime)
+
     fun refreshProfile() = post(Event.Refresh)
 
     /** Explicit sign-out: records and runs the local wipe, then a best-effort server logout. */
@@ -262,6 +265,7 @@ class KeyringLifecycle(
             is Event.Succeeded -> succeeded(event)
             is Event.Checked -> checked(event)
             Event.CheckAccess -> checkAccessNow()
+            Event.CheckTime -> if (closeIfOverdue()) probe(checkNotNull(session), restart = true)
             Event.Refresh -> refresh()
             is Event.Profile -> profileFetched(event)
             Event.SignOut -> signOutNow()
@@ -561,6 +565,11 @@ class KeyringLifecycle(
             setState(locked(wipeProblem(), e.session.origin))
             return
         }
+        if (session?.isRenewedBy(e.session) == false) {
+            dispose(e)
+            setState(locked(ANOTHER_ACCOUNT, e.session.origin))
+            return
+        }
         val f = newFence()
         verifying = e.session
         val seal = vault.beginSeal(e.scope)
@@ -602,7 +611,7 @@ class KeyringLifecycle(
                 if (sealed == null) {
                     runCatching { app.unpublish() }
                     vault.discard(e.ownerId)
-                    logout(e.session)
+                    app.oweSignOut(e.session)
                     val err = e.sealError
                     setState(
                         if (err is KeyringUserAuthRequiredException) {
@@ -614,13 +623,15 @@ class KeyringLifecycle(
                     return
                 }
                 try {
-                    vault.commit(sealed)
-                    refreshCached()
-                    commitSession(e.session)
+                    app.saveSignIn(e.session) {
+                        vault.commit(sealed)
+                        refreshCached()
+                        commitSession(e.session)
+                    }
                 } catch (x: Exception) {
                     runCatching { app.unpublish() }
                     vault.discard(e.ownerId)
-                    logout(e.session)
+                    app.oweSignOut(e.session)
                     setState(locked(x.message ?: "Could not save encryption key to device security hardware.", origin))
                     return
                 }
@@ -629,7 +640,7 @@ class KeyringLifecycle(
             else -> {
                 runCatching { app.unpublish() }
                 vault.discard(e.ownerId)
-                logout(e.session)
+                app.oweSignOut(e.session)
                 setState(verifyFailure(o, origin, e.fresh))
             }
         }
@@ -775,9 +786,16 @@ class KeyringLifecycle(
             if (finishWipes() && waiting) setState(KeyringUiState.Idle)
             return
         }
-        // Locked before asking: the retries take minutes, and the confirmation has run out now.
-        if (!held && _state.value is KeyringUiState.Ready && overdue(s)) hold(PAUSED_OUTAGE)
+        closeIfOverdue()
         if (held) probe(s, restart = true)
+    }
+
+    /** True when it closed the session. Before the server is asked: the retries take minutes, and the confirmation has run out now. */
+    private fun closeIfOverdue(): Boolean {
+        val s = session ?: return false
+        if (held || _state.value !is KeyringUiState.Ready || !overdue(s)) return false
+        hold(PAUSED_OUTAGE)
+        return true
     }
 
     /** Asks the server about [s], again with growing gaps while it gives no usable answer. */
@@ -826,7 +844,7 @@ class KeyringLifecycle(
             SessionCheck.EXPIRED, SessionCheck.UNAUTHENTICATED -> if (e.order > successOrder) pause(e.order)
             SessionCheck.REVOKED -> if (e.order > successOrder) {
                 pause(e.order)
-                if (!tearDown(s)) setState(locked(wipeProblem(), s.origin))
+                runCatching { tearDown(s, app::recordWipe) }.onFailure { setState(locked(wipeProblem(), s.origin)) }
             }
         }
     }
@@ -877,17 +895,16 @@ class KeyringLifecycle(
         (_state.value != KeyringUiState.Unlocking || verifying?.let { it.identity != session?.identity } == true)
 
     /**
-     * Records the wipe of [s], then ends the session and runs it. False if it could not be
+     * Records the end of [s], then ends the session and runs its wipe. Throws if it could not be
      * recorded: then nothing was deleted and the session stands.
      */
-    private fun tearDown(s: HostedSession): Boolean {
-        if (runCatching { app.recordWipe(s) }.isFailure) return false
+    private fun tearDown(s: HostedSession, record: (HostedSession) -> Unit) {
+        record(s)
         bump(settle = null)
         adopt(null)
         setState(KeyringUiState.Idle)
         runCatching { app.clearSession(s) }
         if (!finishWipes()) setState(locked(wipeProblem(), s.origin))
-        return true
     }
 
     /** Runs every recorded wipe. False while one is unfinished; it stays recorded. */
@@ -907,12 +924,13 @@ class KeyringLifecycle(
             setState(if (finishWipes()) KeyringUiState.Idle else KeyringUiState.Locked(reason = wipeProblem()))
             return
         }
-        if (tearDown(s)) logout(s) else setState(locked(wipeProblem(SIGN_OUT_FAILED), s.origin))
-    }
-
-    /** Best-effort server logout, off the actor; never blocks a wipe. */
-    private fun logout(s: HostedSession) {
-        scope.launch(workDispatcher) { runCatching { server.logout(s.origin, s.token, s.pin) } }
+        try {
+            tearDown(s, app::recordSignOut)
+        } catch (_: SignOutNotSavedException) {
+            setState(locked(SIGN_OUT_NOT_SAVED, s.origin))
+        } catch (_: Exception) {
+            setState(locked(wipeProblem(SIGN_OUT_FAILED), s.origin))
+        }
     }
 
     // -- Profile refresh --
@@ -1097,12 +1115,12 @@ class KeyringLifecycle(
             is Event.Callback -> e.accepted.complete(false)
             is Event.Handoff -> {
                 e.subkey.fill(0)
-                logout(e.session)
+                app.oweSignOut(e.session)
             }
             is Event.SignInVerified -> {
                 e.sealed?.record?.fill(0)
                 vault.discard(e.ownerId)
-                logout(e.session)
+                app.oweSignOut(e.session)
             }
             is Event.Opened -> (e.result as? SubkeyOpenResult.Loaded)?.subkey?.fill(0)
             is Event.Failed -> e.cleanup()
@@ -1152,6 +1170,7 @@ class KeyringLifecycle(
         class Succeeded(val identity: SessionIdentity, val order: Long) : Event()
         class Checked(val identity: SessionIdentity, val order: Long, val check: SessionCheck, val last: Boolean) : Event()
         data object CheckAccess : Event()
+        data object CheckTime : Event()
         data object Refresh : Event()
         class Profile(val identity: SessionIdentity, val profile: KeyringProfile) : Event()
         data object SignOut : Event()
@@ -1168,10 +1187,12 @@ class KeyringLifecycle(
             "This account uses a legacy encryption identity that cannot be unlocked with the suite keyring."
         const val PAUSED_REFUSED = "Your session ended. Sign in again with the same account. Your notes and drafts are still on this device."
         const val PAUSED_OUTAGE = "The server has to confirm this device after a restart, and at least once every 24 hours. Your notes and drafts are still on this device and open as soon as it does."
+        const val ANOTHER_ACCOUNT = "This phone still holds the notes of another account. Sign in with that account, or sign out first."
         const val WIPE_UNFINISHED = "Some data of a signed-out account could not be deleted yet. The app will finish this later, before the next sign-in."
         const val WIPES_UNREADABLE = "The list of signed-out accounts on this device is damaged, so the app can't delete their data or sign in. " +
             "Clear this app's storage in Android's settings, then sign in again. Notes on the server are safe. Drafts on this device that were not sent are lost."
         const val SIGN_OUT_FAILED = "Could not start signing out. Nothing was deleted. Try again."
+        const val SIGN_OUT_NOT_SAVED = "You're still signed in: the phone couldn't save the sign-out. Free up storage."
 
         /** How long access survives without any success from the server. */
         const val ACCESS_GRACE_MS = 24 * 60 * 60 * 1000L

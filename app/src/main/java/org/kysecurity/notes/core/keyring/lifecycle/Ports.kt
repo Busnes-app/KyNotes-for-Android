@@ -5,6 +5,9 @@ import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
 import org.kysecurity.notes.core.keyring.KeyringSubkeyScope
 import org.kysecurity.notes.core.keyring.PendingNativeFlow
 
+/** The phone couldn't save what the server has to be told, so the sign-out hasn't started. */
+class SignOutNotSavedException : java.io.IOException("The sign-out could not be saved.")
+
 /** What a server's public settings say about keyring sign-in. */
 data class KeyringAdvert(
     val hostedMode: Boolean,
@@ -58,6 +61,16 @@ data class HostedSession(
     val verified: PhoneTime? = null,
 ) {
     val identity: SessionIdentity get() = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token)
+
+    /**
+     * Whether signing in as [next] continues this session. Any other account has to wait until this one
+     * signed out, or its data would stay here with nobody left to delete it. A session that was only
+     * adopted knows at most its user; one that doesn't know its person at all renews for nobody.
+     */
+    fun isRenewedBy(next: HostedSession): Boolean =
+        KeyringOriginPolicy.normalizeOrigin(origin) == KeyringOriginPolicy.normalizeOrigin(next.origin) &&
+            if (account != null) account.subject.isNotBlank() && account == next.account
+            else profile.id.isNotBlank() && profile.id == next.profile.id
 }
 
 data class NativeStart(val authorizeUrl: String, val state: String)
@@ -119,6 +132,13 @@ interface HostedAppPort {
     fun persistSession(session: HostedSession)
 
     /**
+     * Runs [save], which saves [session] as a new sign-in, while no noted wipe is left and none can be noted.
+     * Throws without running it if one is unfinished: that wipe could later take what [save] saves. Throws too
+     * unless the phone holds no account or one that [session] renews ([HostedSession.isRenewedBy]).
+     */
+    fun saveSignIn(session: HostedSession, save: () -> Unit)
+
+    /**
      * Deletes the saved copy of [session] and nothing else or, if it won't go, makes it start
      * paused or unreadable for good. False if it could still open after a restart.
      */
@@ -145,6 +165,19 @@ interface HostedAppPort {
 
     /** Closes the published state and stops sync; no write survives the return. */
     fun unpublish()
+
+    /**
+     * Tells the server that this sign-in, which was never saved, has ended, and keeps trying until it confirms. Keeps only
+     * what that takes. Never throws and never waits for the server.
+     */
+    fun oweSignOut(session: HostedSession)
+
+    /**
+     * [recordWipe] for the person's own sign-out: first saves what the server has to be told, and tells
+     * it once the wipe is recorded. Throws if either could not be saved; the phone is then still
+     * signed in ([SignOutNotSavedException] if it was the first).
+     */
+    fun recordSignOut(session: HostedSession)
 
     /** Durably notes that [session]'s saved session, keys and stores must go. Throws if it could not. */
     fun recordWipe(session: HostedSession)

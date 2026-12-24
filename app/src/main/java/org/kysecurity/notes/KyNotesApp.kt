@@ -1,10 +1,14 @@
 package org.kysecurity.notes
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.kysecurity.notes.core.AccountWiper
 import org.kysecurity.notes.core.AuthApi
@@ -13,6 +17,11 @@ import org.kysecurity.notes.core.DemoNotes
 import org.kysecurity.notes.core.DraftStore
 import org.kysecurity.notes.core.IdentityKeyPair
 import org.kysecurity.notes.core.NotesClient
+import org.kysecurity.notes.core.OwedSignOut
+import org.kysecurity.notes.core.OwedSignOutFile
+import org.kysecurity.notes.core.OwedSignOuts
+import org.kysecurity.notes.core.SignOutTraces
+import org.kysecurity.notes.core.signOutSettler
 import org.kysecurity.notes.core.WipeTarget
 import org.kysecurity.notes.core.WorkspaceCoordinator
 import org.kysecurity.notes.core.keyring.AppLinkPreflightResult
@@ -44,10 +53,12 @@ import org.kysecurity.notes.storage.HeldIdentity
 import org.kysecurity.notes.storage.IdentityVault
 import org.kysecurity.notes.storage.KeyringIdentityCache
 import org.kysecurity.notes.storage.KeyringSubkeyStore
+import org.kysecurity.notes.storage.KeystoreCipher
 import org.kysecurity.notes.storage.PreferencesStore
 import org.kysecurity.notes.storage.SessionStore
 import org.kysecurity.notes.storage.StoredAccount
 import org.kysecurity.notes.storage.TrustStore
+import org.kysecurity.notes.storage.neverOpens
 import java.io.File
 import java.lang.ref.WeakReference
 
@@ -105,8 +116,15 @@ class KyNotesApp : Application() {
     private val ordinary = GatedEngineCache<Unit> {}
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    lateinit var owedSignOuts: OwedSignOuts
+        private set
     lateinit var drafts: DraftStore
         private set
+    private lateinit var subkeyVault: SubkeyVault
+
+    private val _starts = MutableStateFlow(0)
+    /** Goes up when [keyring] and [signInController] are replaced: a screen must then take them anew. */
+    val starts: StateFlow<Int> = _starts.asStateFlow()
 
     override fun onCreate() {
         super.onCreate()
@@ -125,6 +143,19 @@ class KyNotesApp : Application() {
         )
         authApi = DeviceTls.authApi()
         notesClient = NotesClient(authApi)
+        val owedCipher = KeystoreCipher("org.kysecurity.notes.owed_sign_outs.v1")
+        val owedFile = OwedSignOutFile(File(noBackupFilesDir, "owed_sign_outs.sealed"), owedCipher::seal, owedCipher::open, ::neverOpens)
+        val stored = sessionStore.load()
+        val atStart = signOutTraces(stored)
+        owedSignOuts = OwedSignOuts(
+            load = owedFile::load,
+            save = owedFile::save,
+            send = { authApi.revokeOwnDevice(it.origin, it.deviceId, it.deviceSecret, it.pin) },
+            scope = appScope,
+            dispatcher = Dispatchers.IO,
+            now = { phoneTime(this) },
+            wentThrough = signOutSettler(atStart) { signOutTraces(sessionStore.load()) },
+        )
         // Local on purpose: only the lifecycle may reach the subkey vault.
         val vault = KeyringSubkeyStore(
             context = this,
@@ -146,15 +177,43 @@ class KyNotesApp : Application() {
         // that confirmed it. A refusal is kept by the first of four steps that works: saved with the session,
         // the session deleted, a note that pauses it, or its key deleted (SessionStore.shut). If the phone
         // takes none of them, they are tried again on every check and return, and those 24 hours still end it.
-        val saved = sessionStore.load()?.takeUnless { wiper.covers(it.origin, it.userId, it.deviceId) }
-        install(vault, saved?.restorableFor(BuildConfig.IS_STAGING))
+        subkeyVault = vault
+        startWith(stored)
+        owedSignOuts.retry()
     }
+
+    /** [stored] is what [SessionStore.load] just returned: null with a saved session there means it couldn't be opened. */
+    private fun startWith(stored: StoredAccount?) {
+        val saved = stored?.takeUnless { wiper.covers(it.origin, it.userId, it.deviceId) }
+        install(
+            subkeyVault,
+            saved?.restorableFor(BuildConfig.IS_STAGING),
+            unreadable = stored == null && sessionStore.exists && !removesEverything(),
+        )
+    }
+
+    private fun removesEverything() = wiper.recorded?.contains(WipeTarget.EVERYTHING) == true
+
+    private fun signOutTraces(session: StoredAccount?) = SignOutTraces(
+        wipes = wiper.recorded,
+        signedIn = session?.let { it.origin to it.deviceId },
+        sessionUnread = session == null && sessionStore.exists,
+    )
+
+    private fun owed(account: StoredAccount) =
+        OwedSignOut(account.origin, account.pin, account.deviceId, account.deviceSecret)
+
+    private fun recordSignOut(account: StoredAccount) = owedSignOuts.signOut(owed(account)) { recordWipe(account) }
 
     private fun recordWipe(account: StoredAccount) =
         wiper.record(WipeTarget(account.origin, account.userId, account.deviceId, account.hostedKeyring))
 
     /** Deletes everything stored for one account and nothing of any other. False if something is left. */
     private fun erase(target: WipeTarget): Boolean {
+        if (target == WipeTarget.EVERYTHING) {
+            workspaceCoordinator.invalidate()
+            return listOf(sessionStore.clear(), noteCache.clearAll(), keyringIdentityCache.clearAll(), identityVault.clearAll()).all { it }
+        }
         workspaceCoordinator.invalidateForWipe(target.origin to target.userId)
         drafts.forget(target.origin, target.userId)
         return listOf(
@@ -171,6 +230,7 @@ class KyNotesApp : Application() {
         port: HostedAppPort = hostedPort,
         callbackHosts: Set<String> = setOfNotNull(KeyringOriginPolicy.callbackHost(BuildConfig.IS_STAGING)),
         allowLoopbackHttp: Boolean = false,
+        unreadable: Boolean = false,
     ) {
         keyring = KeyringLifecycle(
             server = AuthApiKeyringServer(
@@ -209,6 +269,7 @@ class KyNotesApp : Application() {
         signInController = SignInController(
             authApi = authApi,
             loadSession = { restored },
+            startedUnreadable = unreadable,
             saveSession = { sessionStore.save(it) },
             clearSession = {
                 ordinary.clear()
@@ -216,13 +277,28 @@ class KyNotesApp : Application() {
             },
             saveIdentity = { identityVault.save(it) },
             clearIdentity = { identityVault.clear() },
-            recordWipe = { account ->
-                recordWipe(account)
+            recordSignOut = { account ->
+                recordSignOut(account)
+                workspaceCoordinator.invalidate() // a sync under way sends nothing more
                 ordinary.clear()
             },
+            recordRemoval = { account ->
+                recordWipe(account)
+                workspaceCoordinator.invalidate()
+                ordinary.clear()
+            },
+            oweSignOut = { owedSignOuts.add(owed(it)) },
             // Only the lifecycle may delete the cached subkey: if that is what is left, ask it to.
             finishWipes = { wiper.finish { false }.also { if (!it) keyring.checkAccess() } },
             wipesUnreadable = { wiper.unreadable },
+            // One whose removal is recorded already only waits for that.
+            savedUnreadable = { sessionStore.unreadable && !removesEverything() },
+            savedLostForGood = { sessionStore.lostForGood },
+            recordRemoveAll = { wiper.record(WipeTarget.EVERYTHING) },
+            reopen = {
+                startWith(sessionStore.load())
+                _starts.value++
+            },
             hosted = keyringOwner,
             isHostedKeyringOrigin = { origin ->
                 KeyringOriginPolicy.isPinnedHostedOrigin(origin, BuildConfig.IS_STAGING)
@@ -236,6 +312,7 @@ class KyNotesApp : Application() {
                 val host = KeyringOriginPolicy.hostOf(origin)
                 host != null && AndroidAppLinkPreflight.check(this, host) is AppLinkPreflightResult.Verified
             },
+            elapsedMs = SystemClock::elapsedRealtime,
         )
         // Last: from here on the lifecycle calls into the port, which uses signInController.
         keyring.start()
@@ -274,6 +351,8 @@ class KyNotesApp : Application() {
                 ?.copy(keyringPaused = stored.keyringPaused, keyringVerified = stored.keyringVerified)
             if (shown != stored) signInController.publishHostedAccount(stored)
         }
+
+        override fun saveSignIn(session: HostedSession, save: () -> Unit) = signInController.saveHostedSignIn(session, save)
 
         private fun accountOf(session: HostedSession): StoredAccount? = signInController.account.value
             ?.takeIf { it.hostedKeyring && it.toHostedSession().identity == session.identity }
@@ -322,6 +401,10 @@ class KyNotesApp : Application() {
             hosted.unpublish()
             workspaceCoordinator.invalidate()
         }
+
+        override fun oweSignOut(session: HostedSession) = owedSignOuts.add(owed(session.toStoredAccount()))
+
+        override fun recordSignOut(session: HostedSession) = recordSignOut(accountOf(session) ?: session.toStoredAccount())
 
         override fun recordWipe(session: HostedSession) = recordWipe(accountOf(session) ?: session.toStoredAccount())
 
@@ -399,10 +482,11 @@ class KyNotesApp : Application() {
         ordinary.clear()
         authApi = testAuthApi
         notesClient = NotesClient(testAuthApi)
+        val unreadable = restored == null && sessionStore.unreadable && !removesEverything()
         if (testCallbackHosts == null) {
-            install(testVault, restored, testPort, allowLoopbackHttp = allowLoopbackHttp)
+            install(testVault, restored, testPort, allowLoopbackHttp = allowLoopbackHttp, unreadable = unreadable)
         } else {
-            install(testVault, restored, testPort, testCallbackHosts, allowLoopbackHttp = allowLoopbackHttp)
+            install(testVault, restored, testPort, testCallbackHosts, allowLoopbackHttp, unreadable)
         }
         return backup
     }

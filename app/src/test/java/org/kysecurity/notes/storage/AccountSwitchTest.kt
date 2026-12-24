@@ -344,7 +344,7 @@ class AccountSwitchTest {
     }
 
     @Test
-    fun anUnsentEditOfAPausedAccountIsSentAfterAnotherAccountUsedThePhone() = runTest {
+    fun anUnsentEditOfAPausedAccountIsSentAfterAnotherAccountWasRefused() = runTest {
         val cache = EncryptedNoteCache(File(tmp.root, "cache").apply { mkdirs() }, null, seal::seal, seal::open)
         val container = Ids.mint("cnt", SecureRandom())
         val page = Ids.mint("obj", SecureRandom())
@@ -376,6 +376,7 @@ class AccountSwitchTest {
 
         for (user in listOf(bob, alice)) {
             keyringServer.profileResult = Fx.profile.copy(id = user)
+            keyringServer.subject = if (user == alice) Fx.SUB else "bob"
             val request = SignInRequest(
                 Fx.ORIGIN, Fx.advert, AppLinkPreflightResult.Verified, BrowserSelection.Direct(Fx.chrome),
                 fresh = false, isRetry = false, launcher = { _, _ -> true },
@@ -384,7 +385,8 @@ class AccountSwitchTest {
             advanceUntilIdle()
             lifecycle.deliverCallback(keyringServer.callback())
             advanceUntilIdle()
-            assertEquals(user, fake.persisted?.profile?.id)
+            assertEquals("only Alice may sign in again", user == alice, lifecycle.state.value is KeyringUiState.Ready)
+            assertEquals(alice, fake.persisted?.profile?.id)
         }
         scope.cancel()
 
@@ -415,6 +417,8 @@ class AccountSwitchTest {
                     uploads += ex.requestBody.readBytes()
                     """{"version":2,"commitReceipt":"r"}"""
                 }
+                path == "/api/v1/containers" ->
+                    """[{"id":"$container","kind":"workbook","metaVersion":1,"changeSeq":1,"keyGeneration":1,"sharedGeneration":1}]"""
                 path.endsWith("/members") -> """[{"userId":"$alice","username":"alice","role":"owner","approved":true}]"""
                 path.endsWith("/envelopes") -> JSONArray().put(
                     JSONObject().put("id", "env_1").put("deviceId", DEVICE).put("keyGeneration", 1L)

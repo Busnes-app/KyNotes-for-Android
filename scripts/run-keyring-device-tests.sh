@@ -7,6 +7,10 @@ case $variant in
   *) echo "KYNOTES_VARIANT must be KrotriPlay, KrotriGithub, KrotriFdroid or KyFdroid." >&2; exit 1 ;;
 esac
 
+# shellcheck source=scripts/adb-limit.sh
+. "$(dirname "${BASH_SOURCE[0]}")/adb-limit.sh"
+trap stop_frozen_emulator EXIT
+
 # 0) Refuse to mutate lock-screen settings or set a test PIN on a physical device.
 is_qemu=$(adb shell getprop ro.kernel.qemu </dev/null 2>/dev/null | tr -d '\r')
 is_boot_qemu=$(adb shell getprop ro.boot.qemu </dev/null 2>/dev/null | tr -d '\r')
@@ -20,7 +24,11 @@ fi
 #    cannot let the emulator's default 30s screen timeout auto-lock the device before tests start.
 ./gradlew --no-daemon "$@" "assemble${variant}Debug" "assemble${variant}DebugAndroidTest"
 
-# 2) Keep the emulator display permanently awake and disable auto-lock for the test run.
+# 2) Wait until the emulator's first start is really over, so that nothing of it runs into the tests.
+ready="$(dirname "${BASH_SOURCE[0]}")/emulator-ready.sh"
+sh "$ready" settle
+
+#    Keep the emulator display permanently awake and disable auto-lock for the test run.
 adb shell settings put global hide_error_dialogs 1 </dev/null
 adb shell svc power stayon true </dev/null
 adb shell settings put global stay_on_while_plugged_in 7 </dev/null
@@ -31,29 +39,34 @@ adb shell wm dismiss-keyguard </dev/null || true
 
 # 3) Configure PIN 1234 (idempotent) so isDeviceSecure=true for D1 CryptoObject tests,
 #    then verify the emulator is awake and unlocked immediately before instrumentation starts.
-if ! adb shell locksettings verify --old 1234 </dev/null 2>/dev/null | grep -qi 'verified'; then
+if ! adb shell locksettings verify --old 1234 </dev/null 2>/dev/null | grep -i 'verified' > /dev/null; then
   adb shell locksettings set-pin 1234 </dev/null
 fi
 adb shell input keyevent KEYCODE_WAKEUP </dev/null
-if ! adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'; then
+if ! adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null; then
   adb shell input keyevent KEYCODE_MENU </dev/null
   sleep 1
   adb shell input text 1234 </dev/null
   adb shell input keyevent KEYCODE_ENTER </dev/null
   for _ in $(seq 1 15); do
-    if adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'; then
+    if ADB_LIMIT=10 adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null; then
       break
     fi
     sleep 1
   done
 fi
 adb shell wm dismiss-keyguard </dev/null || true
-adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'
-adb shell dumpsys power </dev/null | grep -q 'mWakefulness=Awake'
+adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null
+adb shell dumpsys power </dev/null | grep 'mWakefulness=Awake' > /dev/null
 
-# 4) Run the keyring lock-gate and Keystore device suites (APKs already assembled above).
-./gradlew --no-daemon "$@" "connected${variant}DebugAndroidTest" \
-  -Pandroid.testInstrumentationRunnerArguments.class=org.kysecurity.notes.KeyringLockGateInstrumentedTest,org.kysecurity.notes.KeyringDeviceProofTest
+# 4) hide_error_dialogs only stops new windows. One of the launcher that was already open covered
+#    every screen of the tests (run 51541381851). A window of ours is never closed.
+sh "$ready" windows
 
-# 5) Confirm the emulator stayed unlocked throughout the entire test run.
-adb shell dumpsys trust </dev/null | grep -q 'deviceLocked=0'
+# 5) Run the keyring lock-gate and Keystore device suites (APKs already assembled above).
+#    They take under a minute in CI; Gradle would wait forever for a frozen emulator.
+with_limit "${DEVICE_TEST_LIMIT:-600}" ./gradlew --no-daemon "$@" "connected${variant}DebugAndroidTest" \
+  -Pandroid.testInstrumentationRunnerArguments.class=org.kysecurity.notes.KeyringLockGateInstrumentedTest,org.kysecurity.notes.KeyringDeviceProofTest,org.kysecurity.notes.UnreadableAccountTest
+
+# 6) Confirm the emulator stayed unlocked throughout the entire test run.
+adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null

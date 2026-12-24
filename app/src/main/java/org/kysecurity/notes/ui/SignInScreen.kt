@@ -15,6 +15,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -48,8 +49,10 @@ import org.kysecurity.notes.R
 import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.PairUri
 import org.kysecurity.notes.core.SignInRouteKind
+import org.kysecurity.notes.core.SignOutNotice
 import org.kysecurity.notes.core.SsoConfig
 import org.kysecurity.notes.core.keyring.AllowedBrowser
+import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
 import org.kysecurity.notes.core.keyring.KeyringUiState
 
 @Composable
@@ -73,6 +76,13 @@ fun SignInScreen(
     onPickKeyringBrowser: (AllowedBrowser) -> Unit = {},
     onOpenAppLinkSettings: (packageName: String) -> Unit = {},
     onDismissKeyringState: () -> Unit = {},
+    signOutNotice: SignOutNotice? = null,
+    onDismissSignOutNotice: () -> Unit = {},
+    savedUnreadable: Boolean = false,
+    savedKeyLost: Boolean = false,
+    onRetryUnreadable: () -> Unit = {},
+    onRemoveUnreadable: () -> Unit = {},
+    pairingOffered: Boolean = BuildConfig.PAIRING_OFFERED,
 ) {
     val isHostedKrotri = BuildConfig.DEFAULT_HOSTED
     var showPairStep by rememberSaveable { mutableStateOf(false) }
@@ -91,6 +101,7 @@ fun SignInScreen(
     val busy = localBusy || signInBusy || keyringBusy
     val errorMessage = localError ?: signInError
     val noBrowserError = stringResource(R.string.signin_no_browser)
+    val ssoUnavailable = stringResource(R.string.signin_sso_unavailable, BuildConfig.BRAND_NAME)
     val noBrowserForPage = stringResource(R.string.legal_no_browser)
     val scope = rememberCoroutineScope()
 
@@ -99,7 +110,9 @@ fun SignInScreen(
         onClearSignInError()
     }
 
-    if (pendingScannedPairUri != null) {
+    if (!pairingOffered) {
+        showPairStep = false // also one an earlier version saved
+    } else if (pendingScannedPairUri != null) {
         pairUriText = pendingScannedPairUri
         showPairStep = true
         onClearScannedPairUri()
@@ -138,6 +151,11 @@ fun SignInScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                signOutNotice?.let { SignOutNoticeCard(it, onDismissSignOutNotice) }
+                if (savedUnreadable) {
+                    UnreadableAccountCard(savedKeyLost, busy, errorMessage, onRetryUnreadable, onRemoveUnreadable)
+                    return@Column
+                }
 
                 when (val ks = keyringState) {
                     is KeyringUiState.NoCallback -> {
@@ -233,15 +251,17 @@ fun SignInScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                OutlinedButton(
-                                    onClick = {
-                                        onDismissKeyringState()
-                                        showPairStep = true
-                                    },
-                                    enabled = !busy,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(stringResource(R.string.keyring_unverified_continue_qr))
+                                if (pairingOffered) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onDismissKeyringState()
+                                            showPairStep = true
+                                        },
+                                        enabled = !busy,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(stringResource(R.string.keyring_unverified_continue_qr))
+                                    }
                                 }
                             }
                         }
@@ -435,7 +455,9 @@ fun SignInScreen(
                                         clearErrors()
                                         val hostedOrigin = BuildConfig.HOSTED_ORIGIN
                                         if (!onStartKeyringSignIn(hostedOrigin, null, false)) {
-                                            if (onOpenBrowserUrl(authApi.oidcLoginUrl(hostedOrigin))) {
+                                            if (!pairingOffered) {
+                                                localError = ssoUnavailable
+                                            } else if (onOpenBrowserUrl(authApi.oidcLoginUrl(hostedOrigin))) {
                                                 onBrowserSsoOpened()
                                                 showPairStep = true
                                             } else {
@@ -448,27 +470,29 @@ fun SignInScreen(
                                 ) {
                                     Text(stringResource(R.string.signin_with_account, BuildConfig.ACCOUNT_BRAND_NAME))
                                 }
-                                OutlinedButton(
-                                    onClick = {
-                                        showPairStep = true
-                                        clearErrors()
-                                    },
-                                    enabled = !busy,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(stringResource(R.string.signin_enter_pair_link))
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        showPairStep = true
-                                        onRequestScanQr()
-                                    },
-                                    enabled = !busy,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
-                                    Spacer(Modifier.padding(horizontal = 4.dp))
-                                    Text(stringResource(R.string.signin_scan_qr))
+                                if (pairingOffered) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            showPairStep = true
+                                            clearErrors()
+                                        },
+                                        enabled = !busy,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(stringResource(R.string.signin_enter_pair_link))
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            showPairStep = true
+                                            onRequestScanQr()
+                                        },
+                                        enabled = !busy,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
+                                        Spacer(Modifier.padding(horizontal = 4.dp))
+                                        Text(stringResource(R.string.signin_scan_qr))
+                                    }
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -606,13 +630,21 @@ fun SignInScreen(
                                         }
                                     }
 
-                                    SignInRouteKind.SSO -> {
+                                    SignInRouteKind.SSO -> if (!pairingOffered && !browserSignInPossible(serverUrl)) {
+                                        Text(
+                                            text = ssoUnavailable,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    } else {
                                         Button(
                                             onClick = {
                                                 clearErrors()
                                                 val origin = PairUri.parseOrigin(serverUrl) ?: return@Button
                                                 if (!onStartKeyringSignIn(origin, detectedSsoConfig, false)) {
-                                                    if (onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
+                                                    if (!pairingOffered) {
+                                                        localError = ssoUnavailable
+                                                    } else if (onOpenBrowserUrl(authApi.oidcLoginUrl(origin, email))) {
                                                         onBrowserSsoOpened()
                                                         showPairStep = true
                                                     } else {
@@ -623,30 +655,34 @@ fun SignInScreen(
                                             enabled = !busy,
                                             modifier = Modifier.fillMaxWidth(),
                                         ) {
-                                            Text(stringResource(R.string.signin_open_sso))
+                                            Text(stringResource(if (pairingOffered) R.string.signin_open_sso else R.string.signin_open_sso_only))
                                         }
-                                        OutlinedButton(
-                                            onClick = {
-                                                showPairStep = true
-                                                onRequestScanQr()
-                                            },
-                                            enabled = !busy,
-                                            modifier = Modifier.fillMaxWidth(),
-                                        ) {
-                                            Text(stringResource(R.string.signin_scan_qr))
+                                        if (pairingOffered) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    showPairStep = true
+                                                    onRequestScanQr()
+                                                },
+                                                enabled = !busy,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) {
+                                                Text(stringResource(R.string.signin_scan_qr))
+                                            }
                                         }
                                     }
                                 }
 
-                                TextButton(
-                                    onClick = {
-                                        showPairStep = true
-                                        clearErrors()
-                                    },
-                                    enabled = !busy,
-                                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                                ) {
-                                    Text(stringResource(R.string.signin_pair_instead))
+                                if (pairingOffered) {
+                                    TextButton(
+                                        onClick = {
+                                            showPairStep = true
+                                            clearErrors()
+                                        },
+                                        enabled = !busy,
+                                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                                    ) {
+                                        Text(stringResource(R.string.signin_pair_instead))
+                                    }
                                 }
                             }
                         }
@@ -672,4 +708,79 @@ fun SignInScreen(
             }
         }
     }
+}
+
+/** Whether this build can finish a sign-in in the browser by itself: only the host its verified link belongs to. */
+internal fun browserSignInPossible(serverUrl: String): Boolean {
+    val host = PairUri.parseOrigin(serverUrl)?.let(KeyringOriginPolicy::hostOf)
+    return host != null && host == KeyringOriginPolicy.callbackHost(BuildConfig.IS_STAGING)
+}
+
+/** Everything on this phone is deleted already; this is only about the server. */
+@Composable
+internal fun SignOutNoticeCard(notice: SignOutNotice, onDismiss: () -> Unit) {
+    val host = KeyringOriginPolicy.hostOf(notice.origin) ?: stringResource(R.string.signout_server)
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(if (notice.gaveUp) R.string.signout_gave_up else R.string.signout_pending, host),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (notice.gaveUp) {
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.signout_ok)) }
+            }
+        }
+    }
+}
+
+/** In place of every way to sign in: whose data this phone holds is not known, and nothing deletes it unasked. */
+@Composable
+internal fun UnreadableAccountCard(lost: Boolean, busy: Boolean, error: String?, onRetry: () -> Unit, onRemove: () -> Unit) {
+    var asking by rememberSaveable { mutableStateOf(false) }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(stringResource(R.string.unreadable_title), style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(if (lost) R.string.unreadable_body_lost else R.string.unreadable_body), style = MaterialTheme.typography.bodyMedium)
+            if (error != null) {
+                Text(error, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+            }
+            Button(onClick = onRetry, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.keyring_try_again))
+            }
+            TextButton(onClick = { asking = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.unreadable_remove))
+            }
+        }
+    }
+    if (asking) {
+        AlertDialog(
+            onDismissRequest = { asking = false },
+            title = { Text(stringResource(R.string.unreadable_confirm_title)) },
+            text = { Text(stringResource(R.string.unreadable_confirm_body)) },
+            confirmButton = {
+                Button(onClick = { asking = false; onRemove() }) { Text(stringResource(R.string.unreadable_confirm)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { asking = false }) { Text(stringResource(R.string.keys_not_now)) }
+            },
+        )
+    }
+}
+
+/** Asks before a sign-out deletes the account's data. */
+@Composable
+internal fun SignOutDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.signout_confirm_title)) },
+        text = { Text(stringResource(R.string.signout_confirm_body)) },
+        confirmButton = { Button(onClick = onConfirm) { Text(stringResource(R.string.action_sign_out)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.keys_not_now)) } },
+    )
 }

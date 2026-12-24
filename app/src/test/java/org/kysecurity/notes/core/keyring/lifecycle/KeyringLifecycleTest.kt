@@ -8,6 +8,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -19,6 +20,10 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.kysecurity.notes.core.DeviceCredentialToken
+import org.kysecurity.notes.core.OwedSignOut
+import org.kysecurity.notes.core.OwedSignOuts
+import org.kysecurity.notes.core.SignOutAnswer
 import org.kysecurity.notes.core.keyring.AppLinkPreflightResult
 import org.kysecurity.notes.core.keyring.BrowserSelection
 import org.kysecurity.notes.core.keyring.KeyringOriginPolicy
@@ -40,6 +45,7 @@ class KeyringLifecycleTest {
     private var phone: PhoneTime? = null
     private val launched = mutableListOf<String>()
     private val scopes = mutableListOf<CoroutineScope>()
+    private var owedList = emptyList<OwedSignOut>()
 
     @After
     fun tearDown() = scopes.forEach { it.cancel() }
@@ -47,13 +53,14 @@ class KeyringLifecycleTest {
     private fun TestScope.lifecycle(
         restored: HostedSession? = null,
         staging: Boolean = false,
+        port: HostedAppPort = app,
     ): KeyringLifecycle {
         val d = StandardTestDispatcher(testScheduler)
         val actorScope = CoroutineScope(d + SupervisorJob()).also { scopes += it }
         return KeyringLifecycle(
             server = server,
             vault = vault,
-            app = app,
+            app = port,
             restored = restored,
             scope = actorScope,
             actorDispatcher = d,
@@ -261,7 +268,7 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
         assertNull(vault.active)
         assertNull(app.persisted)
-        assertEquals(listOf("tok-0"), server.logouts)
+        assertEquals(listOf("tok-0"), app.owedSignOuts)
 
         vault.openGate!!.complete(Unit)
         advanceUntilIdle()
@@ -521,6 +528,31 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun anOpenScreenIsClosedByTimeAloneAndAsksNothingBefore() = runTest {
+        vault.seed()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        server.checkCalls = 0
+        nowMs += KeyringLifecycle.ACCESS_GRACE_MS - 1
+        lc.checkTime()
+        advanceUntilIdle()
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals(0, server.checkCalls)
+
+        nowMs += 1
+        lc.checkTime()
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.PAUSED_OUTAGE, (lc.state.value as KeyringUiState.Locked).reason)
+        val asked = server.checkCalls
+        assertTrue("the server is asked at once", asked > 0)
+
+        repeat(3) { lc.checkTime() }
+        advanceUntilIdle()
+        assertEquals("a pause is not asked about every time", asked, server.checkCalls)
+    }
+
+    @Test
     fun settingTheWallClockNeitherLengthensNorShortensThe24Hours() = runTest {
         vault.seed()
         app.store += "drafts"
@@ -766,13 +798,45 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
         assertEquals(KeyringLifecycle.SIGN_OUT_FAILED, (lc.state.value as KeyringUiState.Locked).reason)
         assertKept()
-        assertTrue(server.logouts.isEmpty())
+        assertTrue(app.owedSignOuts.isEmpty())
 
         app.recordError = null
         lc.signOut()
         advanceUntilIdle()
         assertEquals(listOf("notes-u1"), app.wipedStores)
         assertEquals(KeyringUiState.Idle, lc.state.value)
+    }
+
+    @Test
+    fun aSignOutTheServerCouldNotBeToldOfHasNotStarted() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        app.saveError = SignOutNotSavedException()
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.signOut()
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.SIGN_OUT_NOT_SAVED, (lc.state.value as KeyringUiState.Locked).reason)
+        assertKept()
+        assertTrue(app.owedSignOuts.isEmpty())
+
+        app.saveError = null
+        lc.signOut()
+        advanceUntilIdle()
+        assertEquals(listOf("tok-0"), app.owedSignOuts)
+        assertEquals(listOf("notes-u1"), app.wipedStores)
+        assertEquals(KeyringUiState.Idle, lc.state.value)
+    }
+
+    @Test
+    fun aRevocationTheServerConfirmedNeedsNoRoomForItsPart() = runTest {
+        vault.seed()
+        app.saveError = SignOutNotSavedException()
+        server.check = SessionCheck.REVOKED
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.reject("tok-0", "device_revoked")
+        advanceUntilIdle()
+        assertEquals(listOf("notes-u1"), app.wipedStores)
+        assertTrue(app.owedSignOuts.isEmpty())
     }
 
     @Test
@@ -795,6 +859,20 @@ class KeyringLifecycleTest {
         lifecycle()
         assertEquals(listOf("notes-u1"), app.wipedStores)
         assertNull(vault.active)
+    }
+
+    @Test
+    fun aSignInIsNotSavedWhileAWipeNotedMeanwhileIsUnfinished() = runTest {
+        app.verifyGate = CompletableDeferred()
+        val lc = lifecycle()
+        signIn(lc)
+        app.recordWipe(Fx.session("tok-other", userId = "usr_other"))
+        app.verifyGate!!.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.WIPE_UNFINISHED, (lc.state.value as KeyringUiState.Locked).reason)
+        assertNull(app.persisted)
+        assertTrue(vault.commits.isEmpty())
+        assertEquals("the server is told", 1, app.owedSignOuts.size)
     }
 
     @Test
@@ -974,13 +1052,71 @@ class KeyringLifecycleTest {
     }
 
     @Test
-    fun differentAccountOnReauthLeavesTheOldAccountsStoresAlone() = runTest {
+    fun anotherAccountIsRefusedUntilTheOneOnThisPhoneSignsOut() = runTest {
         app.store += "drafts"
-        val lc = lifecycle(restored = Fx.session("tok-0", userId = "someone-else"))
+        val lc = lifecycle(restored = Fx.session("tok-0", userId = "notes-u2").copy(account = Fx.account.copy(subject = "someone-else")))
+        val saved = app.persisted
         signIn(lc)
-        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+        assertEquals(KeyringLifecycle.ANOTHER_ACCOUNT, (lc.state.value as KeyringUiState.Locked).reason)
+        assertEquals("nothing was saved", saved, app.persisted)
+        assertEquals("its access ends again", 1, app.owedSignOuts.size)
         assertTrue(app.wipedStores.isEmpty())
         assertTrue("drafts" in app.store)
+
+        lc.signOut()
+        advanceUntilIdle()
+        assertFalse("drafts" in app.store)
+        signIn(lc)
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+    }
+
+    /** A phone paired by a code doesn't know whose it is, so not even its own person may sign in over it. */
+    @Test
+    fun aPairedPhoneMustSignOutBeforeAnybodySignsIn() = runTest {
+        val ended = mutableListOf<String>()
+        var reachable = false
+        val owed = OwedSignOuts(
+            load = { owedList },
+            save = { owedList = it },
+            send = { if (reachable) SignOutAnswer.Ended.also { _ -> ended += "${it.deviceId}/${it.deviceSecret}" } else SignOutAnswer.Retry },
+            scope = CoroutineScope(SupervisorJob()).also { scopes += it },
+            dispatcher = UnconfinedTestDispatcher(TestCoroutineScheduler()), // its pauses never end here
+            now = { Fx.at(nowMs) },
+            wentThrough = { true },
+        )
+        val port = object : HostedAppPort by app {
+            override fun recordSignOut(session: HostedSession) {
+                val (device, secret) = DeviceCredentialToken.decode(session.token)!!
+                owed.signOut(OwedSignOut(session.origin, session.pin, device, secret)) { app.recordWipe(session) }
+            }
+        }
+        app.store += "drafts"
+        val paired = Fx.session(DeviceCredentialToken.encode("dev-1", "sec-1"), userId = "").copy(paired = true, account = null)
+        val lc = lifecycle(port = port)
+        lc.adoptSession(paired)
+        advanceUntilIdle()
+        for (subject in listOf("someone-else", Fx.SUB)) {
+            server.subject = subject
+            signIn(lc)
+            assertEquals(KeyringLifecycle.ANOTHER_ACCOUNT, (lc.state.value as KeyringUiState.Locked).reason)
+            assertNull("nothing was saved", app.persisted)
+            assertTrue("drafts" in app.store)
+        }
+        assertEquals("both new accesses end again", 2, app.owedSignOuts.size)
+        assertTrue("the paired one is untouched", owedList.isEmpty())
+
+        lc.signOut() // from the locked screen, and offline
+        advanceUntilIdle()
+        assertEquals(listOf("dev-1" to true), owedList.map { it.deviceId to it.started })
+        assertFalse("drafts" in app.store)
+        reachable = true
+        owed.retry()
+        advanceUntilIdle()
+        assertEquals(listOf("dev-1/sec-1"), ended)
+        assertTrue(owedList.isEmpty())
+
+        signIn(lc)
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
     }
 
     @Test

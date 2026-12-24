@@ -16,9 +16,11 @@ import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.AuthenticatedRejection
 import org.kysecurity.notes.core.PairUri
 import org.kysecurity.notes.core.keyring.lifecycle.KeyringLifecycle
+import org.kysecurity.notes.core.keyring.lifecycle.SignOutNotSavedException
 import org.kysecurity.notes.keyring.ServerMode
 import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.StoredAccount
+import org.kysecurity.notes.ui.browserSignInPossible
 import java.net.InetSocketAddress
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -398,7 +400,7 @@ class SignInControllerTest {
 
     private fun ordinaryController(
         saved: AtomicReference<StoredAccount?>,
-        recordWipe: (StoredAccount) -> Unit,
+        recordSignOut: (StoredAccount) -> Unit,
         finishWipes: () -> Boolean = { true },
         wipesUnreadable: Boolean = false,
     ) = SignInController(
@@ -406,7 +408,7 @@ class SignInControllerTest {
         loadSession = { saved.get() },
         saveSession = { saved.set(it) },
         clearSession = { saved.set(null) },
-        recordWipe = recordWipe,
+        recordSignOut = recordSignOut,
         finishWipes = finishWipes,
         wipesUnreadable = { wipesUnreadable },
         advertisesKeyring = { _, _ -> ServerMode.UNKNOWN },
@@ -425,7 +427,7 @@ class SignInControllerTest {
         var recordable = false
         val controller = ordinaryController(
             saved,
-            recordWipe = { if (!recordable) throw java.io.IOException("disk full") },
+            recordSignOut = { if (!recordable) throw java.io.IOException("disk full") },
             finishWipes = { false },
         )
         controller.signOut()
@@ -442,6 +444,21 @@ class SignInControllerTest {
     }
 
     @Test
+    fun ordinarySignOutHasNotStartedIfTheServersPartCannotBeSaved() {
+        val saved = AtomicReference<StoredAccount?>(ordinaryAccount)
+        val finished = AtomicInteger()
+        val controller = ordinaryController(
+            saved,
+            recordSignOut = { throw SignOutNotSavedException() },
+            finishWipes = { finished.incrementAndGet(); true },
+        )
+        controller.signOut()
+        await { controller.error.value == KeyringLifecycle.SIGN_OUT_NOT_SAVED }
+        assertEquals("dev-1", controller.account.value?.deviceId)
+        assertEquals("nothing was deleted", 0, finished.get())
+    }
+
+    @Test
     fun signOutLeavesTheCallersThreadRunsOnceAndKeepsTheAccountUntilItsWipeIsRecorded() {
         val saved = AtomicReference<StoredAccount?>(ordinaryAccount)
         val threads = java.util.concurrent.ConcurrentLinkedQueue<Thread>()
@@ -453,7 +470,7 @@ class SignInControllerTest {
         val finishes = AtomicInteger()
         val controller = ordinaryController(
             saved,
-            recordWipe = {
+            recordSignOut = {
                 threads += Thread.currentThread()
                 records.incrementAndGet()
                 recording.countDown()
@@ -488,7 +505,7 @@ class SignInControllerTest {
     @Test
     fun signInWaitsForAnUnfinishedWipe() {
         val saved = AtomicReference<StoredAccount?>(null)
-        val controller = ordinaryController(saved, recordWipe = {}, finishWipes = { false })
+        val controller = ordinaryController(saved, recordSignOut = {}, finishWipes = { false })
         controller.signInWithPassword("https://notes.selfhosted.test", "alice", "pw".toCharArray())
         val deadline = System.currentTimeMillis() + 3000
         while (controller.busy.value && System.currentTimeMillis() < deadline) Thread.sleep(10)
@@ -501,7 +518,7 @@ class SignInControllerTest {
         val saved = AtomicReference<StoredAccount?>(ordinaryAccount)
         val controller = ordinaryController(
             saved,
-            recordWipe = { throw java.io.IOException("damaged") },
+            recordSignOut = { throw java.io.IOException("damaged") },
             finishWipes = { false },
             wipesUnreadable = true,
         )
@@ -513,5 +530,46 @@ class SignInControllerTest {
         val deadline = System.currentTimeMillis() + 3000
         while (controller.busy.value && System.currentTimeMillis() < deadline) Thread.sleep(10)
         assertEquals(KeyringLifecycle.WIPES_UNREADABLE, controller.error.value)
+    }
+
+    @Test
+    fun aCodeOrLinkIsRefusedWhilePairingIsNotOffered() {
+        val asked = AtomicInteger()
+        server.createContext("/") { ex ->
+            asked.incrementAndGet()
+            ex.sendResponseHeaders(404, -1)
+            ex.close()
+        }
+        server.start()
+        assertFalse("pairing is not offered yet", BuildConfig.PAIRING_OFFERED)
+        for (offered in listOf(false, true)) {
+            val controller = SignInController(
+                authApi = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true),
+                loadSession = { null },
+                saveSession = { error("nothing is saved") },
+                clearSession = {},
+                pairingOffered = offered,
+                reviewPairUrl = "$origin/review/pair",
+                reviewAppOrigin = origin,
+                allowLoopbackReviewHttp = true,
+                ioDispatcher = Dispatchers.Unconfined,
+                scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            )
+            controller.submitManualPairing("KR-01234-56789-ABCDE-FGHJK")
+            controller.submitManualPairing("")
+            assertEquals("a code is sent only when pairing is offered", if (offered) 1 else 0, asked.get())
+            assertEquals(offered, controller.error.value != null)
+            assertNull(controller.account.value)
+        }
+    }
+
+    @Test
+    fun onlyTheHostedServerCanFinishASignInInTheBrowser() {
+        val hosted = AuthApi.HOSTED_ORIGIN
+        assertTrue(browserSignInPossible(hosted))
+        assertTrue(browserSignInPossible("$hosted/"))
+        for (other in listOf("https://notes.example.test", "https://notes.krotri.app.example.test", "http://notes.krotri.app", "", "x")) {
+            assertFalse(other, browserSignInPossible(other))
+        }
     }
 }

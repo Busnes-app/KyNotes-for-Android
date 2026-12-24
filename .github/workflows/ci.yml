@@ -69,10 +69,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The default branch on purpose: a vector change upstream must fail here until copied.
+      # A pinned commit, so that a change there cannot fail this repository's pull requests.
+      # To take over new vectors, raise the commit and copy the files.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Busnes-app/ky-primitives
+          ref: 5b951d94d65b25ca6d512070059217c894212f48
           path: _ky-primitives
           sparse-checkout: |
             kt/testdata
@@ -277,6 +279,8 @@ jobs:
           proof = seen.get('org.kysecurity.notes.KeyringDeviceProofTest', set())
           assert len(gate) >= 8, f'Expected >=8 KeyringLockGateInstrumentedTest cases, got {sorted(gate)}'
           assert len(proof) >= 6, f'Expected >=6 KeyringDeviceProofTest cases, got {sorted(proof)}'
+          unreadable = seen.get('org.kysecurity.notes.UnreadableAccountTest', set())
+          assert len(unreadable) >= 3, f'Expected >=3 UnreadableAccountTest cases, got {sorted(unreadable)}'
           print(f'Verified {len(gate)} KeyringLockGateInstrumentedTest and {len(proof)} KeyringDeviceProofTest cases passed.')
           PY
       - name: dependency verification metadata is unchanged
