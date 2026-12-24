@@ -387,6 +387,33 @@ class KeyGenerationTest {
     }
 
     @Test
+    fun onlyAPostQuantumEnvelopeDecidesWhichKeyANumberStandsFor() {
+        val honest = keys.getValue(1L)
+        keys[1L] = ByteArray(32).also(rng::nextBytes)
+        classical = listOf(1L)
+        held = listOf(2L)
+        report(2L)
+        metaUnder = 2L
+        sync()
+        assertEquals(setOf(2L), stored(notebook).digests.keys)
+
+        // The post-quantum envelope for the older number comes later: its pages open.
+        keys[1L] = honest
+        classical = emptyList()
+        held = listOf(1L, 2L)
+        assertEquals(1, sync().pages.size)
+        assertEquals(setOf(1L, 2L), stored(notebook).digests.keys)
+
+        // From then on the older kind must bring the same key.
+        classical = listOf(1L)
+        held = listOf(2L)
+        assertEquals(1, sync().pages.size)
+        keys[1L] = ByteArray(32).also(rng::nextBytes)
+        val other = sync()
+        assertEquals(0 to 1, other.pages.size to other.unreadableCount)
+    }
+
+    @Test
     fun whatDecidesAboutAKeyIsOnTheDiskBeforeAnythingIsWrittenWithIt() {
         val page = sync().pages.single()
         held = listOf(1L, 2L)

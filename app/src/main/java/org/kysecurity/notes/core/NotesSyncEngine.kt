@@ -272,6 +272,10 @@ class NotesSyncEngine(
     fun createNotebook(creds: SessionCredentials, name: String): NotebookSnapshot {
         val cleanName = name.trim().ifBlank { "Untitled notebook" }
         val created = client.createContainer(creds, "workbook")
+        // Must be new to this phone: nothing known about another notebook is replaced or removed below.
+        if (!Ids.isValid("cnt", created.id) || created.id in trust.containers || created.id in reported) {
+            throw IOException("The server did not give the new notebook an ID of its own")
+        }
         val targetGen = created.keyGeneration + 1L
         val contentKey = ByteArray(32).also { random.nextBytes(it) }
         val env = EnvelopeCrypto.sealPqEnvelope(
@@ -287,15 +291,6 @@ class NotesSyncEngine(
         val b64 = Base64.getEncoder()
         val b64Decoder = Base64.getDecoder()
         val actualGen = try {
-            trust.containers[created.id] = ContainerTrustFloor(
-                keyGeneration = targetGen,
-                sharedGeneration = 1L,
-                migratedV2 = true,
-                stewardsEstablished = true,
-                authorizedStewards = setOf(userId),
-                digests = mapOf(targetGen to SharingAndAttachments.sha256Hex(contentKey)),
-            )
-            storeTrust()
             client.rotateKeys(
                 creds = creds,
                 containerId = created.id,
@@ -311,6 +306,16 @@ class NotesSyncEngine(
             ).also {
                 // The key was sealed for this number and opens under no other.
                 if (it != targetGen) throw IOException("The server gave the new notebook another key number")
+                // Stored once the server has the key, and before anything is written with it.
+                trust.containers[created.id] = ContainerTrustFloor(
+                    keyGeneration = targetGen,
+                    sharedGeneration = 1L,
+                    migratedV2 = true,
+                    stewardsEstablished = true,
+                    authorizedStewards = setOf(userId),
+                    digests = mapOf(targetGen to SharingAndAttachments.sha256Hex(contentKey)),
+                )
+                storeTrust()
             }
         } catch (e: Exception) {
             trust.containers.remove(created.id)
@@ -1553,10 +1558,12 @@ class NotesSyncEngine(
             }.getOrNull() ?: continue
             if (ck.size != 32) continue
             val digest = SharingAndAttachments.sha256Hex(ck)
-            if (digests.getOrPut(env.keyGeneration) { digest } != digest) {
+            if (digests[env.keyGeneration].let { it != null && it != digest }) {
                 ck.fill(0)
                 continue
             }
+            // Only a post-quantum envelope decides which key a number stands for.
+            if (postQuantum) digests[env.keyGeneration] = digest
             ring[env.keyGeneration] = ck
             if (postQuantum) {
                 newest = maxOf(newest, env.keyGeneration)
