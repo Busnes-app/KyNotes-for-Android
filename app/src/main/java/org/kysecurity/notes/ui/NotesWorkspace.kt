@@ -1,5 +1,6 @@
 package org.kysecurity.notes.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -380,14 +381,17 @@ private fun PageEditorPane(
         effectiveDraft?.document ?: NoteDocument.parse(page.body)
     }
     val dirty = effectiveDraft != null
+    val leave = {
+        if (!isLocalRecovery && dirty) onSave(PageDrafts.pageForSave(page, effectiveDraft), effectiveDraft)
+        onBack()
+    }
+    // The phone's own Back does the same as the arrow. Side by side with the list, there's nothing to go back to.
+    BackHandler(enabled = showBack, onBack = leave)
 
     Column(modifier = modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             if (showBack) {
-                IconButton(onClick = {
-                    if (!isLocalRecovery && dirty) onSave(PageDrafts.pageForSave(page, effectiveDraft), effectiveDraft)
-                    onBack()
-                }) {
+                IconButton(onClick = leave) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_back))
                 }
             }

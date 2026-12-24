@@ -600,7 +600,7 @@ fun AppShell(
         pendingSaveAttachmentName = null
         pendingSaveAttachmentKeyGen = 0L
         pendingSaveAttachmentDigest = null
-        if (uri == null || cid == null || pid == null || attId == null || digest == null || keyGen <= 0L) {
+        if (uri == null || cid == null || pid == null || attId == null || keyGen <= 0L) {
             return@rememberLauncherForActivityResult
         }
         if (!DocumentUriGuard.isContentUri(uri)) {
@@ -748,11 +748,6 @@ fun AppShell(
                                 }
                                 IconButton(
                                     onClick = {
-                                        val digest = att.ciphertextDigest
-                                        if (digest.isNullOrBlank()) {
-                                            syncStatus = "Attachment is missing authenticated digest"
-                                            return@IconButton
-                                        }
                                         val suggestedName = att.name
                                             .replace('/', '_')
                                             .replace('\\', '_')
@@ -763,7 +758,7 @@ fun AppShell(
                                         pendingSaveAttachmentId = att.id
                                         pendingSaveAttachmentName = suggestedName
                                         pendingSaveAttachmentKeyGen = att.keyGeneration
-                                        pendingSaveAttachmentDigest = digest
+                                        pendingSaveAttachmentDigest = att.ciphertextDigest
                                         saveFilePicker.launch(suggestedName)
                                     },
                                 ) {

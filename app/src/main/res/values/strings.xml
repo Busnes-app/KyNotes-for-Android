@@ -100,7 +100,8 @@
     <string name="notes_saved_v">Saved (v%1$d)</string>
     <string name="notes_create">Create</string>
     <string name="notes_cancel">Cancel</string>
-    <string name="editor_canvas_notice">Canvas page: opened read-only here to preserve layout and ink strokes.</string>
+    <string name="editor_canvas_notice">This page has parts this app can’t edit without losing something. You can read it here and edit it in the browser.</string>
+    <string name="editor_drawings_notice">This page also has drawings. They stay as they are, and you can see them in the browser.</string>
     <string name="editor_legacy_notice">Legacy page with embedded content: opened read-only here to preserve it verbatim.</string>
     <string name="editor_heading">Heading</string>
     <string name="editor_bold">Bold</string>

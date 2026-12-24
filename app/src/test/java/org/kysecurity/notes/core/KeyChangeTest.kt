@@ -179,9 +179,9 @@ class KeyChangeTest {
         }
     }
 
-    /** Krotri always names the organization; other servers may leave it out. */
+    /** The server may name no organization; a key wrapped for another one never opens (WebNotebookTest). */
     @Test
-    fun aColleagueWithoutAnOrganizationCountsOnlyWhereNoneIsRequired() {
+    fun aColleagueOfAnotherOrganizationNeverCounts() {
         val alice = Ids.mint("usr", rng)
         val aliceDevice = Ids.mint("dev", rng)
         val bob = Ids.mint("usr", rng)
@@ -208,28 +208,27 @@ class KeyChangeTest {
         }
         server.start()
         val creds = SessionCredentials(origin, null, "sess", "csrf")
-        fun engine(trust: TrustState, required: Boolean) =
-            NotesSyncEngine(client, alice, aliceDevice, "org_a", IdentityCrypto.generatePqIdentity(random = rng), trust, rng, required)
-        fun pinned(org: String, required: Boolean): Boolean {
+        fun engine(trust: TrustState) =
+            NotesSyncEngine(client, alice, aliceDevice, "org_a", IdentityCrypto.generatePqIdentity(random = rng), trust, rng)
+        fun pinned(org: String): Boolean {
             shownOrg.set(org)
             val trust = TrustState()
             // Nothing can be opened here; only who counts as a colleague matters.
-            engine(trust, required).use { runCatching { it.syncAll(creds) } }
+            engine(trust).use { runCatching { it.syncAll(creds) } }
             return bob in trust.pinnedStewards
         }
-        assertTrue(pinned("org_a", required = true))
-        assertFalse(pinned("", required = true))
-        assertTrue(pinned("", required = false))
-        assertFalse(pinned("org_b", required = false))
+        assertTrue(pinned("org_a"))
+        assertTrue(pinned(""))
+        assertFalse(pinned("org_b"))
 
         // The same rule when the user confirms a changed key.
-        fun trusted(required: Boolean): Boolean {
-            shownOrg.set("")
+        fun trusted(org: String): Boolean {
+            shownOrg.set(org)
             val trust = TrustState().apply { keyChanges[bob] = bobKey }
-            return engine(trust, required).use { it.trustNewKey(creds, bob, bobKey) }
+            return engine(trust).use { it.trustNewKey(creds, bob, bobKey) }
         }
-        assertFalse(trusted(required = true))
-        assertTrue(trusted(required = false))
+        assertTrue(trusted(""))
+        assertFalse(trusted("org_b"))
     }
 
     @Test

@@ -108,6 +108,13 @@ fun BlockNoteEditor(
                 )
             }
         } else {
+            if (effectiveDoc.hasStrokes) {
+                Text(
+                    text = stringResource(R.string.editor_drawings_notice),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             // Formatting toolbar targeting the focused block (top-level or nested).
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -252,6 +259,10 @@ private fun BlockListTree(
     val numberedOrdinals = NoteDocument.numberedListOrdinals(blocks)
     blocks.forEachIndexed { idx, block ->
         val path = parentPath + idx
+        if (idx > 0 && block.boxIndex != blocks[idx - 1].boxIndex) {
+            // The next text box of the page.
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
+        }
         if (block.type == BlockType.DIVIDER) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(start = startIndent, top = 6.dp, bottom = 6.dp),

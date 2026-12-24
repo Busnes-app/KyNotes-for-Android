@@ -2,7 +2,6 @@ package org.kysecurity.notes.core
 
 import org.json.JSONArray
 import org.json.JSONObject
-import org.kysecurity.notes.BuildConfig
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
@@ -173,8 +172,6 @@ class NotesSyncEngine(
     private val identity: IdentityKeyPair,
     val trust: TrustState = TrustState(),
     private val random: SecureRandom = SecureRandom(),
-    /** Krotri always names the organization, so an answer without one is refused there. */
-    private val orgIdRequired: Boolean = BuildConfig.DEFAULT_HOSTED,
     /** Puts [trust] on the disk, or throws. Nothing is written with a key before what decided about it is stored. */
     private val saveTrust: (TrustState) -> Unit = {},
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000 },
@@ -563,7 +560,8 @@ class NotesSyncEngine(
         return freshBytes.contentEquals(validKey(key))
     }
 
-    private fun isOwnOrg(shown: String): Boolean = if (shown.isEmpty()) !orgIdRequired else shown == orgId
+    /** Another organization is refused. An answer may name none: a key envelope opens only for [orgId] anyway. */
+    private fun isOwnOrg(shown: String): Boolean = shown.isEmpty() || shown == orgId
 
     private fun validKey(b64: String): ByteArray? {
         val bytes = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: return null
@@ -1463,7 +1461,7 @@ class NotesSyncEngine(
         trustedSenders[identityDeviceId] = identity.publicKey
 
         val floor = trust.containers[containerId]
-        val stewardsEstablished = floor?.stewardsEstablished == true
+        val stewardsEstablished = floor != null && floor.stewardsEstablished && !floor.foundNobody()
         val initialAuthorized = LinkedHashSet<String>().apply { add(userId) }
         val pendingPins = LinkedHashMap<String, String>()
 
@@ -1520,7 +1518,7 @@ class NotesSyncEngine(
             trustedSenders[pubRecord.deviceId] = pubBytes
         }
 
-        if (!stewardsEstablished) {
+        if (pendingPins.isNotEmpty()) {
             for ((uid, pubB64) in pendingPins) {
                 trust.pinnedStewards.putIfAbsent(uid, pubB64)
             }
@@ -1571,6 +1569,14 @@ class NotesSyncEngine(
                 accepted = maxOf(accepted, env.keyGeneration)
             }
         }
+        if (!stewardsEstablished && pendingPins.isEmpty()) {
+            // Nobody but this person was found. It is their own notebook once a key they wrapped themself opened.
+            // Before that it stays open who the stewards are, so that the next sync can still find them.
+            trust.containers[containerId] = (trust.containers[containerId] ?: ContainerTrustFloor()).copy(
+                stewardsEstablished = accepted > 0L,
+                authorizedStewards = if (accepted > 0L) setOf(userId) else emptySet(),
+            )
+        }
         accept(containerId, accepted, digests)
         return ring
     }
@@ -1600,6 +1606,9 @@ class NotesSyncEngine(
         trust.containers[containerId] = reported[containerId]?.let { floor.retiredBy(it.generation) } ?: floor
         storeTrustForReading()
     }
+
+    /** A record that says "only this person" although no key ever opened: an earlier version stored that when it found nobody. */
+    private fun ContainerTrustFloor.foundNobody() = proven && digests.isEmpty() && authorizedStewards.all { it == userId }
 
     private fun storeTrust() {
         val now = TrustStateCodec.serialize(trust)
@@ -1770,12 +1779,13 @@ class NotesSyncEngine(
     ): List<DecryptedAttachment> {
         val ring = keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
         val remote = client.listObjectAttachments(creds, pageId)
+        val pins = OlderAttachments(creds, containerId, pageId, ring)
         val out = mutableListOf<DecryptedAttachment>()
         for (att in remote) {
             val key = ring[att.keyGeneration] ?: continue
             val metaBytes = runCatching {
                 val raw = Base64.getDecoder().decode(att.metadataCiphertextB64)
-                NoteCrypto.openContent(key, containerId, pageId, ContentKind.ATTACHMENT_META, raw, allowV1 = false).plaintext
+                pins.open(key, "${att.id}/meta", ContentKind.ATTACHMENT_META, raw)
             }.getOrNull() ?: continue
             val meta = runCatching {
                 SharingAndAttachments.parseAttachmentMetaJson(metaBytes)
@@ -1800,43 +1810,78 @@ class NotesSyncEngine(
         containerId: String,
         pageId: String,
         attachment: DecryptedAttachment,
-    ): ByteArray {
-        val expectedDigest = attachment.ciphertextDigest?.takeIf { SharingAndAttachments.isValidSha256Hex(it) }
-            ?: throw GeneralSecurityException("Attachment ${attachment.id} metadata is missing authenticated ciphertext digest")
-        return downloadAttachment(
-            creds = creds,
-            containerId = containerId,
-            pageId = pageId,
-            attachmentId = attachment.id,
-            keyGeneration = attachment.keyGeneration,
-            expectedCiphertextDigest = expectedDigest,
-        )
-    }
+    ): ByteArray = downloadAttachment(
+        creds = creds,
+        containerId = containerId,
+        pageId = pageId,
+        attachmentId = attachment.id,
+        keyGeneration = attachment.keyGeneration,
+        expectedCiphertextDigest = attachment.ciphertextDigest,
+    )
 
+    /** [expectedCiphertextDigest] is the one in the attachment's sealed metadata, or null when it names none:
+     *  the web app has not always written one. The content key and the page still have to match. */
     fun downloadAttachment(
         creds: SessionCredentials,
         containerId: String,
         pageId: String,
         attachmentId: String,
         keyGeneration: Long,
-        expectedCiphertextDigest: String,
+        expectedCiphertextDigest: String?,
     ): ByteArray {
-        if (!SharingAndAttachments.isValidSha256Hex(expectedCiphertextDigest)) {
+        if (expectedCiphertextDigest != null && !SharingAndAttachments.isValidSha256Hex(expectedCiphertextDigest)) {
             throw GeneralSecurityException("Invalid expected ciphertext digest for attachment $attachmentId")
         }
         val ring = keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
         val key = ring[keyGeneration]
             ?: throw GeneralSecurityException("Missing key generation $keyGeneration for attachment $attachmentId")
         val ciphertext = client.downloadAttachment(creds, attachmentId)
-        val actualDigest = SharingAndAttachments.sha256Hex(ciphertext)
-        if (!java.security.MessageDigest.isEqual(
-                actualDigest.toByteArray(StandardCharsets.US_ASCII),
+        if (expectedCiphertextDigest != null && !java.security.MessageDigest.isEqual(
+                SharingAndAttachments.sha256Hex(ciphertext).toByteArray(StandardCharsets.US_ASCII),
                 expectedCiphertextDigest.lowercase().toByteArray(StandardCharsets.US_ASCII),
             )
         ) {
             throw GeneralSecurityException("Downloaded ciphertext digest does not match authenticated metadata for $attachmentId")
         }
-        return NoteCrypto.openContent(key, containerId, pageId, ContentKind.ATTACHMENT, ciphertext, allowV1 = false).plaintext
+        return OlderAttachments(creds, containerId, pageId, ring).open(key, attachmentId, ContentKind.ATTACHMENT, ciphertext)
+    }
+
+    /**
+     * Files from before the format that names their page. Such a file opens only if the page lists its checksum, or
+     * if neither the page nor the notebook has been moved to the new format yet: the same rule as in the web app.
+     */
+    private inner class OlderAttachments(
+        private val creds: SessionCredentials,
+        private val containerId: String,
+        private val pageId: String,
+        private val ring: Map<Long, ByteArray>,
+    ) {
+        private val migrated = trust.containers[containerId]?.migratedV2 == true
+
+        /** Read only when a file needs it. */
+        private val page: ObjectPayload.Page? by lazy {
+            val raw = try {
+                client.readObject(creds, pageId)
+            } catch (e: ApiException) {
+                if (e.verdict == 404) return@lazy null
+                throw e
+            }
+            val key = ring[raw.keyGeneration] ?: throw GeneralSecurityException("Missing key generation ${raw.keyGeneration} for page $pageId")
+            val opened = NoteCrypto.openContent(key, containerId, pageId, ContentKind.OBJECT, raw.bytes, allowV1 = !migrated)
+            PayloadCodec.parse(opened.plaintext.toString(StandardCharsets.UTF_8)) as? ObjectPayload.Page ?: throw GeneralSecurityException("Not a page: $pageId")
+        }
+
+        fun open(key: ByteArray, childId: String, kind: ContentKind, sealed: ByteArray): ByteArray = try {
+            NoteCrypto.openContent(key, containerId, pageId, kind, sealed, allowV1 = false).plaintext
+        } catch (e: GeneralSecurityException) {
+            if (!mayBeOlder(childId, sealed)) throw e
+            NoteCrypto.openContent(key, containerId, pageId, kind, sealed, allowV1 = true).plaintext
+        }
+
+        private fun mayBeOlder(childId: String, sealed: ByteArray): Boolean {
+            val listed = (page ?: return false).legacy ?: return !migrated
+            return listed[childId] == SharingAndAttachments.sha256Hex(sealed)
+        }
     }
 
     fun deleteAttachment(creds: SessionCredentials, pageId: String, attachmentId: String) {
