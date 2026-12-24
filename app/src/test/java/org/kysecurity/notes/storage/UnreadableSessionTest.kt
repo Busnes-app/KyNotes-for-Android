@@ -238,6 +238,17 @@ class UnreadableSessionTest {
         saved = false
         adopted.saveHostedSignIn(alice) { saved = true }
         assertTrue(saved)
+
+        // Without any name it is nobody's to renew, not even when the other side has none either.
+        for (account in listOf(null, alice.account.copy(subject = ""))) {
+            sessions.save(alice.copy(profile = alice.profile.copy(id = ""), account = account).toStoredAccount())
+            val before = file.readBytes()
+            val unnamed = controller()
+            for (next in listOf(alice, bob, alice.copy(profile = alice.profile.copy(id = "")), alice.copy(account = account))) {
+                assertEquals(KeyringLifecycle.ANOTHER_ACCOUNT, refusal(next, unnamed))
+            }
+            assertArrayEquals(before, file.readBytes())
+        }
     }
 
     @Test
