@@ -68,16 +68,16 @@ class KeyGenerationTest {
                     .put(container(other, "Other", 1L, 1L, 1L)).toString().toByteArray()
                 path.endsWith("/members") -> "[]".toByteArray()
                 path.endsWith("/envelopes") -> JSONArray().apply {
-                    for (gen in if (cid == other) listOf(1L) else held) {
-                        put(
-                            JSONObject().put("id", "e$gen").put("deviceId", device).put("keyGeneration", gen)
-                                .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG).put("envelope", b64.encodeToString(envelope(cid, gen))),
-                        )
-                    }
                     for (gen in if (cid == other) emptyList() else classical) {
                         put(
                             JSONObject().put("id", "c$gen").put("deviceId", device).put("keyGeneration", gen)
                                 .put("alg", EnvelopeCrypto.AUTH_ENVELOPE_ALG).put("envelope", b64.encodeToString(classicalEnvelope(cid, gen))),
+                        )
+                    }
+                    for (gen in if (cid == other) listOf(1L) else held) {
+                        put(
+                            JSONObject().put("id", "e$gen").put("deviceId", device).put("keyGeneration", gen)
+                                .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG).put("envelope", b64.encodeToString(envelope(cid, gen))),
                         )
                     }
                 }.toString().toByteArray()
@@ -254,7 +254,7 @@ class KeyGenerationTest {
         assertTrue(sync().waitsForKey)
         assertEquals(1L to 1L, floor())
 
-        // Below the newest accepted key it still opens history, whatever order the server lists them in.
+        // Below the newest accepted key it still opens history, also if the server lists it first.
         held = listOf(3L)
         report(3L)
         pageUnder = 2L
