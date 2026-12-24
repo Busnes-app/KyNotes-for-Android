@@ -18,6 +18,7 @@ echo "$*" >>"$S/calls"
 case "$*" in *"$FREEZE_AT"*) touch "$S/frozen"; exec sleep 20 ;; esac
 case "$*" in
   *getprop*) echo 1 ;;
+  *get-started-user-state*) echo RUNNING_UNLOCKED ;;
   get-serialno) echo emulator-5554 ;;
   *"locksettings verify"*) echo verified ;;
   *"dumpsys trust"*) echo deviceLocked=0 ;;
