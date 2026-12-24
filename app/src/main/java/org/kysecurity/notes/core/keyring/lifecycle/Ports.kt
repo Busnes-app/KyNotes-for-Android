@@ -65,11 +65,12 @@ data class HostedSession(
     /**
      * Whether signing in as [next] continues this session. Any other account has to wait until this one
      * signed out, or its data would stay here with nobody left to delete it. A session that was only
-     * adopted knows at most its user.
+     * adopted knows at most its user; one that doesn't know its person at all renews for nobody.
      */
     fun isRenewedBy(next: HostedSession): Boolean =
         KeyringOriginPolicy.normalizeOrigin(origin) == KeyringOriginPolicy.normalizeOrigin(next.origin) &&
-            if (account != null) account == next.account else profile.id.isBlank() || profile.id == next.profile.id
+            if (account != null) account.subject.isNotBlank() && account == next.account
+            else profile.id.isNotBlank() && profile.id == next.profile.id
 }
 
 data class NativeStart(val authorizeUrl: String, val state: String)
