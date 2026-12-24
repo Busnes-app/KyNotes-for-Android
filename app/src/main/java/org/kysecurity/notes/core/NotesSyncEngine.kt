@@ -15,6 +15,8 @@ data class ContainerTrustFloor(
     val migratedV2: Boolean = false,
     val stewardsEstablished: Boolean = false,
     val authorizedStewards: Set<String> = emptySet(),
+    /** The newest key this phone had opened when the server first named a higher one. Nothing is written with it or an older one again. */
+    val retired: Long = 0,
 )
 
 data class TrustState(
@@ -43,7 +45,8 @@ object TrustStateCodec {
                     .put("sharedGeneration", f.sharedGeneration)
                     .put("migratedV2", f.migratedV2)
                     .put("stewardsEstablished", f.stewardsEstablished)
-                    .put("authorizedStewards", stewardsArr),
+                    .put("authorizedStewards", stewardsArr)
+                    .put("retired", f.retired),
             )
         }
         val pins = JSONObject()
@@ -89,6 +92,7 @@ object TrustStateCodec {
                     migratedV2 = f.optBoolean("migratedV2", false),
                     stewardsEstablished = established,
                     authorizedStewards = stewards.toSet(),
+                    retired = f.optLong("retired", 0),
                 )
             }
         }
@@ -224,8 +228,7 @@ class NotesSyncEngine(
 
     fun syncAll(creds: SessionCredentials): List<NotebookSnapshot> {
         val containers = client.listContainers(creds)
-        reportedGenerations.clear()
-        for (c in containers) reportedGenerations[c.id] = c.keyGeneration
+        observe(containers)
         return overlayPendingEdits(containers.map { syncContainer(creds, it) })
     }
 
@@ -1291,14 +1294,13 @@ class NotesSyncEngine(
         }
         val ring = openContainerRing(creds, remote.id)
         keyrings[remote.id] = ring
-        reportedGenerations[remote.id] = remote.keyGeneration
         // Only a key this phone opened raises the floors. A number the server merely reports would
         // lock the notebook for good if it was wrong.
         val newestHeld = ring.keys.maxOrNull() ?: 0L
         var floor = prev.copy(
             keyGeneration = maxOf(prev.keyGeneration, newestHeld),
-            sharedGeneration = maxOf(prev.sharedGeneration, minOf(remote.sharedGeneration, newestHeld)),
-        )
+            sharedGeneration = maxOf(prev.sharedGeneration, if (newestHeld > 0L) 1L else 0L),
+        ).retiredBy(remote.keyGeneration)
         val updatedFloor = trust.containers[remote.id]
         if (updatedFloor != null && updatedFloor.stewardsEstablished) {
             floor = floor.copy(
@@ -1414,7 +1416,7 @@ class NotesSyncEngine(
             sections = NotebookHierarchy.sortedSections(sections),
             pages = pages,
             unreadableCount = unreadable,
-            waitsForKey = newestHeld < remote.keyGeneration,
+            waitsForKey = newestHeld < remote.keyGeneration || (newestHeld in 1L..floor.retired),
         )
     }
 
@@ -1492,8 +1494,12 @@ class NotesSyncEngine(
 
         val envelopes = client.listEnvelopes(creds, containerId)
         val ring = LinkedHashMap<Long, ByteArray>()
-        for (env in envelopes) {
-            if (env.deviceId != identityDeviceId || env.keyGeneration <= 0L) continue
+        // Post-quantum envelopes first. The older kinds only open keys from before the newest accepted one, as history.
+        val (current, older) = envelopes.partition { it.alg == EnvelopeCrypto.PQ_ENVELOPE_ALG }
+        var newest = floor?.keyGeneration ?: 0L
+        for (env in current + older) {
+            if (env.deviceId != identityDeviceId || env.keyGeneration <= 0L || env.keyGeneration in ring) continue
+            if (env.alg != EnvelopeCrypto.PQ_ENVELOPE_ALG && env.keyGeneration >= newest) continue
             val raw = runCatching { Base64.getDecoder().decode(env.envelopeB64) }.getOrNull() ?: continue
             val senderDeviceId = runCatching { EnvelopeCrypto.envelopeSender(env.alg, raw) }.getOrNull() ?: continue
             val senderPub = trustedSenders[senderDeviceId] ?: continue
@@ -1511,6 +1517,7 @@ class NotesSyncEngine(
             }.getOrNull() ?: continue
             if (ck.size == 32) {
                 ring[env.keyGeneration] = ck
+                newest = maxOf(newest, env.keyGeneration)
             }
         }
         return ring
@@ -1519,9 +1526,23 @@ class NotesSyncEngine(
     /** Handled like the server's own "not now": the edit stays queued with this reason, and the rest goes on. */
     private fun newestKeyMissing() = ApiException(status = 409, code = "newest_key_missing", message = NEWEST_KEY_MISSING)
 
+    /** This floor once the server named [reported]: a number above the newest opened key retires that key. The number itself is never kept. */
+    private fun ContainerTrustFloor.retiredBy(reported: Long) =
+        if (keyGeneration in 1L until reported) copy(retired = maxOf(retired, keyGeneration)) else this
+
+    /** Every notebook list from the server passes here before it is used. */
+    private fun observe(containers: List<RemoteContainer>) {
+        reportedGenerations.clear()
+        for (c in containers) {
+            reportedGenerations[c.id] = c.keyGeneration
+            trust.containers.computeIfPresent(c.id) { _, floor -> floor.retiredBy(c.keyGeneration) }
+        }
+    }
+
     /**
-     * The newest key this phone opened, for writing. Never one older than the server reports: writing
-     * waits until a sync brings that key, or until the server reports the newest opened one again.
+     * The newest key this phone opened, for writing. Never one older than the server reports, and never one
+     * that was retired: once the server named a newer key, writing waits until a sync brings a newer one, also if
+     * the server goes back to the old number. An owner's or administrator's browser makes that key by itself.
      */
     private fun writeKey(
         creds: SessionCredentials,
@@ -1533,14 +1554,13 @@ class NotesSyncEngine(
         } else {
             keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
         }
+        // An engine lives for one action, so a save after a restart has no sync before it: ask. Ask again after a refusal.
+        if (forceRefresh || containerId !in reportedGenerations) observe(client.listContainers(creds))
+        val reported = reportedGenerations.getOrPut(containerId) { 0L }
         val floor = trust.containers[containerId]
         val floorGen = floor?.keyGeneration ?: 0L
-        // An engine lives for one action, so a save after a restart has no sync before it: ask.
-        val reported = reportedGenerations.getOrPut(containerId) {
-            client.listContainers(creds).firstOrNull { it.id == containerId }?.keyGeneration ?: 0L
-        }
         val newestTrustedGen = ring.keys.maxOrNull() ?: 0L
-        if (newestTrustedGen < reported) throw newestKeyMissing()
+        if (newestTrustedGen < reported || newestTrustedGen in 1L..(floor?.retired ?: 0L)) throw newestKeyMissing()
         if (newestTrustedGen == 0L) {
             throw GeneralSecurityException("No key available to write to notebook $containerId")
         }

@@ -1,6 +1,9 @@
 package org.kysecurity.notes.core
 
 import com.sun.net.httpserver.HttpServer
+import org.bouncycastle.crypto.AsymmetricCipherKeyPair
+import org.bouncycastle.crypto.hpke.HPKE
+import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -39,6 +42,8 @@ class KeyGenerationTest {
     @Volatile private var held = listOf(1L)
     @Volatile private var metaUnder = 1L
     @Volatile private var pageUnder = 1L
+    /** Key numbers the server only has in an older kind of envelope. */
+    @Volatile private var classical = emptyList<Long>()
 
     /** Object ID to the key number each accepted save named. */
     private val saves = mutableListOf<Pair<String, Long>>()
@@ -67,6 +72,12 @@ class KeyGenerationTest {
                         put(
                             JSONObject().put("id", "e$gen").put("deviceId", device).put("keyGeneration", gen)
                                 .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG).put("envelope", b64.encodeToString(envelope(cid, gen))),
+                        )
+                    }
+                    for (gen in if (cid == other) emptyList() else classical) {
+                        put(
+                            JSONObject().put("id", "c$gen").put("deviceId", device).put("keyGeneration", gen)
+                                .put("alg", EnvelopeCrypto.AUTH_ENVELOPE_ALG).put("envelope", b64.encodeToString(classicalEnvelope(cid, gen))),
                         )
                     }
                 }.toString().toByteArray()
@@ -113,6 +124,15 @@ class KeyGenerationTest {
         senderDeviceId = device,
     )
 
+    /** The kind before post-quantum envelopes; the app only opens it. */
+    private fun classicalEnvelope(cid: String, gen: Long): ByteArray {
+        val own = X25519PrivateKeyParameters(identity.privateKey, 1)
+        val hpke = HPKE(HPKE.mode_auth, HPKE.kem_X25519_SHA256, HPKE.kdf_HKDF_SHA256, HPKE.aead_CHACHA20_POLY1305)
+        val info = EnvelopeCrypto.classicalContext("kynotes/envelope/v3".toByteArray(), cid, gen, device, device)
+        val sender = hpke.setupAuthS(own.generatePublicKey(), info, AsymmetricCipherKeyPair(own.generatePublicKey(), own))
+        return byteArrayOf(3) + device.toByteArray() + sender.encapsulation + sender.seal(ByteArray(0), keys.getValue(gen))
+    }
+
     private fun container(id: String, name: String, gen: Long, shared: Long, metaKey: Long) = JSONObject()
         .put("id", id).put("kind", "workbook").put("metaVersion", 1L).put("changeSeq", 1L)
         .put("metaCiphertext", b64.encodeToString(seal(keys.getValue(metaKey), id, id, ContentKind.CONTAINER_META, """{"name":"$name","objects":2}""")))
@@ -134,7 +154,7 @@ class KeyGenerationTest {
         }
 
     private fun sync() = engine { it.syncAll(creds) }.first { it.notebook.id == notebook }
-    private fun floor() = trust.containers.getValue(notebook).let { it.keyGeneration to it.sharedGeneration }
+    private fun floor() = trust.containers.getValue(notebook).let { it.keyGeneration to it.retired }
     private fun edit(page: NotePage, cid: String = notebook) = engine { it.savePage(creds, cid, page.copy(title = "Edited")) }
 
     private fun report(gen: Long) {
@@ -145,7 +165,7 @@ class KeyGenerationTest {
     @Test
     fun aReportedNumberWithoutItsKeyIsNotStoredAndLetsNothingBeWrittenUntilTheKeyCame() {
         val page = sync().pages.single()
-        assertEquals(1L to 1L, floor())
+        assertEquals(1L to 0L, floor())
 
         report(2L)
         val waiting = sync()
@@ -170,39 +190,80 @@ class KeyGenerationTest {
         assertEquals(pageId to 2L, saves.last())
         assertTrue(queue.isEmpty())
         assertFalse(sync().waitsForKey)
-        assertEquals(2L to 2L, floor())
+        assertEquals(2L to 1L, floor())
     }
 
     @Test
-    fun writingGoesOnOnceTheServerReportsTheNewestCheckedKeyAgainButNeverBelowIt() {
+    fun aKeyTheServerOnceNamedOutdatedIsNeverWrittenWithAgainAndTheNextKeyEndsTheWait() {
+        val page = sync().pages.single()
+        // One wrong number, seen only by the question a save asks: it is kept with the trust state, not with a sync.
+        report(1_000L)
+        assertTrue(edit(page) is PageSaveOutcome.QueuedOffline)
+        assertEquals("the reported number itself is not stored", 1L to 1L, floor())
+
+        report(1L)
+        assertTrue(sync().waitsForKey)
+        assertTrue(edit(page) is PageSaveOutcome.QueuedOffline)
+        assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, engine { it.flushPendingEditsDetailed(creds) }.keptBack)
+        assertTrue(saves.isEmpty())
+
+        // An owner's or administrator's browser makes the next key.
+        held = listOf(1L, 2L)
+        report(2L)
+        assertFalse(sync().waitsForKey)
+        assertEquals(1, engine { it.flushPendingEditsDetailed(creds) }.flushedCount)
+        assertEquals(listOf(pageId to 2L), saves)
+        assertEquals(2L to 1L, floor())
+    }
+
+    @Test
+    fun theFirstKeyIsRetiredTooIfItIsOlderThanTheReportItCameWith() {
+        report(2L)
+        assertTrue(sync().waitsForKey)
+        assertEquals(1L to 1L, floor())
+    }
+
+    @Test
+    fun aNumberBelowAnOpenedKeyIsRefused() {
         held = listOf(1L, 2L)
         report(2L)
         val page = sync().pages.single()
-        report(1_000_000L)
-        assertTrue(sync().waitsForKey)
-        assertTrue(edit(page) is PageSaveOutcome.QueuedOffline)
-
-        report(2L)
-        assertFalse(sync().waitsForKey)
-        assertTrue(edit(page) is PageSaveOutcome.Saved)
-        assertEquals(listOf(pageId to 2L), saves)
-
         report(1L)
         held = listOf(1L)
         assertThrows(GeneralSecurityException::class.java) { sync() }
         assertThrows(GeneralSecurityException::class.java) { edit(page) }
-        assertEquals(1, saves.size)
-        assertEquals(2L to 2L, floor())
+        assertTrue(saves.isEmpty())
+        assertEquals(2L to 0L, floor())
     }
 
     @Test
-    fun theSharedNumberIsStoredOnlyUpToTheNewestCheckedKey() {
+    fun theSharedNumberIsNotStoredAsReported() {
         sync()
         shared = 9L
         sync()
-        assertEquals(1L to 1L, floor())
         shared = 1L
         assertFalse(sync().waitsForKey)
+        assertEquals(1L, trust.containers.getValue(notebook).sharedGeneration)
+    }
+
+    @Test
+    fun anOlderKindOfEnvelopeOpensOnlyKeysFromBeforeTheNewestAcceptedOne() {
+        // For the newest key, or as the only one, it is not enough: nothing is written under it.
+        classical = listOf(2L)
+        report(2L)
+        assertTrue(sync().waitsForKey)
+        assertEquals(1L to 1L, floor())
+
+        // Below the newest accepted key it still opens history, whatever order the server lists them in.
+        held = listOf(3L)
+        report(3L)
+        pageUnder = 2L
+        metaUnder = 2L
+        val snapshot = sync()
+        assertEquals("Plans", snapshot.notebook.name)
+        assertEquals(1, snapshot.pages.size)
+        assertFalse(snapshot.waitsForKey)
+        assertEquals(3L to 1L, floor())
     }
 
     @Test
@@ -226,7 +287,7 @@ class KeyGenerationTest {
         assertTrue(sync().waitsForKey)
         assertTrue(edit(page) is PageSaveOutcome.QueuedOffline)
         assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, engine { it.flushPendingEditsDetailed(creds) }.keptBack)
-        assertEquals(2L to 2L, floor())
+        assertEquals(2L, trust.containers.getValue(notebook).keyGeneration)
         report(1L)
         assertThrows(GeneralSecurityException::class.java) { sync() }
     }

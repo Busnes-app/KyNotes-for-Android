@@ -651,7 +651,7 @@ class NotesSyncEngineSecurityTest {
                             .put("id", containerId)
                             .put("kind", "workbook")
                             .put("keyGeneration", 1L)
-                            .put("sharedGeneration", 0L)
+                            .put("sharedGeneration", 1L)
                             .put("metaVersion", 1L)
                             .put("changeSeq", 1L)
                             .put("migratedV2", true)
