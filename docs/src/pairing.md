@@ -1,6 +1,8 @@
 # Device pairing
 
-Device pairing links a phone to a signed-in `KyNotes-server` account via `POST /api/v1/devices/register`.
+Pairing by QR code, link or `KR-` review code is **not offered yet**: no screen leads to it, the app asks for no camera permission, and `SignInController` refuses a code. Its code is still in the app, behind the one switch `PAIRING_OFFERED` in `app/build.gradle.kts`. A phone paired with an earlier build keeps working and keeps its own rules for a removed device.
+
+The rest of this page describes the format for developers. Pairing links a phone to a signed-in `KyNotes-server` account via `POST /api/v1/devices/register`.
 
 ## Pairing URI format
 
@@ -21,4 +23,4 @@ When a pairing URI includes a valid `pin`, `FloorTrustManager` validates the ser
 
 ## Krotri review codes (`krotri` brand only)
 
-In the `krotri` brand variants (`krotriPlay`, `krotriGithub`, `krotriFdroid`), `KR-` Crockford review codes (`>= 100` bits) are exchanged exclusively against the compiled-in `https://id.demo.krotri.app/review/pair` endpoint (`ReviewPairing.kt`). Both the returned `origin` and `kynotes://pair` payload must match `https://notes.demo.krotri.app`; malformed `KR-` codes fail closed and normal pairing links for the demo origin are refused. The `kyFdroid` variant leaves review endpoints empty and refuses `KR-` codes.
+In the `krotri` brand variants (`krotriPlay`, `krotriGithub`, `krotriFdroid`), `KR-` Crockford review codes (`>= 100` bits) would be exchanged exclusively against the compiled-in `https://id.demo.krotri.app/review/pair` endpoint (`ReviewPairing.kt`). Both the returned `origin` and `kynotes://pair` payload must match `https://notes.demo.krotri.app`; malformed `KR-` codes fail closed and normal pairing links for the demo origin are refused. The `kyFdroid` variant leaves review endpoints empty and refuses `KR-` codes.

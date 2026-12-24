@@ -203,6 +203,9 @@ class KeyringLifecycle(
     /** Asks the server again if access is paused or the grace period is over, and retries unfinished wipes. */
     fun checkAccess() = post(Event.CheckAccess)
 
+    /** For an open screen, often: closes it once the grace period is over. Until then, and while access is paused, nothing is asked. */
+    fun checkTime() = post(Event.CheckTime)
+
     fun refreshProfile() = post(Event.Refresh)
 
     /** Explicit sign-out: records and runs the local wipe, then a best-effort server logout. */
@@ -262,6 +265,7 @@ class KeyringLifecycle(
             is Event.Succeeded -> succeeded(event)
             is Event.Checked -> checked(event)
             Event.CheckAccess -> checkAccessNow()
+            Event.CheckTime -> if (closeIfOverdue()) probe(checkNotNull(session), restart = true)
             Event.Refresh -> refresh()
             is Event.Profile -> profileFetched(event)
             Event.SignOut -> signOutNow()
@@ -782,9 +786,16 @@ class KeyringLifecycle(
             if (finishWipes() && waiting) setState(KeyringUiState.Idle)
             return
         }
-        // Locked before asking: the retries take minutes, and the confirmation has run out now.
-        if (!held && _state.value is KeyringUiState.Ready && overdue(s)) hold(PAUSED_OUTAGE)
+        closeIfOverdue()
         if (held) probe(s, restart = true)
+    }
+
+    /** True when it closed the session. Before the server is asked: the retries take minutes, and the confirmation has run out now. */
+    private fun closeIfOverdue(): Boolean {
+        val s = session ?: return false
+        if (held || _state.value !is KeyringUiState.Ready || !overdue(s)) return false
+        hold(PAUSED_OUTAGE)
+        return true
     }
 
     /** Asks the server about [s], again with growing gaps while it gives no usable answer. */
@@ -1159,6 +1170,7 @@ class KeyringLifecycle(
         class Succeeded(val identity: SessionIdentity, val order: Long) : Event()
         class Checked(val identity: SessionIdentity, val order: Long, val check: SessionCheck, val last: Boolean) : Event()
         data object CheckAccess : Event()
+        data object CheckTime : Event()
         data object Refresh : Event()
         class Profile(val identity: SessionIdentity, val profile: KeyringProfile) : Event()
         data object SignOut : Event()

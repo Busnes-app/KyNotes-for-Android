@@ -20,6 +20,7 @@ import org.kysecurity.notes.core.keyring.lifecycle.SignOutNotSavedException
 import org.kysecurity.notes.keyring.ServerMode
 import org.kysecurity.notes.storage.AuthMode
 import org.kysecurity.notes.storage.StoredAccount
+import org.kysecurity.notes.ui.browserSignInPossible
 import java.net.InetSocketAddress
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -529,5 +530,46 @@ class SignInControllerTest {
         val deadline = System.currentTimeMillis() + 3000
         while (controller.busy.value && System.currentTimeMillis() < deadline) Thread.sleep(10)
         assertEquals(KeyringLifecycle.WIPES_UNREADABLE, controller.error.value)
+    }
+
+    @Test
+    fun aCodeOrLinkIsRefusedWhilePairingIsNotOffered() {
+        val asked = AtomicInteger()
+        server.createContext("/") { ex ->
+            asked.incrementAndGet()
+            ex.sendResponseHeaders(404, -1)
+            ex.close()
+        }
+        server.start()
+        assertFalse("pairing is not offered yet", BuildConfig.PAIRING_OFFERED)
+        for (offered in listOf(false, true)) {
+            val controller = SignInController(
+                authApi = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true),
+                loadSession = { null },
+                saveSession = { error("nothing is saved") },
+                clearSession = {},
+                pairingOffered = offered,
+                reviewPairUrl = "$origin/review/pair",
+                reviewAppOrigin = origin,
+                allowLoopbackReviewHttp = true,
+                ioDispatcher = Dispatchers.Unconfined,
+                scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            )
+            controller.submitManualPairing("KR-01234-56789-ABCDE-FGHJK")
+            controller.submitManualPairing("")
+            assertEquals("a code is sent only when pairing is offered", if (offered) 1 else 0, asked.get())
+            assertEquals(offered, controller.error.value != null)
+            assertNull(controller.account.value)
+        }
+    }
+
+    @Test
+    fun onlyTheHostedServerCanFinishASignInInTheBrowser() {
+        val hosted = AuthApi.HOSTED_ORIGIN
+        assertTrue(browserSignInPossible(hosted))
+        assertTrue(browserSignInPossible("$hosted/"))
+        for (other in listOf("https://notes.example.test", "https://notes.krotri.app.example.test", "http://notes.krotri.app", "", "x")) {
+            assertFalse(other, browserSignInPossible(other))
+        }
     }
 }

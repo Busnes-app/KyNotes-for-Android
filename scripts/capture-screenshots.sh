@@ -153,13 +153,8 @@ for form in phone tablet; do
     adb -s "$serial" shell am start -W -n org.kysecurity.notes/.MainActivity > /dev/null
     shot 01-signin "$brand"
     if [ "$brand_profile" = krotri ]; then
-      tap "Enter pairing code"
-      shot 02-pair "Pair this device"
-      tap "Back to sign in"
       tap "Try demo"
     else
-      tap "Pair this device with a QR code or link"
-      shot 02-pair "Pair this device"
       adb -s "$serial" shell am force-stop org.kysecurity.notes
       adb -s "$serial" shell am start -W -n org.kysecurity.notes/.MainActivity --ez demo_mode true > /dev/null
     fi
