@@ -33,13 +33,14 @@ apk="app/build/outputs/apk/${apk_dir}/debug/${apk_file}"
 on_exit() {
   local status=$?
   trap - EXIT
-  if [ "$status" -ne 0 ]; then
+  # A frozen emulator has nothing to tell, and every call would wait for its limit.
+  if [ "$status" -ne 0 ] && ADB_LIMIT=${ADB_LIMIT:-10} adb -s "$serial" shell getprop sys.boot_completed > /dev/null 2>&1; then
     local dir="build/screenshots/failed"
     mkdir -p "$dir"
-    ADB_LIMIT=20 adb -s "$serial" exec-out screencap -p > "$dir/$form-last-screen.png" 2>/dev/null || true
-    ADB_LIMIT=20 adb -s "$serial" exec-out cat /sdcard/ui.xml > "$dir/$form-last-ui.xml" 2>/dev/null || true
-    ADB_LIMIT=30 adb -s "$serial" logcat -d > "$dir/$form-logcat.txt" 2>&1 || true
-    ADB_LIMIT=20 adb -s "$serial" shell dumpsys window > "$dir/$form-windows.txt" 2>&1 || true
+    adb -s "$serial" exec-out screencap -p > "$dir/$form-last-screen.png" 2>/dev/null || true
+    adb -s "$serial" exec-out cat /sdcard/ui.xml > "$dir/$form-last-ui.xml" 2>/dev/null || true
+    adb -s "$serial" logcat -d > "$dir/$form-logcat.txt" 2>&1 || true
+    adb -s "$serial" shell dumpsys window > "$dir/$form-windows.txt" 2>&1 || true
   fi
   kill "$emu" 2>/dev/null || true
   exit "$status"
