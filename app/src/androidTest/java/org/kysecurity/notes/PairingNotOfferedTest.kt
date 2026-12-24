@@ -56,6 +56,19 @@ class PairingNotOfferedTest {
         assertFalse("$asksFor", android.Manifest.permission.CAMERA in asksFor)
     }
 
+    /** The real button for the real hosted server. A test build isn't verified for it, so no browser opens here;
+     *  the rest of this sign-in runs in KeyringLockGateInstrumentedTest. */
+    @Test
+    fun theHostedSignInIsItsOwnAndNotPairing() {
+        if (!BuildConfig.DEFAULT_HOSTED) return
+        ActivityScenario.launch(MainActivity::class.java).use {
+            click(app.getString(R.string.signin_with_account, BuildConfig.ACCOUNT_BRAND_NAME))
+            await(app.getString(R.string.keyring_unverified_build_title))
+            assertNothingAboutPairing()
+            assertFalse(app.getString(R.string.signin_sso_unavailable, BuildConfig.BRAND_NAME) in texts())
+        }
+    }
+
     @Test
     fun aSelfHostedServerWithSingleSignOnIsExplained() {
         if (BuildConfig.DEFAULT_HOSTED) return // has no address entry
@@ -76,7 +89,7 @@ class PairingNotOfferedTest {
 
     private fun assertNothingAboutPairing() {
         val shown = texts()
-        assertEquals("$shown", emptyList<String>(), shown.filter { Regex("pair|QR|scan|code", RegexOption.IGNORE_CASE).containsMatchIn(it) })
+        assertEquals("$shown", emptyList<String>(), shown.filter { Regex("pair|\\bQR\\b|scan|code", RegexOption.IGNORE_CASE).containsMatchIn(it) })
     }
 
     private fun serve() {

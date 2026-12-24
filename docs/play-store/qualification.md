@@ -18,3 +18,7 @@
 2. Configure `KY_RELEASE_KEYSTORE_BASE64`, `KY_RELEASE_STORE_PASSWORD`, `KY_RELEASE_KEY_ALIAS`, and `KY_RELEASE_KEY_PASSWORD` in the GitHub `release` environment and pin the certificate SHA-256 in `gradle/release-signing-cert-sha256.txt` via a reviewed PR.
 3. Add Play App Signing SHA-256 and GitHub/F-Droid release certificate SHA-256 to `ky-kubernetes/cell/apps/android-signers.json` for `kynotes` once hosted keyring PR lands.
 4. Run staging UAT (hosted keyring sign-in + offline drafts + `Try demo`), then dispatch `.github/workflows/release.yml` on `main` with the `version` input (never push release tags by hand).
+
+## Release conditions
+- **Ky brand (`kyFdroid`):** no release until single sign-on at a self-hosted server works without pairing, unless the owner decides otherwise. Until then nobody whose server uses single sign-on can sign in to that app. The Krotri brand is not affected.
+
