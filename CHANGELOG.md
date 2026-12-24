@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Pairing by QR code, pairing link or review code is not offered yet and will come later. The app no longer asks for the camera. Phones paired already keep working. If a self-hosted server uses single sign-on, the app now says that it can't sign in there yet.
 - An unexpected server answer or an outage no longer deletes notes, drafts, keys or the sign-in on this phone. Access pauses instead, after a refusal, or when the server hasn't confirmed this phone since its last restart or for 24 hours; the phone's date and time settings play no part. It opens again as soon as the server answers. Only signing out, or a revocation of this phone that two server answers confirm, deletes one account's data. A deletion that can't finish is finished later, and the app says so.
 - A phone paired by QR code deletes its copy once the server confirms twice that the account no longer exists or was disabled. Until now it kept the copy. The app asks at every start and when you come back to it.
 - Only the account on this phone can sign in again while its session is paused. Anybody else has to wait until it signed out. Signing out now asks first and says that notes not sent yet are lost.
@@ -20,7 +21,7 @@
 - Link the private vulnerability reporting form from the security policy.
 
 - Initial Android scaffold (`org.kysecurity.notes`) with `play` (Krotri Notes / Heather), `github`, and `fdroid` (KyNotes / Busnes) channel flavors.
-- Hosted (OIDC browser + QR pairing) and self-hosted (email-first PBKDF2 password-derived login) sign-in flows with Keystore-sealed session storage and TLS certificate floor enforcement.
+- Hosted (OIDC browser) and self-hosted (email-first PBKDF2 password-derived login) sign-in flows with Keystore-sealed session storage and TLS certificate floor enforcement.
 - Foldable-ready Material 3 + Jetpack Compose shell with Settings (Account, Phones & apps, Appearance, About).
 - Post-quantum end-to-end crypto core (`PqCrypto`, `IdentityCrypto`, `EnvelopeCrypto`, `LinkCrypto`, `NoteCrypto`) verified against all `KyNotes-server` protocol test vectors, plus `IdentityVault` Keystore sealing and password identity unlock/creation.
 - Encrypted notebooks, section groups, sections, and rich-text `kynotes.blocknote.v1` page editor with sync, HTTP 409 conflict-copy recovery, Keystore-sealed offline cache (`EncryptedNoteCache`), on-device search (`LocalSearch`), and real `KyNotes-server` integration tests in CI.

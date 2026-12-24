@@ -4,12 +4,11 @@
 
 - **Cleartext or redirect refused:** KyNotes requires HTTPS (`usesCleartextTraffic="false"`), disables HTTP redirects, and trusts Android system CAs only. Confirm the server origin uses `https://` with no path, query, fragment, or userinfo.
 - **Certificate floor failure (`CertificateException`):** Every certificate in the server's validated chain must use RSA >= 2048 bits or EC >= 256 bits, and every verified non-anchor certificate must use a SHA-2 or stronger signature (including RSASSA-PSS digest and MGF1 parameters). Replace weak certificates on the server or proxy.
-- **Pinned leaf mismatch:** If you paired with a `pin=sha256/...` value and the server's leaf certificate rotated, generate a fresh `kynotes://pair` QR code from an active session.
+- **Pinned leaf mismatch:** A phone paired earlier with a `pin=sha256/...` value refuses the server once its leaf certificate was replaced. Sign out and sign in again with your password; notes not sent yet are lost with it, so copy them out first.
 
-## Pairing code rejected
+## "This server signs you in through single sign-on"
 
-- Verify the URI matches `kynotes://pair?host=https://...&token=<payload>.<hmac>[&pin=sha256/<b64>]` with no extra query parameters.
-- `KR-` review codes are supported only in the `krotri` brand variants (`krotriPlay`, `krotriGithub`, `krotriFdroid`) against the compiled-in demo review endpoint and are refused in `kyFdroid` builds.
+- The app can't finish a single sign-on (SSO) at a self-hosted server yet. Use the server's web page until it can. Accounts with a password sign in as usual.
 
 ## Colleague key-change prompt
 

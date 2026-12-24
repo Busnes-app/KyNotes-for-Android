@@ -101,6 +101,9 @@ android {
         buildConfigField("boolean", "ALLOW_SCREENSHOTS", "false")
         // Wave 3 hosted keyring origin & issuer pins (staging buildType overrides to staging hosts).
         buildConfigField("boolean", "IS_STAGING", "false")
+        // Pairing by QR code, link or review code. The one switch for the screens and the controller; "true"
+        // also needs the CAMERA line in AndroidManifest.xml removed. Phones paired already are not affected.
+        buildConfigField("boolean", "PAIRING_OFFERED", "false")
         buildConfigField("String", "HOSTED_ORIGIN", "\"https://notes.krotri.app\"")
         buildConfigField("String", "HOSTED_ISSUER", "\"https://id.krotri.app\"")
         manifestPlaceholders["keyringCallbackHost"] = "notes.krotri.app"

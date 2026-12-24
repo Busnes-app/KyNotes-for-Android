@@ -98,6 +98,7 @@ class SignInController(
      * ordinary identity/engine, and a denied one is never saved or published.
      */
     private val advertisesKeyring: (origin: String, pin: String?) -> ServerMode = { _, _ -> ServerMode.ORDINARY },
+    private val pairingOffered: Boolean = BuildConfig.PAIRING_OFFERED,
     private val reviewPairUrl: String = BuildConfig.REVIEW_PAIR_URL,
     private val reviewAppOrigin: String = BuildConfig.REVIEW_APP_ORIGIN,
     private val allowLoopbackReviewHttp: Boolean = false,
@@ -356,7 +357,7 @@ class SignInController(
         reviewPairUrl: String = this.reviewPairUrl,
         reviewAppOrigin: String = this.reviewAppOrigin,
     ) {
-        if (_busy.value) return
+        if (!pairingOffered || _busy.value) return
         when (val route = ManualPairRouter.route(raw, reviewPairUrl, reviewAppOrigin, allowLoopbackReviewHttp)) {
             is ManualPairRoute.Rejected -> {
                 _error.value = when (route.reason) {
