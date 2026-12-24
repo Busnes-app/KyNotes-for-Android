@@ -24,7 +24,11 @@ fi
 #    cannot let the emulator's default 30s screen timeout auto-lock the device before tests start.
 ./gradlew --no-daemon "$@" "assemble${variant}Debug" "assemble${variant}DebugAndroidTest"
 
-# 2) Keep the emulator display permanently awake and disable auto-lock for the test run.
+# 2) Wait until the emulator's first start is really over, so that nothing of it runs into the tests.
+ready="$(dirname "${BASH_SOURCE[0]}")/emulator-ready.sh"
+sh "$ready" settle
+
+#    Keep the emulator display permanently awake and disable auto-lock for the test run.
 adb shell settings put global hide_error_dialogs 1 </dev/null
 adb shell svc power stayon true </dev/null
 adb shell settings put global stay_on_while_plugged_in 7 </dev/null
@@ -55,10 +59,14 @@ adb shell wm dismiss-keyguard </dev/null || true
 adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null
 adb shell dumpsys power </dev/null | grep 'mWakefulness=Awake' > /dev/null
 
-# 4) Run the keyring lock-gate and Keystore device suites (APKs already assembled above).
+# 4) hide_error_dialogs only stops new windows. One of the launcher that was already open covered
+#    every screen of the tests (run 51541381851). A window of ours is never closed.
+sh "$ready" windows
+
+# 5) Run the keyring lock-gate and Keystore device suites (APKs already assembled above).
 #    They take under a minute in CI; Gradle would wait forever for a frozen emulator.
 with_limit "${DEVICE_TEST_LIMIT:-600}" ./gradlew --no-daemon "$@" "connected${variant}DebugAndroidTest" \
   -Pandroid.testInstrumentationRunnerArguments.class=org.kysecurity.notes.KeyringLockGateInstrumentedTest,org.kysecurity.notes.KeyringDeviceProofTest,org.kysecurity.notes.UnreadableAccountTest
 
-# 5) Confirm the emulator stayed unlocked throughout the entire test run.
+# 6) Confirm the emulator stayed unlocked throughout the entire test run.
 adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null
