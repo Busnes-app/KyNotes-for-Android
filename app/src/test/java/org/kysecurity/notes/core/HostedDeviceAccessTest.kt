@@ -7,6 +7,7 @@ import kotlinx.coroutines.SupervisorJob
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -234,9 +235,80 @@ class HostedDeviceAccessTest {
             assertTrue("$told", told.message.orEmpty().contains("may be left"))
             assertTrue(delete !in lines())
         }
+        // The server names another number than the key was sealed for: no such key exists.
+        val other = create(Answer(200, """{"keyGeneration":7}"""), Answer(200, "[${created.replace("\"keyGeneration\":0", "\"keyGeneration\":7")}]"))
+        assertTrue("$other", other.message.orEmpty().contains("may be left"))
         // It could not be deleted.
         answers[delete] = refusal(403, "reauthentication_required")
         assertTrue(create(Answer(502, "<html>"), Answer(200, "[$created]")).message.orEmpty().contains("may be left"))
+    }
+
+    @Test
+    fun aNewNotebookNeverTakesThePlaceOfOneThePhoneKnows() {
+        val rotation = "POST /api/v1/containers/$notebook/key-rotations"
+        val known = ContainerTrustFloor(
+            keyGeneration = 3L, sharedGeneration = 1L, migratedV2 = true, stewardsEstablished = true,
+            authorizedStewards = setOf("usr_other"), retired = 2L, digests = mapOf(3L to "ab"),
+        )
+        answers["GET /api/v1/containers"] = Answer(200, "[$created]")
+        for (step in listOf(Answer(200, """{"keyGeneration":1}"""), Answer(502, "<html>"))) {
+            for (id in listOf(notebook, "../$notebook")) {
+                asked.clear()
+                answers["POST /api/v1/containers"] = Answer(201, created.replace(notebook, id))
+                answers[rotation] = step
+                val trust = TrustState()
+                trust.containers[notebook] = known
+                var saved = 0
+                NotesSyncEngine(client, user, dev, "org-1", IdentityCrypto.generatePqIdentity(random = rng), trust, rng, saveTrust = { saved++ })
+                    .use { e -> assertThrows(IOException::class.java) { e.createNotebook(creds, "Plans") } }
+                assertEquals(mapOf(notebook to known), trust.containers.toMap())
+                assertEquals(0, saved)
+                assertEquals("neither keyed nor deleted", listOf("POST /api/v1/containers"), lines())
+            }
+        }
+    }
+
+    @Test
+    fun theAppMayEndAtAnyStepOfANewNotebook() {
+        val identity = IdentityCrypto.generatePqIdentity(random = rng)
+        val rotation = "POST /api/v1/containers/$notebook/key-rotations"
+        val name = "PATCH /api/v1/containers/$notebook"
+        var disk = TrustStateCodec.serialize(TrustState())
+        fun engine(save: (TrustState) -> Unit = { disk = TrustStateCodec.serialize(it) }) =
+            NotesSyncEngine(client, user, dev, "org-1", identity, TrustStateCodec.parse(disk, user), rng, saveTrust = save)
+        fun list(gen: Int) =
+            """[{"id":"$notebook","kind":"workbook","keyGeneration":$gen,"sharedGeneration":$gen,"metaVersion":0,"changeSeq":1,"metaCiphertext":""}]"""
+        answers["POST /api/v1/containers"] = Answer(201, created)
+        answers["GET /api/v1/containers/$notebook/members"] =
+            Answer(200, """[{"userId":"$user","username":"alice","role":"owner","approved":true}]""")
+        answers["GET /api/v1/containers/$notebook/changes"] = Answer(200, """{"changes":[],"nextCursor":"0","hasMore":false}""")
+        answers["GET /api/v1/containers/$notebook/envelopes"] = Answer(200, "[]")
+        var atRotation = ""
+        var atName = ""
+        live[rotation] = { atRotation = disk; Answer(200, """{"keyGeneration":1}""") }
+        live[name] = { atName = disk; Answer(200) }
+        engine().use { it.createNotebook(creds, "Plans") }
+        fun floor() = TrustStateCodec.parse(disk, user).containers[notebook]
+
+        // Before the server had the key: its blank notebook is no step back.
+        disk = atRotation
+        assertNull(floor())
+        answers["GET /api/v1/containers"] = Answer(200, list(0))
+        assertEquals(notebook, engine().use { it.syncAll(creds) }.single().notebook.id)
+
+        // The server has the key, and the phone could not store that: its own envelope opens the notebook.
+        disk = atRotation
+        asked.clear()
+        answers["GET /api/v1/containers"] = Answer(200, list(1))
+        engine(save = { throw IOException("The app ended") }).use { e -> assertThrows(IOException::class.java) { e.createNotebook(creds, "Plans") } }
+        assertTrue("nothing is written with it", name !in lines())
+        live["GET /api/v1/containers/$notebook/envelopes"] = { Answer(200, "[${sentEnvelope().put("id", "env_1")}]") }
+        assertFalse(engine().use { it.syncAll(creds) }.single().waitsForKey)
+        assertEquals(1L, floor()?.keyGeneration)
+
+        // Stored: before the name was sent.
+        disk = atName
+        assertEquals(1L to setOf(1L), floor()?.let { it.keyGeneration to it.digests.keys })
     }
 
     @Test

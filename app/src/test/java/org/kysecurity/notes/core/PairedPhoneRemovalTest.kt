@@ -416,6 +416,9 @@ class PairedPhoneRemovalTest {
             contentKey = ByteArray(32).also(rng::nextBytes), recipientPublicKey = keys.publicKey, orgId = "org-1", containerId = notebook,
             generation = 1L, recipientDeviceId = dev, senderPrivateKey = keys.privateKey, senderDeviceId = dev,
         )
+        answers["GET /api/v1/containers"] = {
+            Answer(200, """[{"id":"$notebook","kind":"workbook","metaVersion":1,"changeSeq":1,"keyGeneration":1,"sharedGeneration":1}]""")
+        }
         answers["GET /api/v1/containers/$notebook/members"] = { Answer(200, "[]") }
         answers["GET /api/v1/containers/$notebook/envelopes"] = {
             Answer(200, """[{"id":"e1","deviceId":"$dev","keyGeneration":1,"alg":"${EnvelopeCrypto.PQ_ENVELOPE_ALG}","envelope":"${Base64.getEncoder().encodeToString(envelope)}"}]""")

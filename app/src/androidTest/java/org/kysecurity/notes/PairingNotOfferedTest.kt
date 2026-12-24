@@ -49,10 +49,8 @@ class PairingNotOfferedTest {
             await(app.getString(if (BuildConfig.DEFAULT_HOSTED) R.string.signin_try_demo else R.string.signin_continue))
             assertNothingAboutPairing()
         }
-        val asksFor = app.packageManager.getPackageInfo(
-            app.packageName,
-            PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()),
-        ).requestedPermissions.orEmpty().toList()
+        @Suppress("DEPRECATION") // Its successor needs Android 13; the app runs from 12 on.
+        val asksFor = app.packageManager.getPackageInfo(app.packageName, PackageManager.GET_PERMISSIONS).requestedPermissions.orEmpty().toList()
         assertFalse("$asksFor", android.Manifest.permission.CAMERA in asksFor)
     }
 

@@ -7,13 +7,11 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
-import java.security.GeneralSecurityException
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
@@ -157,9 +155,8 @@ class KeyChangeTest {
         changed.set(true)
         NotesSyncEngine(client, alice, aliceDevice, orgId, aliceId, trust, rng).use { engine ->
             engine.syncAll(creds)
-            assertThrows(GeneralSecurityException::class.java) {
-                engine.savePage(creds, containerId, cached.copy(title = "Sealed to a key nobody confirmed"))
-            }
+            val waits = engine.savePage(creds, containerId, cached.copy(title = "Sealed to a key nobody confirmed"))
+            assertEquals(NotesSyncEngine.NEWEST_KEY_MISSING, (waits as PageSaveOutcome.QueuedOffline).reason)
             assertEquals("Nothing is sealed under an unconfirmed changed key", 0, uploads.get())
             assertEquals(bobNewKey, trust.keyChanges[bob])
             assertNull("A key change clears the verified mark", trust.verifiedStewards[bob])
@@ -180,6 +177,59 @@ class KeyChangeTest {
             assertTrue(saved is PageSaveOutcome.Saved)
             assertEquals(1, uploads.get())
         }
+    }
+
+    /** Krotri always names the organization; other servers may leave it out. */
+    @Test
+    fun aColleagueWithoutAnOrganizationCountsOnlyWhereNoneIsRequired() {
+        val alice = Ids.mint("usr", rng)
+        val aliceDevice = Ids.mint("dev", rng)
+        val bob = Ids.mint("usr", rng)
+        val containerId = Ids.mint("cnt", rng)
+        val bobKey = b64.encodeToString(IdentityCrypto.generatePqIdentity(random = rng).publicKey)
+        val shownOrg = java.util.concurrent.atomic.AtomicReference("")
+        server.createContext("/api/v1/") { ex ->
+            val path = ex.requestURI.path
+            val body = when {
+                path.endsWith("/containers") -> JSONArray().put(
+                    JSONObject().put("id", containerId).put("kind", "workbook")
+                        .put("changeSeq", 1L).put("keyGeneration", 1L).put("sharedGeneration", 1L),
+                ).toString()
+                path.endsWith("/members") -> JSONArray()
+                    .put(JSONObject().put("userId", bob).put("username", "bob").put("role", "owner").put("approved", true)).toString()
+                path.endsWith("/identity") -> JSONObject().put("deviceId", "dev_bob").put("orgId", shownOrg.get())
+                    .put("publicKey", bobKey).put("wrapAlg", "aes-256-gcm").toString()
+                path.endsWith("/envelopes") -> "[]"
+                else -> """{"changes":[],"nextCursor":"1","hasMore":false}"""
+            }.toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+        val creds = SessionCredentials(origin, null, "sess", "csrf")
+        fun engine(trust: TrustState, required: Boolean) =
+            NotesSyncEngine(client, alice, aliceDevice, "org_a", IdentityCrypto.generatePqIdentity(random = rng), trust, rng, required)
+        fun pinned(org: String, required: Boolean): Boolean {
+            shownOrg.set(org)
+            val trust = TrustState()
+            // Nothing can be opened here; only who counts as a colleague matters.
+            engine(trust, required).use { runCatching { it.syncAll(creds) } }
+            return bob in trust.pinnedStewards
+        }
+        assertTrue(pinned("org_a", required = true))
+        assertFalse(pinned("", required = true))
+        assertTrue(pinned("", required = false))
+        assertFalse(pinned("org_b", required = false))
+
+        // The same rule when the user confirms a changed key.
+        fun trusted(required: Boolean): Boolean {
+            shownOrg.set("")
+            val trust = TrustState().apply { keyChanges[bob] = bobKey }
+            return engine(trust, required).use { it.trustNewKey(creds, bob, bobKey) }
+        }
+        assertFalse(trusted(required = true))
+        assertTrue(trusted(required = false))
     }
 
     @Test

@@ -88,7 +88,7 @@ class SourceRulesTest {
             val text = f.readText()
             Regex("""\b(trustStore|noteCache)\.save\(""").findAll(text).map { f.name to enclosingCalls(text, it.range.first) }.toList()
         }
-        assertEquals("a new caller belongs here once it is guarded", listOf("AppShell.kt", "AppShell.kt", "AppShell.kt", "ColleagueKeys.kt"), writes.map { it.first }.sorted())
+        assertEquals("a new caller belongs here once it is guarded", listOf("AppShell.kt", "AppShell.kt", "AppShell.kt", "AppShell.kt", "ColleagueKeys.kt"), writes.map { it.first }.sorted())
         for ((file, enclosing) in writes) {
             assertTrue("$file: $enclosing", enclosing.any { Regex("""\.writeIfCurrent\((sessionEpoch|epoch)\)$""").containsMatchIn(it) })
         }

@@ -417,6 +417,8 @@ class AccountSwitchTest {
                     uploads += ex.requestBody.readBytes()
                     """{"version":2,"commitReceipt":"r"}"""
                 }
+                path == "/api/v1/containers" ->
+                    """[{"id":"$container","kind":"workbook","metaVersion":1,"changeSeq":1,"keyGeneration":1,"sharedGeneration":1}]"""
                 path.endsWith("/members") -> """[{"userId":"$alice","username":"alice","role":"owner","approved":true}]"""
                 path.endsWith("/envelopes") -> JSONArray().put(
                     JSONObject().put("id", "env_1").put("deviceId", DEVICE).put("keyGeneration", 1L)

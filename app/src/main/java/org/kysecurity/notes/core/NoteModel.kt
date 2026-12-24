@@ -61,6 +61,8 @@ data class NotebookSnapshot(
     val sections: List<Section>,
     val pages: List<NotePage>,
     val unreadableCount: Int = 0,
+    /** The server reports a newer key than this phone opened: readable, but edits wait. */
+    val waitsForKey: Boolean = false,
 )
 
 sealed interface ObjectPayload {
