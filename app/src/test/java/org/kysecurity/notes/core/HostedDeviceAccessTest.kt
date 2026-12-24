@@ -132,6 +132,74 @@ class HostedDeviceAccessTest {
         assertNull(controller.account.value)
     }
 
+    @Test
+    fun aPairedPhoneIsErasedOnlyOnceTwoEndpointsSayThatItWasRemoved() {
+        val saved = StoredAccount(
+            origin = origin, pin = null, authMode = AuthMode.PAIRED_DEVICE, userId = "usr-1",
+            username = "alice", role = "paired device", sessionCookie = "", csrfToken = "", deviceId = "dev-1",
+            deviceSecret = "sec-1", deviceFingerprint = "fp-1", devicePrivateKeyB64 = "priv-1",
+        )
+        val steps = LinkedBlockingQueue<String>()
+        var recordable = true
+        fun controller(account: StoredAccount = saved) = SignInController(
+            authApi = api,
+            loadSession = { account },
+            saveSession = {},
+            clearSession = {},
+            recordSignOut = { steps += "sign-out" },
+            recordRemoval = { if (recordable) steps += "record ${it.deviceId}" else throw IOException("full") },
+            finishWipes = { steps += "delete"; true },
+            wipesUnreadable = { false },
+            advertisesKeyring = { _, _ -> ServerMode.UNKNOWN },
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            ioDispatcher = Dispatchers.Unconfined, // everything has happened when the request returns
+        )
+        val list = "GET /api/v1/containers"
+        val pending = "GET /api/v1/sync/pending"
+        val identity = "GET /api/v1/me/identity"
+        val removed = refusal(401, "device_revoked")
+        fun refuse(a: Answer, b: Answer, c: Answer) {
+            answers[list] = a
+            answers[pending] = b
+            answers[identity] = c
+            assertThrows(IOException::class.java) { client.listContainers(creds) }
+        }
+
+        val controller = controller()
+        val others = listOf(
+            Answer(200, "[]"), Answer(503), Answer(401, "<html>"), Answer(404), refusal(403, "device_revoked"), refusal(403, "org_not_active"),
+            refusal(401, "unauthenticated"), refusal(401, "session_revoked"), refusal(401, "session_expired"), refusal(401, "device_expired"),
+        )
+        for (other in others) {
+            if (other.status != 200) refuse(other, removed, removed)
+            refuse(removed, other, removed)
+            refuse(removed, removed, other)
+        }
+        recordable = false
+        refuse(removed, removed, removed)
+        assertEquals("nothing is deleted", emptyList<String>(), steps.toList())
+        assertEquals("dev-1", controller.account.value?.deviceId)
+
+        // Another sign-in than the one the server refused stays. (Each asks for itself at its start.)
+        recordable = true
+        answers[pending] = Answer(503)
+        controller(saved.copy(deviceSecret = "sec-2"))
+        refuse(removed, removed, removed)
+        answers[pending] = Answer(503)
+        controller(saved.copy(origin = "http://localhost:${server.address.port}"))
+        refuse(removed, removed, removed)
+        assertEquals(emptyList<String>(), steps.toList())
+
+        answers[pending] = Answer(503)
+        val last = controller()
+        refuse(removed, removed, removed)
+        assertEquals("the server needs no word of it", listOf("record dev-1", "delete"), steps.toList())
+        assertNull(last.account.value)
+        assertEquals(SignInController.PHONE_REMOVED, last.error.value)
+        refuse(removed, removed, removed)
+        assertEquals("once", 2, steps.size)
+    }
+
     private fun engine(identity: IdentityKeyPair = IdentityCrypto.generatePqIdentity(random = rng)) =
         NotesSyncEngine(client, user, dev, "org-1", identity, TrustState(), rng)
 

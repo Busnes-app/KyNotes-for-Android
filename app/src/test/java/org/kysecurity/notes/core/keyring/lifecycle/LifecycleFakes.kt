@@ -45,6 +45,8 @@ internal object Fx {
 }
 
 internal class FakeServer : KeyringServer {
+    /** Who signs in, as the identity server names them. */
+    var subject = Fx.SUB
     var startCount = 0
     var lastFresh = false
     var lastKeyringPk = ""
@@ -117,7 +119,7 @@ internal class FakeServer : KeyringServer {
         handoffExpected = true,
         issuer = Fx.ISSUER,
         orgId = Fx.ORG,
-        userId = Fx.SUB,
+        userId = subject,
         clientId = Fx.CLIENT,
         redirectUri = "${Fx.ORIGIN}/auth/android/callback",
         code = "auth-code-77",
@@ -262,6 +264,11 @@ internal class FakeApp : HostedAppPort {
         persistError?.let { throw it }
         persisted = session
         persistCount++
+    }
+
+    override fun saveSignIn(session: HostedSession, save: () -> Unit) {
+        check(recordedWipes.isEmpty()) { KeyringLifecycle.WIPE_UNFINISHED }
+        save()
     }
 
     override fun dropSavedSession(session: HostedSession): Boolean {

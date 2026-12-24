@@ -561,6 +561,11 @@ class KeyringLifecycle(
             setState(locked(wipeProblem(), e.session.origin))
             return
         }
+        if (session?.isRenewedBy(e.session) == false) {
+            dispose(e)
+            setState(locked(ANOTHER_ACCOUNT, e.session.origin))
+            return
+        }
         val f = newFence()
         verifying = e.session
         val seal = vault.beginSeal(e.scope)
@@ -614,9 +619,11 @@ class KeyringLifecycle(
                     return
                 }
                 try {
-                    vault.commit(sealed)
-                    refreshCached()
-                    commitSession(e.session)
+                    app.saveSignIn(e.session) {
+                        vault.commit(sealed)
+                        refreshCached()
+                        commitSession(e.session)
+                    }
                 } catch (x: Exception) {
                     runCatching { app.unpublish() }
                     vault.discard(e.ownerId)
@@ -1168,6 +1175,7 @@ class KeyringLifecycle(
             "This account uses a legacy encryption identity that cannot be unlocked with the suite keyring."
         const val PAUSED_REFUSED = "Your session ended. Sign in again with the same account. Your notes and drafts are still on this device."
         const val PAUSED_OUTAGE = "The server has to confirm this device after a restart, and at least once every 24 hours. Your notes and drafts are still on this device and open as soon as it does."
+        const val ANOTHER_ACCOUNT = "This phone still holds the notes of another account. Sign in with that account, or sign out first."
         const val WIPE_UNFINISHED = "Some data of a signed-out account could not be deleted yet. The app will finish this later, before the next sign-in."
         const val WIPES_UNREADABLE = "The list of signed-out accounts on this device is damaged, so the app can't delete their data or sign in. " +
             "Clear this app's storage in Android's settings, then sign in again. Notes on the server are safe. Drafts on this device that were not sent are lost."

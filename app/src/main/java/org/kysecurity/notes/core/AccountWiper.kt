@@ -57,7 +57,12 @@ fun deleteDurably(file: File, syncDir: (File) -> Unit = ::syncDirectory): Boolea
     deleteWithTemp(file) && runCatching { file.parentFile?.let { syncOrThrow(it, syncDir) } }.isSuccess
 
 /** One account's sign-in on this device. [hosted] accounts also own the cached keyring subkey. */
-data class WipeTarget(val origin: String, val userId: String, val deviceId: String, val hosted: Boolean)
+data class WipeTarget(val origin: String, val userId: String, val deviceId: String, val hosted: Boolean) {
+    companion object {
+        /** All accounts' data. Only the person asks for this, when the saved session can't say whose it is. */
+        val EVERYTHING = WipeTarget("*", "*", "*", hosted = true)
+    }
+}
 
 /**
  * The durable list of accounts whose local data must go. A wipe is recorded before anything is
@@ -102,7 +107,7 @@ class AccountWiper(
     /** True if this sign-in is due for deletion and must not be restored. */
     @Synchronized
     fun covers(origin: String, userId: String, deviceId: String): Boolean = try {
-        read().any { it.origin == origin && it.userId == userId && it.deviceId == deviceId }
+        read().any { it == WipeTarget.EVERYTHING || (it.origin == origin && it.userId == userId && it.deviceId == deviceId) }
     } catch (_: Exception) {
         true
     }

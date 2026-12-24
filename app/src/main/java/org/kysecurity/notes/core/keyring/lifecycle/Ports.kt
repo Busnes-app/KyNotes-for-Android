@@ -61,6 +61,16 @@ data class HostedSession(
     val verified: PhoneTime? = null,
 ) {
     val identity: SessionIdentity get() = SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token)
+
+    /**
+     * Whether signing in as [next] continues this session. Any other account has to wait until this one
+     * signed out, or its data would stay here with nobody left to delete it. A session that was only
+     * adopted knows at most its user; one that doesn't know its person at all renews for nobody.
+     */
+    fun isRenewedBy(next: HostedSession): Boolean =
+        KeyringOriginPolicy.normalizeOrigin(origin) == KeyringOriginPolicy.normalizeOrigin(next.origin) &&
+            if (account != null) account.subject.isNotBlank() && account == next.account
+            else profile.id.isNotBlank() && profile.id == next.profile.id
 }
 
 data class NativeStart(val authorizeUrl: String, val state: String)
@@ -120,6 +130,13 @@ sealed class VerifyOutcome {
  */
 interface HostedAppPort {
     fun persistSession(session: HostedSession)
+
+    /**
+     * Runs [save], which saves [session] as a new sign-in, while no noted wipe is left and none can be noted.
+     * Throws without running it if one is unfinished: that wipe could later take what [save] saves. Throws too
+     * unless the phone holds no account or one that [session] renews ([HostedSession.isRenewedBy]).
+     */
+    fun saveSignIn(session: HostedSession, save: () -> Unit)
 
     /**
      * Deletes the saved copy of [session] and nothing else or, if it won't go, makes it start
