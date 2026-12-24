@@ -2,6 +2,7 @@ package org.kysecurity.notes.core
 
 import org.json.JSONArray
 import org.json.JSONObject
+import org.kysecurity.notes.BuildConfig
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
@@ -160,6 +161,8 @@ class NotesSyncEngine(
     private val identity: IdentityKeyPair,
     val trust: TrustState = TrustState(),
     private val random: SecureRandom = SecureRandom(),
+    /** Krotri always names the organization, so an answer without one is refused there. */
+    private val orgIdRequired: Boolean = BuildConfig.DEFAULT_HOSTED,
 ) : AutoCloseable {
     private val keyrings = LinkedHashMap<String, Map<Long, ByteArray>>()
     /** The key number the server reports per notebook. Only makes writing wait; never stored, never a floor. */
@@ -510,11 +513,13 @@ class NotesSyncEngine(
     private fun serverShows(creds: SessionCredentials, stewardUserId: String, key: String): Boolean {
         if (stewardUserId == userId) return false
         val fresh = client.userPublicIdentity(creds, stewardUserId) ?: return false
-        if (fresh.orgId.isNotEmpty() && fresh.orgId != orgId) return false
+        if (!isOwnOrg(fresh.orgId)) return false
         if (fresh.deviceId.isBlank() || fresh.deviceId == identityDeviceId) return false
         val freshBytes = validKey(fresh.publicKeyBase64) ?: return false
         return freshBytes.contentEquals(validKey(key))
     }
+
+    private fun isOwnOrg(shown: String): Boolean = if (shown.isEmpty()) !orgIdRequired else shown == orgId
 
     private fun validKey(b64: String): ByteArray? {
         val bytes = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: return null
@@ -1464,7 +1469,7 @@ class NotesSyncEngine(
             ) {
                 continue
             }
-            if (pubRecord.orgId.isNotEmpty() && pubRecord.orgId != orgId) continue
+            if (!isOwnOrg(pubRecord.orgId)) continue
             val pubBytes = validKey(pubRecord.publicKeyBase64) ?: continue
             val pinned = trust.pinnedStewards[m.userId]
             if (pinned != null && !pubBytes.contentEquals(validKey(pinned))) {
