@@ -171,4 +171,17 @@ class UnexpectedAnswerTest {
         answers[path] = Answer(404, html, "text/html")
         assertThrows("a proxy's 404 is no proof that the page is gone", ApiException::class.java) { client.deleteObject(creds, objectId) }
     }
+
+    @Test
+    fun removingAnAttachmentThatIsAlreadyGoneIsDone() {
+        val attachmentId = "att_" + objectId.substringAfter('_')
+        val path = "/api/v1/objects/$objectId/attachments/$attachmentId"
+        val remove = { client.deleteObjectAttachment(creds, objectId, attachmentId, 1L) }
+        answers[path] = refusal("not_found", 404)
+        remove()
+        answers[path] = Answer(404, html, "text/html")
+        assertThrows("a proxy's 404 is no proof that it is gone", ApiException::class.java) { remove() }
+        answers[path] = refusal("forbidden", 403)
+        assertEquals(403, assertThrows(ApiException::class.java) { remove() }.verdict)
+    }
 }

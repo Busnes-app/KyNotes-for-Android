@@ -642,13 +642,15 @@ class NotesClient(private val authApi: AuthApi) {
         return res.bodyBytes
     }
 
-    fun deleteObjectAttachment(creds: SessionCredentials, objectId: String, attachmentId: String) {
+    /** [objectVersion] is the page's version that no longer shows the file; the server answers 409 if it is no longer the newest. */
+    fun deleteObjectAttachment(creds: SessionCredentials, objectId: String, attachmentId: String, objectVersion: Long) {
         val res = send(
             creds = creds,
             method = "DELETE",
-            path = "/api/v1/objects/${enc(objectId)}/attachments/${enc(attachmentId)}",
+            path = "/api/v1/objects/${enc(objectId)}/attachments/${enc(attachmentId)}?objectVersion=$objectVersion",
             headers = creds.authHeaders(includeCsrf = true),
         )
+        if (res.status == 404 && authApi.isServersOwn(res)) return
         requireOk(res)
     }
 

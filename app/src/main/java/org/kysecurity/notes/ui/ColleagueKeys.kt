@@ -50,6 +50,7 @@ class LiveColleagueKeys(
     private val loadIdentity: () -> HeldIdentity?,
     private val trustStore: TrustStore,
     private val coordinator: WorkspaceCoordinator,
+    private val onTrusted: () -> Unit = {},
 ) : ColleagueKeySource {
     private val epoch = coordinator.currentEpoch()
     private val creds = SessionCredentials(
@@ -82,7 +83,13 @@ class LiveColleagueKeys(
         withEngine { it.markVerified(creds, row.userId, row.pinned) } == true
 
     override suspend fun trustNewKey(row: ColleagueKey): Boolean =
-        withEngine { row.changedTo != null && it.trustNewKey(creds, row.userId, row.changedTo) } == true
+        withEngine {
+            when {
+                row.changedTo == null -> false
+                row.isNew -> it.trustNewSteward(creds, row.userId, row.changedTo)
+                else -> it.trustNewKey(creds, row.userId, row.changedTo)
+            }
+        }.let { trusted -> (trusted == true).also { if (it) onTrusted() } }
 }
 
 /** Settings → Colleague keys: each pin's fingerprint, safety number and verified mark, as in Notes web. */
@@ -146,11 +153,11 @@ fun ColleagueKeysSection(source: ColleagueKeySource) {
             }
             if (row.changedTo != null) {
                 Text(
-                    text = stringResource(R.string.keys_changed_to),
+                    text = stringResource(if (row.isNew) R.string.keys_new else R.string.keys_changed_to),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error,
                 )
-                MonoText(row.changedPrint.orEmpty())
+                if (!row.isNew) MonoText(row.changedPrint.orEmpty())
                 if (row.changedPrint != ColleagueKey.UNREADABLE) {
                     OutlinedButton(onClick = { confirmTrust = row }) { Text(stringResource(R.string.keys_trust_new)) }
                 }
@@ -186,7 +193,7 @@ fun ColleagueKeysSection(source: ColleagueKeySource) {
 @Composable
 fun KeyChangeDialog(row: ColleagueKey, onTrust: () -> Unit, onDismiss: () -> Unit) {
     ConfirmKeyDialog(
-        title = stringResource(R.string.keys_changed_title),
+        title = stringResource(if (row.isNew) R.string.keys_new_title else R.string.keys_changed_title),
         message = ColleagueKey.retrustMessage(row),
         confirmLabel = stringResource(R.string.keys_trust_new),
         onConfirm = onTrust,

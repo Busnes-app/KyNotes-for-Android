@@ -132,12 +132,18 @@ fun AppShell(
     },
     railOnRight: Boolean,
     drafts: Map<DraftKey, PageDraft> = emptyMap(),
+    /** The draft as it is this moment. [drafts] is only as new as the last frame. */
+    liveDraft: (DraftKey) -> PageDraft? = { drafts[it] },
     draftPersistenceError: String? = null,
     onRestoreDrafts: (Long, Map<DraftKey, PageDraft>) -> Unit = { _, _ -> },
     onDraftChange: (Long, DraftKey, PageDraft) -> Unit = { _, _, _ -> },
     onDraftSaved: (Long, DraftKey, PageDraft?, Long?) -> Unit = { _, _, _, _ -> },
     onDraftDeleted: (Long, DraftKey) -> Unit = { _, _ -> },
     onDraftsFlushed: (Long, Map<DraftKey, Long>) -> Unit = { _, _ -> },
+    /** Raised when something outside asks for a sync, such as a key trusted in Settings. */
+    syncRequest: Int = 0,
+    /** Shown instead of the notes while it is set. The open note, the selection and a sync under way stay. */
+    settings: (@Composable () -> Unit)? = null,
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
 ) {
@@ -185,7 +191,7 @@ fun AppShell(
     var pageAttachments by remember(accountKey) { mutableStateOf<List<DecryptedAttachment>>(emptyList()) }
     // Changed colleague keys from the last sync; each is prompted once per session until trusted.
     var keyChangePrompts by remember(accountKey) { mutableStateOf<List<ColleagueKey>>(emptyList()) }
-    val dismissedKeyChanges = remember(accountKey) { mutableSetOf<Pair<String, String?>>() }
+    val dismissedKeyChanges = remember(accountKey) { mutableSetOf<Triple<String, String?, Boolean>>() }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val latestDraftsState = rememberUpdatedState(drafts)
@@ -313,6 +319,7 @@ fun AppShell(
                 pendingCount = result.pendingEdits.size
                 return finalSnapshots
             }
+            var published = emptyList<NotebookSnapshot>()
             try {
                 val outcome = workspaceCoordinator.run(sessionEpoch) {
                     withContext(Dispatchers.IO) {
@@ -342,7 +349,7 @@ fun AppShell(
                                 persistCache(checkpointSnapshots, engine)
                             }
                             var refused: String? = null
-                            val fresh = engine.syncAll(creds) { id, _ ->
+                            val fresh = engine.syncAll(creds, partialOutcome?.snapshots ?: cached?.snapshots.orEmpty()) { id, _ ->
                                 val kept = (partialOutcome?.snapshots ?: cached?.snapshots).orEmpty().firstOrNull { it.notebook.id == id }
                                 refused = refused ?: if (kept == null) {
                                     "A notebook couldn't be checked and isn't shown."
@@ -380,9 +387,9 @@ fun AppShell(
                             savedVersions = emptyMap(),
                             rejectedEdits = emptyList(),
                         )
-                    }
+                    }.also { if (workspaceCoordinator.isCurrent(sessionEpoch)) published = publishOutcome(it) }
                 } ?: return@launch
-                val finalSnapshots = publishOutcome(outcome)
+                val finalSnapshots = published
                 keyChangePrompts = outcome.keyChanges
                 if ((selectedNotebookId == null || finalSnapshots.none { it.notebook.id == selectedNotebookId }) && finalSnapshots.isNotEmpty()) {
                     selectedNotebookId = finalSnapshots.first().notebook.id
@@ -471,6 +478,9 @@ fun AppShell(
         }
     }
 
+    val syncRequestAtStart = remember(accountKey) { syncRequest }
+    LaunchedEffect(syncRequest) { if (syncRequest != syncRequestAtStart) triggerSync() }
+
     LaunchedEffect(accountKey, sessionEpoch, attachmentContainerId, attachmentPageId) {
         val cid = attachmentContainerId
         val pid = attachmentPageId
@@ -488,7 +498,7 @@ fun AppShell(
                 withContext(Dispatchers.IO) {
                     val cached = noteCache.load(account.origin, account.userId)
                     withEngine(cached) { engine ->
-                        engine.listAttachments(creds, cid, pid)
+                        engine.listAttachments(creds, cid, pid, cached.page(cid, pid))
                     } ?: emptyList()
                 }
             } ?: return@LaunchedEffect
@@ -569,7 +579,7 @@ fun AppShell(
                                 mimeType = mime,
                                 plaintextBytes = bytes,
                             )
-                            val list = engine.listAttachments(creds, cid, pid)
+                            val list = engine.listAttachments(creds, cid, pid, cached.page(cid, pid))
                             added to list
                         } ?: error("Encryption identity not unlocked")
                     }
@@ -600,7 +610,7 @@ fun AppShell(
         pendingSaveAttachmentName = null
         pendingSaveAttachmentKeyGen = 0L
         pendingSaveAttachmentDigest = null
-        if (uri == null || cid == null || pid == null || attId == null || digest == null || keyGen <= 0L) {
+        if (uri == null || cid == null || pid == null || attId == null || keyGen <= 0L) {
             return@rememberLauncherForActivityResult
         }
         if (!DocumentUriGuard.isContentUri(uri)) {
@@ -619,6 +629,7 @@ fun AppShell(
                                 creds = creds,
                                 containerId = cid,
                                 pageId = pid,
+                                page = cached.page(cid, pid),
                                 attachmentId = attId,
                                 keyGeneration = keyGen,
                                 expectedCiphertextDigest = digest,
@@ -640,10 +651,15 @@ fun AppShell(
         }
     }
 
-    keyChangePrompts.firstOrNull { (it.userId to it.changedTo) !in dismissedKeyChanges }?.let { row ->
+    if (settings != null) {
+        settings()
+        return
+    }
+
+    keyChangePrompts.firstOrNull { Triple(it.userId, it.changedTo, it.isNew) !in dismissedKeyChanges }?.let { row ->
         val notSaved = stringResource(R.string.keys_changed_again)
         fun dismiss() {
-            dismissedKeyChanges += row.userId to row.changedTo
+            dismissedKeyChanges += Triple(row.userId, row.changedTo, row.isNew)
             keyChangePrompts = keyChangePrompts.toList()
         }
         KeyChangeDialog(
@@ -748,11 +764,6 @@ fun AppShell(
                                 }
                                 IconButton(
                                     onClick = {
-                                        val digest = att.ciphertextDigest
-                                        if (digest.isNullOrBlank()) {
-                                            syncStatus = "Attachment is missing authenticated digest"
-                                            return@IconButton
-                                        }
                                         val suggestedName = att.name
                                             .replace('/', '_')
                                             .replace('\\', '_')
@@ -763,7 +774,7 @@ fun AppShell(
                                         pendingSaveAttachmentId = att.id
                                         pendingSaveAttachmentName = suggestedName
                                         pendingSaveAttachmentKeyGen = att.keyGeneration
-                                        pendingSaveAttachmentDigest = digest
+                                        pendingSaveAttachmentDigest = att.ciphertextDigest
                                         saveFilePicker.launch(suggestedName)
                                     },
                                 ) {
@@ -777,8 +788,8 @@ fun AppShell(
                                                     withContext(Dispatchers.IO) {
                                                         val cached = noteCache.load(account.origin, account.userId)
                                                         withEngine(cached) { engine ->
-                                                            engine.deleteAttachment(creds, activeAttachmentPageId, att.id)
-                                                            engine.listAttachments(creds, activeAttachmentContainerId, activeAttachmentPageId)
+                                                            engine.deleteAttachment(creds, activeAttachmentContainerId, activeAttachmentPageId, att.id)
+                                                            engine.listAttachments(creds, activeAttachmentContainerId, activeAttachmentPageId, cached.page(activeAttachmentContainerId, activeAttachmentPageId))
                                                         } ?: emptyList()
                                                     }
                                                 } ?: return@launch
@@ -994,15 +1005,28 @@ fun AppShell(
                             var pendingAfterCheckpoint: Int? = null
                             var snapshotsAfterCheckpoint: List<NotebookSnapshot>? = null
                             try {
-                                val (nextSnapshots, nextPending, resultPair) = workspaceCoordinator.run(sessionEpoch) {
-                                    withContext(Dispatchers.IO) {
+                                val draftKey = DraftKey(containerId, edited.id)
+                                workspaceCoordinator.savePage(
+                                    expectedEpoch = sessionEpoch,
+                                    edited = edited,
+                                    submitted = submittedDraft,
+                                    current = { liveDraft(draftKey) },
+                                    saved = { (nextSnapshots, nextPending, resultPair), sent ->
+                                        onDraftSaved(sessionEpoch, draftKey, sent, resultPair.second)
+                                        if (workspaceCoordinator.isCurrent(sessionEpoch)) {
+                                            snapshots = nextSnapshots
+                                            pendingCount = nextPending
+                                            syncStatus = resultPair.first
+                                        }
+                                    },
+                                    save = { page -> withContext(Dispatchers.IO) {
                                         val cached = loadCachedWorkspaceOrThrow()
                                         val base = cached?.snapshots ?: snapshots
                                         withEngine(cached) { engine ->
                                             val outcome = engine.savePage(
                                                 creds = creds,
                                                 containerId = containerId,
-                                                page = edited,
+                                                page = page,
                                                 onConflictCheckpoint = { createdCopies ->
                                                     pendingAfterCheckpoint = engine.pendingEditsSnapshot().size
                                                     val withCopies = NotesSyncEngine.mergeRecoveredPages(
@@ -1043,7 +1067,7 @@ fun AppShell(
                                                 is PageSaveOutcome.QueuedOffline -> {
                                                     val updated = base.map { s ->
                                                         if (s.notebook.id != containerId) s
-                                                        else s.copy(pages = s.pages.map { if (it.id == edited.id) edited else it })
+                                                        else s.withWaiting(page)
                                                     }
                                                     persistCache(updated, engine)
                                                     Triple(
@@ -1055,12 +1079,8 @@ fun AppShell(
                                                 }
                                             }
                                         } ?: error("Encryption identity not unlocked")
-                                    }
-                                } ?: return@launch
-                                onDraftSaved(sessionEpoch, DraftKey(containerId, edited.id), submittedDraft, resultPair.second)
-                                snapshots = nextSnapshots
-                                pendingCount = nextPending
-                                syncStatus = resultPair.first
+                                    } },
+                                )
                             } catch (e: Exception) {
                                 if (workspaceCoordinator.isCurrent(sessionEpoch)) {
                                     snapshotsAfterCheckpoint?.let { snapshots = it }
@@ -1320,3 +1340,7 @@ private fun AccountFooter(
         }
     }
 }
+
+/** The page as this phone last opened it. */
+private fun CachedWorkspace?.page(containerId: String, pageId: String): NotePage? =
+    this?.snapshots?.firstOrNull { it.notebook.id == containerId }?.pages?.firstOrNull { it.id == pageId }

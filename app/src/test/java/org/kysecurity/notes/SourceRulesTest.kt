@@ -103,6 +103,12 @@ class SourceRulesTest {
         assertTrue("$drafts", drafts.single().second.startsWith("drafts = DraftStore(workspaceCoordinator, noteCache::saveDrafts)"))
     }
 
+    @Test
+    fun leavingTheAppSavesWhatWasTypedLast() {
+        val stop = sources.single { it.name == "MainActivity.kt" }.readText().substringAfter("override fun onStop()").substringBefore("super.onStop()")
+        assertTrue(stop, "it.drafts.saveNow()" in stop)
+    }
+
     /** What stands before each `{` around [at], from the inside out. */
     private fun enclosingCalls(text: String, at: Int): List<String> {
         val found = mutableListOf<String>()

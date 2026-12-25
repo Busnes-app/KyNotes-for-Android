@@ -24,6 +24,7 @@ import org.kysecurity.notes.core.keyring.KeyringUiState
 import org.kysecurity.notes.core.keyring.KeyringUserAuthRequiredException
 import org.kysecurity.notes.core.keyring.PendingNativeFlow
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /** Opens a Custom Tab; returns false if it could not. */
@@ -501,7 +502,7 @@ class KeyringLifecycle(
             if (!ex.handoffExpected) {
                 return Event.Failed(ep, locked("Server did not confirm keyring handoff for this sign-in. Sign in again.", origin))
             }
-            val profile = try {
+            val profile = ex.profile ?: try {
                 server.profile(origin, ex.token, flow.pin)
             } catch (x: Exception) {
                 if (x is CancellationException) throw x
@@ -553,9 +554,18 @@ class KeyringLifecycle(
         } finally {
             flow.wipe()
             fragment?.wipe()
-            if (!handedOff) minted?.let { runCatching { server.logout(origin, it.token, flow.pin) } }
+            // The server already knows this phone. It has to hear that nobody uses that sign-in, also after no answer or a restart.
+            if (!handedOff) minted?.let { app.oweSignOut(it.unused(flow, device)) }
         }
     }
+
+    private fun NativeExchange.unused(flow: PendingNativeFlow, device: String) = HostedSession(
+        origin = flow.origin,
+        pin = flow.pin,
+        token = token,
+        profile = KeyringProfile(userId, "", "", "", orgId),
+        deviceName = device,
+    )
 
     private fun handoff(e: Event.Handoff) {
         if (e.epoch != epoch) return dispose(e)
@@ -575,7 +585,14 @@ class KeyringLifecycle(
         val seal = vault.beginSeal(e.scope)
         val ep = epoch
         setState(KeyringUiState.Unlocking)
-        work(ep, cleanup = { f.close(); vault.discard(seal.ownerId) }) {
+        // The server already knows this phone, so it has to hear of it if nobody takes the session over.
+        val unused = {
+            f.close()
+            e.subkey.fill(0)
+            vault.discard(seal.ownerId)
+            app.oweSignOut(e.session)
+        }
+        work(ep, cleanup = unused) {
             val outcome: VerifyOutcome
             var sealed: SealedSubkey? = null
             var sealError: Exception? = null
@@ -843,8 +860,11 @@ class KeyringLifecycle(
             SessionCheck.TRANSIENT_ERROR -> if (!s.paused && overdue(s)) hold(PAUSED_OUTAGE)
             SessionCheck.EXPIRED, SessionCheck.UNAUTHENTICATED -> if (e.order > successOrder) pause(e.order)
             SessionCheck.REVOKED -> if (e.order > successOrder) {
-                pause(e.order)
-                runCatching { tearDown(s, app::recordWipe) }.onFailure { setState(locked(wipeProblem(), s.origin)) }
+                // The wipe first: once it is recorded, no start can miss it. Only if that fails is the session saved as paused.
+                runCatching { tearDown(s, app::recordWipe) }.onFailure {
+                    pause(e.order)
+                    setState(locked(wipeProblem(), s.origin))
+                }
             }
         }
     }
@@ -861,8 +881,8 @@ class KeyringLifecycle(
     }
 
     /**
-     * The older copy doesn't know of the refusal, and a restart in an outage would open it. Without
-     * one the next start needs a sign-in; the notes, drafts and keys stay. Tried again after
+     * The older copy doesn't know of the refusal, and a restart in an outage would open it. So it gets a
+     * note that makes it start paused; the notes, drafts and keys stay. Tried again after
      * every check of the session, and each return to the app makes one, until it holds.
      */
     private fun savePause() {
@@ -1096,7 +1116,9 @@ class KeyringLifecycle(
         requiresDeviceAuth = requiresDeviceAuth,
     )
 
+    /** [cleanup] runs only if [block] gave no event: what it made is then nobody's. */
     private fun work(ep: Long, cleanup: () -> Unit = {}, block: suspend () -> Event) {
+        val delivered = AtomicBoolean()
         val job = scope.launch(workDispatcher) {
             val event = try {
                 block()
@@ -1104,9 +1126,10 @@ class KeyringLifecycle(
                 if (x is CancellationException) throw x
                 Event.Failed(ep, KeyringUiState.Locked(reason = x.message ?: "Unexpected keyring error."), cleanup)
             }
+            delivered.set(true)
             post(event)
         }
-        job.invokeOnCompletion { cause -> if (cause != null) post(Event.Dropped(ep, cleanup)) }
+        job.invokeOnCompletion { cause -> if (cause != null && !delivered.get()) post(Event.Dropped(ep, cleanup)) }
     }
 
     private fun dispose(e: Event) {

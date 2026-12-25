@@ -3,6 +3,8 @@ package org.kysecurity.notes.core
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.job
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -22,6 +24,8 @@ import org.kysecurity.notes.core.keyring.lifecycle.PhoneTime
 import org.kysecurity.notes.core.keyring.lifecycle.SignOutNotSavedException
 import org.kysecurity.notes.storage.TestSeal
 import java.io.IOException
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class OwedSignOutsTest {
@@ -229,6 +233,51 @@ class OwedSignOutsTest {
         assertEquals("the same time isn't counted twice", 54 * day + 2_005, waited())
         restarted(ms = 10, boot = -9)
         assertEquals("less than before is a new start", 54 * day + 2_015, waited())
+
+        restarted(ms = 2 * day, boot = 90)
+        assertEquals(56 * day + 2_005, waited())
+        restarted(ms = 2 * day - 1, boot = 90)
+        assertEquals("less than before in the same start proves nothing", 56 * day + 2_005, waited())
+        assertFalse("still tried, or the lines above prove nothing", disk!!.single().gaveUp)
+    }
+
+    /** Real threads: a request can't be interrupted, so the try that was replaced still waits for its answer. */
+    @Test
+    fun onlyOneTryRunsAtATime() {
+        val running = AtomicInteger()
+        val most = AtomicInteger()
+        val tries = AtomicInteger()
+        val threads = Executors.newFixedThreadPool(4).asCoroutineDispatcher()
+        val scope = CoroutineScope(Job())
+        val list = OwedSignOuts(
+            load = { emptyList() },
+            save = {},
+            send = {
+                most.accumulateAndGet(running.incrementAndGet(), ::maxOf)
+                Thread.sleep(100)
+                running.decrementAndGet()
+                tries.incrementAndGet()
+                SignOutAnswer.Retry
+            },
+            scope = scope,
+            dispatcher = threads,
+            now = { PhoneTime(wallMs = -1, elapsedMs = 1, boot = 1) },
+            wentThrough = { null },
+        )
+        try {
+            list.add(phone)
+            repeat(3) {
+                Thread.sleep(30)
+                list.retry()
+            }
+            val until = System.nanoTime() + 5_000_000_000
+            while (tries.get() < 2 && System.nanoTime() < until) Thread.sleep(10)
+            assertTrue("$tries", tries.get() >= 2)
+            assertEquals(1, most.get())
+        } finally {
+            scope.cancel()
+            threads.close()
+        }
     }
 
     @Test

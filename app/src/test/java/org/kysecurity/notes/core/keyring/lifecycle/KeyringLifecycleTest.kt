@@ -953,6 +953,76 @@ class KeyringLifecycleTest {
     }
 
     @Test
+    fun aSignInThatFailsAfterTheExchangeIsEndedOnTheServer() = runTest {
+        val lc = lifecycle()
+        server.handoffExpected = false
+        signIn(lc)
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+        assertEquals(listOf("tok-new-1"), app.owedSignOuts)
+
+        server.handoffExpected = true
+        server.bindingHandoffExpected = false
+        signIn(lc)
+        assertEquals(listOf("tok-new-1", "tok-new-2"), app.owedSignOuts)
+
+        // Signing out while the exchange still runs drops its answer, too.
+        server.bindingHandoffExpected = true
+        val answer = CompletableDeferred<Unit>().also { server.profileGate = it }
+        signIn(lc)
+        assertEquals(KeyringUiState.Exchanging, lc.state.value)
+        lc.signOut()
+        advanceUntilIdle()
+        answer.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(listOf("tok-new-1", "tok-new-2", "tok-new-3"), app.owedSignOuts)
+
+        // The work after the exchange is dropped before it said anything.
+        server.profileGate = null
+        app.verifyGate = CompletableDeferred<Unit>().also { it.cancel() }
+        signIn(lc)
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+        assertEquals(listOf("tok-new-1", "tok-new-2", "tok-new-3", "tok-new-4"), app.owedSignOuts)
+
+        app.verifyGate = null
+        signIn(lc)
+        assertTrue(lc.state.value is KeyringUiState.Ready)
+        assertEquals("one that succeeded stays", 4, app.owedSignOuts.size)
+    }
+
+    /** A full disk: the wipe is recorded or the session stays, so that the next start knows of it either way. */
+    @Test
+    fun aConfirmedRevocationRecordsItsWipeBeforeItTouchesTheSession() = runTest {
+        vault.seed()
+        app.store += "drafts"
+        val saved = Fx.session("tok-0").also { app.persisted = it }
+        app.persistError = java.io.IOException("disk full")
+        var drops = 0
+        val lc = lifecycle(restored = saved, port = object : HostedAppPort by app {
+            override fun dropSavedSession(session: HostedSession): Boolean {
+                drops++
+                return true
+            }
+        })
+        lc.unlock()
+        advanceUntilIdle()
+        app.recordError = java.io.IOException("disk full")
+        server.check = SessionCheck.REVOKED
+        lc.reject("tok-0", "device_revoked")
+        advanceUntilIdle()
+        assertEquals(KeyringLifecycle.WIPE_UNFINISHED, (lc.state.value as KeyringUiState.Locked).reason)
+        assertKept()
+        assertTrue("the session is kept shut", drops > 0)
+
+        app.recordError = null
+        val before = drops
+        lc.checkAccess()
+        advanceUntilIdle()
+        assertEquals(listOf("notes-u1"), app.wipedStores)
+        assertEquals("with the wipe recorded the session needs no note", before, drops)
+        assertEquals(KeyringUiState.Idle, lc.state.value)
+    }
+
+    @Test
     fun preflightFailuresNeverCallStart() = runTest {
         val lc = lifecycle()
         assertTrue(lc.beginSignIn(request(preflight = AppLinkPreflightResult.LinkHandlingDisabled("notes.example.test", "pkg"))))
@@ -1075,12 +1145,13 @@ class KeyringLifecycleTest {
     fun aPairedPhoneMustSignOutBeforeAnybodySignsIn() = runTest {
         val ended = mutableListOf<String>()
         var reachable = false
+        val telling = TestCoroutineScheduler() // its pauses never end here
         val owed = OwedSignOuts(
             load = { owedList },
             save = { owedList = it },
             send = { if (reachable) SignOutAnswer.Ended.also { _ -> ended += "${it.deviceId}/${it.deviceSecret}" } else SignOutAnswer.Retry },
             scope = CoroutineScope(SupervisorJob()).also { scopes += it },
-            dispatcher = UnconfinedTestDispatcher(TestCoroutineScheduler()), // its pauses never end here
+            dispatcher = StandardTestDispatcher(telling),
             now = { Fx.at(nowMs) },
             wentThrough = { true },
         )
@@ -1107,11 +1178,12 @@ class KeyringLifecycleTest {
 
         lc.signOut() // from the locked screen, and offline
         advanceUntilIdle()
+        telling.runCurrent()
         assertEquals(listOf("dev-1" to true), owedList.map { it.deviceId to it.started })
         assertFalse("drafts" in app.store)
         reachable = true
         owed.retry()
-        advanceUntilIdle()
+        telling.runCurrent()
         assertEquals(listOf("dev-1/sec-1"), ended)
         assertTrue(owedList.isEmpty())
 

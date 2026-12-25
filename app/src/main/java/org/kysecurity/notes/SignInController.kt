@@ -144,6 +144,8 @@ class SignInController(
     private val sessionMutationLock = Any()
     @Volatile
     private var sessionGeneration = 0L
+    /** Counts how often an account ended here. Guarded by [sessionMutationLock]. */
+    private var endings = 0L
 
     /** Guards the three below it. */
     private val removalLock = Any()
@@ -573,7 +575,7 @@ class SignInController(
     }
 
     private fun signOutNow() {
-        val (previous, endedGen) = synchronized(sessionMutationLock) {
+        val (previous, ending) = synchronized(sessionMutationLock) {
             sessionGeneration++ // a check or pairing under way can't bring the session back
             _awaitingSsoPair.value = false
             val current = _account.value
@@ -597,9 +599,9 @@ class SignInController(
                 return
             }
             endedLocked()
-            current to sessionGeneration
+            current to endings
         }
-        if (!finishWipes()) tellIfStillEnded(endedGen, wipeProblem(KeyringLifecycle.WIPE_UNFINISHED))
+        if (!finishWipes()) tellIfStillEnded(ending, wipeProblem(KeyringLifecycle.WIPE_UNFINISHED))
         if (previous.authMode == AuthMode.SESSION && previous.sessionCookie.isNotEmpty()) {
             scope.launch(ioDispatcher) {
                 runCatching {
@@ -674,23 +676,24 @@ class SignInController(
         val status = authApi.checkDeviceSessionStatus(asked.origin, asked.deviceId, asked.deviceSecret, asked.pin)
         synchronized(removalLock) { accepted = if (status == SessionCheckStatus.VALID) session to elapsedMs() else null }
         if (status != SessionCheckStatus.REVOKED) return
-        val endedGen = synchronized(sessionMutationLock) {
+        val ending = synchronized(sessionMutationLock) {
             val current = _account.value ?: return
             if (current.origin != asked.origin || current.pairedPhoneToken() != token) return
             if (runCatching { recordRemoval(current) }.isFailure) return
             endedLocked()
-            sessionGeneration
+            endings
         }
-        tellIfStillEnded(endedGen, if (finishWipes()) PHONE_REMOVED else wipeProblem(KeyringLifecycle.WIPE_UNFINISHED))
+        tellIfStillEnded(ending, if (finishWipes()) PHONE_REMOVED else wipeProblem(KeyringLifecycle.WIPE_UNFINISHED))
     }
 
-    /** Says how the last account ended, unless somebody has signed in since. */
-    private fun tellIfStillEnded(endedGen: Long, message: String) = synchronized(sessionMutationLock) {
-        if (sessionGeneration == endedGen) _error.value = message
+    /** Says how the last account ended, unless somebody has signed in since. A second tap on "Sign out" doesn't matter. */
+    private fun tellIfStillEnded(ending: Long, message: String) = synchronized(sessionMutationLock) {
+        if (endings == ending && _account.value == null) _error.value = message
     }
 
     private fun endedLocked() {
         sessionGeneration++
+        endings++
         _awaitingSsoPair.value = false
         _error.value = null
         _restoredCheckFailed.value = false

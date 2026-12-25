@@ -189,7 +189,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Busnes-app/KyNotes-server
-          ref: dabe6f65cada3140066dda1810b0cb404f32c1fe
+          ref: 873c0301aa15b6716362f19ca42fc99f2dcd042e
           path: _kynotes-server
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -281,6 +281,9 @@ jobs:
           assert len(proof) >= 6, f'Expected >=6 KeyringDeviceProofTest cases, got {sorted(proof)}'
           unreadable = seen.get('org.kysecurity.notes.UnreadableAccountTest', set())
           assert len(unreadable) >= 3, f'Expected >=3 UnreadableAccountTest cases, got {sorted(unreadable)}'
+          back = seen.get('org.kysecurity.notes.BackFromNoteTest', set())
+          assert len(back) >= 2, f'Expected >=2 BackFromNoteTest cases, got {sorted(back)}'
+          assert seen.get('org.kysecurity.notes.NewColleagueQuestionTest'), 'NewColleagueQuestionTest did not run'
           print(f'Verified {len(gate)} KeyringLockGateInstrumentedTest and {len(proof)} KeyringDeviceProofTest cases passed.')
           PY
       - name: dependency verification metadata is unchanged

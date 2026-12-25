@@ -2,7 +2,6 @@ package org.kysecurity.notes.core
 
 import org.json.JSONArray
 import org.json.JSONObject
-import org.kysecurity.notes.BuildConfig
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
@@ -26,6 +25,8 @@ data class ContainerTrustFloor(
      * key is older than the number, it only reads.
      */
     val proven: Boolean = true,
+    /** userId → key of an owner or administrator who sealed a key for this phone but isn't one of [authorizedStewards]. Trusted only once the user says so. */
+    val newStewards: Map<String, String> = emptyMap(),
 )
 
 data class TrustState(
@@ -56,6 +57,7 @@ object TrustStateCodec {
                     .put("stewardsEstablished", f.stewardsEstablished)
                     .put("authorizedStewards", stewardsArr)
                     .put("retired", f.retired)
+                    .put("newStewards", JSONObject(f.newStewards))
                     // Its absence marks a record from before (see proven).
                     .apply { if (f.proven) put("digests", JSONObject(f.digests.mapKeys { it.key.toString() })) },
             )
@@ -106,6 +108,7 @@ object TrustStateCodec {
                     retired = f.optLong("retired", 0),
                     digests = f.optJSONObject("digests")?.let { d -> d.keys().asSequence().associate { it.toLong() to d.getString(it) } }.orEmpty(),
                     proven = f.has("digests") || keyGen == 0L,
+                    newStewards = f.optJSONObject("newStewards")?.let { n -> n.keys().asSequence().associateWith { n.optString(it, "") } }.orEmpty(),
                 )
             }
         }
@@ -173,13 +176,15 @@ class NotesSyncEngine(
     private val identity: IdentityKeyPair,
     val trust: TrustState = TrustState(),
     private val random: SecureRandom = SecureRandom(),
-    /** Krotri always names the organization, so an answer without one is refused there. */
-    private val orgIdRequired: Boolean = BuildConfig.DEFAULT_HOSTED,
     /** Puts [trust] on the disk, or throws. Nothing is written with a key before what decided about it is stored. */
     private val saveTrust: (TrustState) -> Unit = {},
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : AutoCloseable {
     private val keyrings = LinkedHashMap<String, Map<Long, ByteArray>>()
+
+    /** What was trusted before this action: nobody met during it opens history. An engine lives for one action. */
+    private val floorsBefore = trust.containers.toMap()
+    private val pinsBefore = trust.pinnedStewards.toMap()
     private class Reported(val generation: Long, val shared: Long)
     /** What the server last said about each notebook's key. Only makes writing wait; never stored, never a floor. */
     private val reported = LinkedHashMap<String, Reported>()
@@ -249,16 +254,18 @@ class NotesSyncEngine(
 
     /**
      * [onRefused] decides what to show of a notebook whose answer can't be accepted, so the others still sync.
-     * Without it the first such notebook ends the sync. A failed request always does.
+     * Without it the first such notebook ends the sync. A failed request always does. [known] is what the phone
+     * already shows.
      */
     fun syncAll(
         creds: SessionCredentials,
+        known: List<NotebookSnapshot> = emptyList(),
         onRefused: ((containerId: String, cause: Exception) -> NotebookSnapshot?)? = null,
     ): List<NotebookSnapshot> {
         val containers = listed(creds)
         val synced = containers.mapNotNull { c ->
             try {
-                syncContainer(creds, c)
+                syncContainer(creds, c, known.firstOrNull { it.notebook.id == c.id })
             } catch (e: Exception) {
                 if (onRefused == null || e is IOException) throw e
                 onRefused(c.id, e)
@@ -524,6 +531,7 @@ class NotesSyncEngine(
         trust.containers[containerId] = prev.copy(
             stewardsEstablished = true,
             authorizedStewards = prev.authorizedStewards + userId + stewardUserId,
+            newStewards = prev.newStewards - stewardUserId,
         )
         keyrings.remove(containerId)
     }
@@ -554,6 +562,21 @@ class NotesSyncEngine(
         return true
     }
 
+    /**
+     * Accepts an owner or administrator this phone didn't know when it first opened the notebook, once the user
+     * confirmed the key shown and only while the server still shows exactly that key. Counts for every notebook that
+     * waits for this person's key.
+     */
+    fun trustNewSteward(creds: SessionCredentials, stewardUserId: String, shownKey: String): Boolean {
+        val waiting = trust.containers.filterValues { it.newStewards[stewardUserId] == shownKey }.keys.toList()
+        if (waiting.isEmpty() || stewardUserId in trust.keyChanges) return false
+        val pinned = trust.pinnedStewards[stewardUserId]
+        if (pinned != null && !validKey(shownKey).contentEquals(validKey(pinned))) return false
+        if (!serverShows(creds, stewardUserId, shownKey)) return false
+        for (containerId in waiting) approveSteward(containerId, stewardUserId, pinned ?: shownKey)
+        return true
+    }
+
     private fun serverShows(creds: SessionCredentials, stewardUserId: String, key: String): Boolean {
         if (stewardUserId == userId) return false
         val fresh = client.userPublicIdentity(creds, stewardUserId) ?: return false
@@ -563,7 +586,8 @@ class NotesSyncEngine(
         return freshBytes.contentEquals(validKey(key))
     }
 
-    private fun isOwnOrg(shown: String): Boolean = if (shown.isEmpty()) !orgIdRequired else shown == orgId
+    /** Another organization is refused. An answer may name none: a key envelope opens only for [orgId] anyway. */
+    private fun isOwnOrg(shown: String): Boolean = shown.isEmpty() || shown == orgId
 
     private fun validKey(b64: String): ByteArray? {
         val bytes = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: return null
@@ -703,6 +727,9 @@ class NotesSyncEngine(
         data class Recovered(val page: NotePage) : RecoveryAttempt
         data object PreservedLocally : RecoveryAttempt
         data object RetryLater : RecoveryAttempt
+
+        /** The server takes no copy now: too large, storage full, or the notebook's key isn't here yet. */
+        data class KeptBack(val reason: String) : RecoveryAttempt
     }
 
     fun flushPendingEdits(creds: SessionCredentials): Int = flushPendingEditsDetailed(creds).flushedCount
@@ -809,6 +836,10 @@ class NotesSyncEngine(
                     }
                     when (attempt) {
                         is RecoveryAttempt.RetryLater -> continue
+                        is RecoveryAttempt.KeptBack -> {
+                            keptBack = keptBack ?: attempt.reason
+                            continue
+                        }
                         is RecoveryAttempt.Recovered -> {
                             val removedEdits = pendingEdits.filter {
                                 it.containerId == edit.containerId && it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey
@@ -1125,6 +1156,7 @@ class NotesSyncEngine(
             when {
                 e.verdict == 403 || e.verdict == 404 || e.verdict == 410 -> RecoveryAttempt.PreservedLocally
                 e.verdict in 500..599 || e.verdict == 429 -> RecoveryAttempt.RetryLater
+                e.verdict == 409 || e.verdict == 413 -> RecoveryAttempt.KeptBack(e.message)
                 else -> throw e
             }
         } catch (_: java.io.IOException) {
@@ -1142,7 +1174,7 @@ class NotesSyncEngine(
         } catch (e: ApiException) {
             when {
                 e.verdict == 403 || e.verdict == 404 || e.verdict == 410 -> true
-                e.verdict in 500..599 || e.verdict == 429 -> false
+                e.verdict in 500..599 || e.verdict == 429 || e.verdict == 409 || e.verdict == 413 -> false
                 else -> throw e
             }
         } catch (_: java.io.IOException) {
@@ -1220,7 +1252,7 @@ class NotesSyncEngine(
             level = serverPayload.level ?: 0,
             version = serverRaw.version,
             savedAt = serverRaw.savedAt,
-            legacy = serverPayload.legacy,
+            legacy = serverPayload.legacy ?: submittedPayload.legacy,
         )
 
         val unresolved = client.listConflicts(creds, objectId).filter { !it.resolved }
@@ -1338,7 +1370,11 @@ class NotesSyncEngine(
         return PageSaveOutcome.RecoveredConflict(serverPage = serverPage, conflictCopies = createdCopies)
     }
 
-    private fun syncContainer(creds: SessionCredentials, remote: RemoteContainer): NotebookSnapshot {
+    private fun syncContainer(
+        creds: SessionCredentials,
+        remote: RemoteContainer,
+        known: NotebookSnapshot? = null,
+    ): NotebookSnapshot {
         val before = trust.containers[remote.id]
         if (before?.proven == true && (remote.keyGeneration < before.keyGeneration || remote.sharedGeneration < before.sharedGeneration)) {
             throw GeneralSecurityException("Server rolled back key generation for ${remote.id}")
@@ -1380,13 +1416,13 @@ class NotesSyncEngine(
         }
         trust.containers[remote.id] = floor
 
-        val liveIds = LinkedHashSet<String>()
+        val liveIds = LinkedHashMap<String, Long>()
         var cursor = "0"
         while (true) {
             val page = client.listChanges(creds, remote.id, since = cursor)
             for (ch in page.changes) {
                 if (ch.kind != "object") continue
-                if (ch.deleted) liveIds.remove(ch.id) else liveIds.add(ch.id)
+                if (ch.deleted) liveIds.remove(ch.id) else liveIds[ch.id] = ch.changeSeq
             }
             if (!page.hasMore || page.nextCursor == cursor) break
             cursor = page.nextCursor
@@ -1396,7 +1432,14 @@ class NotesSyncEngine(
         val sections = mutableListOf<Section>()
         val pages = mutableListOf<NotePage>()
         var unreadable = 0
-        for (oid in liveIds) {
+        val kept = Kept(known, remote, floor.migratedV2)
+        for ((oid, changeSeq) in liveIds) {
+            if (kept.stillHolds(oid, changeSeq)) {
+                kept.groups[oid]?.let(groups::add)
+                kept.sections[oid]?.let(sections::add)
+                kept.pages[oid]?.let(pages::add)
+                continue
+            }
             val raw = try {
                 client.readObject(creds, oid)
             } catch (e: ApiException) {
@@ -1432,7 +1475,8 @@ class NotesSyncEngine(
                         level = parsed.level ?: 0,
                         version = raw.version,
                         savedAt = raw.savedAt,
-                        legacy = parsed.legacy,
+                        // A page never loses its list again, whichever copy the server sends.
+                        legacy = parsed.legacy ?: kept.pages[oid]?.legacy,
                     ),
                 )
                 null -> unreadable++
@@ -1455,7 +1499,24 @@ class NotesSyncEngine(
             pages = pages,
             unreadableCount = unreadable,
             waitsForKey = writableGeneration(remote.id) == null,
+            changedHere = emptySet(),
         )
+    }
+
+    /**
+     * What the last sync left on this phone. An object whose change number the server hasn't raised since then is
+     * taken from here instead of being loaded again. Everything is loaded if that sync couldn't read all of it, if
+     * the server's count went back, or if it isn't known which pages hold text the server doesn't have.
+     */
+    private class Kept(known: NotebookSnapshot?, remote: RemoteContainer, migratedV2: Boolean) {
+        val groups = known?.groups.orEmpty().associateBy { it.id }
+        val sections = known?.sections.orEmpty().associateBy { it.id }
+        val pages = known?.pages.orEmpty().associateBy { it.id }
+        private val changedHere = known?.changedHere
+        private val upTo = known?.notebook?.changeSeq?.takeIf { known.unreadableCount == 0 && known.notebook.migratedV2 == migratedV2 && it <= remote.changeSeq } ?: 0L
+
+        fun stillHolds(id: String, changeSeq: Long) = changedHere != null && id !in changedHere && changeSeq in 1L..upTo &&
+            (id in pages || id in sections || id in groups)
     }
 
     private fun openContainerRing(creds: SessionCredentials, containerId: String): Map<Long, ByteArray> {
@@ -1463,9 +1524,10 @@ class NotesSyncEngine(
         trustedSenders[identityDeviceId] = identity.publicKey
 
         val floor = trust.containers[containerId]
-        val stewardsEstablished = floor?.stewardsEstablished == true
-        val initialAuthorized = LinkedHashSet<String>().apply { add(userId) }
-        val pendingPins = LinkedHashMap<String, String>()
+        val stewardsEstablished = floor?.knowsItsStewards() == true
+        // First contact: who may turn out to be a steward, by device ID. Being named by the server isn't enough.
+        val candidates = LinkedHashMap<String, Pair<String, String>>()
+        val unlisted = LinkedHashSet<String>()
 
         val members = try {
             client.listMembers(creds, containerId)
@@ -1482,7 +1544,8 @@ class NotesSyncEngine(
             if (m.userId == userId || !m.approved || m.role !in setOf("owner", "admin")) continue
             if (!Ids.isValid("usr", m.userId)) continue
             if (stewardsEstablished && m.userId !in floor.authorizedStewards) {
-                continue // refuse server-introduced stewards on an established container until approved
+                unlisted.add(m.userId) // refuse server-introduced stewards on an established container until approved
+                continue
             }
             val pubRecord = try {
                 client.userPublicIdentity(creds, m.userId)
@@ -1513,21 +1576,8 @@ class NotesSyncEngine(
             }
             if (pinned != null) trust.keyChanges.remove(m.userId)
             if (stewardsEstablished && pinned == null) continue
-            if (!stewardsEstablished) {
-                pendingPins.putIfAbsent(m.userId, pubRecord.publicKeyBase64)
-                initialAuthorized.add(m.userId)
-            }
+            if (!stewardsEstablished) candidates[pubRecord.deviceId] = m.userId to pubRecord.publicKeyBase64
             trustedSenders[pubRecord.deviceId] = pubBytes
-        }
-
-        if (!stewardsEstablished) {
-            for ((uid, pubB64) in pendingPins) {
-                trust.pinnedStewards.putIfAbsent(uid, pubB64)
-            }
-            trust.containers[containerId] = (floor ?: ContainerTrustFloor()).copy(
-                stewardsEstablished = true,
-                authorizedStewards = initialAuthorized.toSet(),
-            )
         }
 
         val envelopes = client.listEnvelopes(creds, containerId)
@@ -1538,6 +1588,7 @@ class NotesSyncEngine(
         var newest = floor?.keyGeneration?.takeIf { floor.proven } ?: 0L
         var accepted = 0L
         val digests = LinkedHashMap(floor?.digests.orEmpty())
+        val opened = LinkedHashMap<String, String>()
         for (env in current + older) {
             if (env.deviceId != identityDeviceId || env.keyGeneration <= 0L || env.keyGeneration in ring) continue
             val postQuantum = env.alg == EnvelopeCrypto.PQ_ENVELOPE_ALG
@@ -1545,19 +1596,10 @@ class NotesSyncEngine(
             val raw = runCatching { Base64.getDecoder().decode(env.envelopeB64) }.getOrNull() ?: continue
             val senderDeviceId = runCatching { EnvelopeCrypto.envelopeSender(env.alg, raw) }.getOrNull() ?: continue
             val senderPub = trustedSenders[senderDeviceId] ?: continue
-            val ck = runCatching {
-                EnvelopeCrypto.openEnvelope(
-                    alg = env.alg,
-                    envelope = raw,
-                    recipientPrivateKey = identity.privateKey,
-                    orgId = orgId,
-                    containerId = containerId,
-                    generation = env.keyGeneration,
-                    recipientDeviceId = identityDeviceId,
-                    senderPublicKey = senderPub,
-                )
-            }.getOrNull() ?: continue
-            if (ck.size != 32) continue
+            val candidate = candidates[senderDeviceId]
+            // An older kind of envelope makes nobody a steward. The user is asked about its sender instead.
+            if (!postQuantum && candidate != null && candidate.first !in opened) continue
+            val ck = openEnvelope(containerId, env, raw, senderPub) ?: continue
             val digest = SharingAndAttachments.sha256Hex(ck)
             if (digests[env.keyGeneration].let { it != null && it != digest }) {
                 ck.fill(0)
@@ -1569,10 +1611,115 @@ class NotesSyncEngine(
             if (postQuantum) {
                 newest = maxOf(newest, env.keyGeneration)
                 accepted = maxOf(accepted, env.keyGeneration)
+                candidate?.let { (uid, pubB64) -> opened[uid] = pubB64 }
             }
         }
+        // History from somebody who left or no longer hands out keys: they may still open keys from before the newest
+        // accepted one. It raises nothing and makes nobody a steward.
+        val senders = historySenders(containerId)
+        for (env in current + older) {
+            if (env.deviceId != identityDeviceId || env.keyGeneration !in 1L until newest || env.keyGeneration in ring) continue
+            val raw = runCatching { Base64.getDecoder().decode(env.envelopeB64) }.getOrNull() ?: continue
+            val ck = senders.firstNotNullOfOrNull { openEnvelope(containerId, env, raw, it) } ?: continue
+            val digest = SharingAndAttachments.sha256Hex(ck)
+            if (digests[env.keyGeneration].let { it != null && it != digest }) {
+                ck.fill(0)
+                continue
+            }
+            if (env.alg == EnvelopeCrypto.PQ_ENVELOPE_ALG) digests[env.keyGeneration] = digest
+            ring[env.keyGeneration] = ck
+        }
+        if (!stewardsEstablished && accepted > 0L) {
+            // Only whoever sealed a key that opened. Before one did it stays open who the stewards are, so that the
+            // next sync can still find them.
+            for ((uid, pubB64) in opened) trust.pinnedStewards.putIfAbsent(uid, pubB64)
+            trust.containers[containerId] = (floor ?: ContainerTrustFloor()).copy(
+                stewardsEstablished = true,
+                authorizedStewards = opened.keys + userId,
+            )
+            unlisted.addAll(candidates.values.map { it.first } - opened.keys)
+        }
         accept(containerId, accepted, digests)
+        val waiting = envelopes.filter {
+            it.deviceId == identityDeviceId && it.keyGeneration > 0L && it.keyGeneration !in ring &&
+                (it.alg == EnvelopeCrypto.PQ_ENVELOPE_ALG || it.keyGeneration < newest)
+        }
+        val asked = newStewards(creds, containerId, unlisted, waiting, digests)
+        trust.containers.computeIfPresent(containerId) { _, now -> now.copy(newStewards = asked) }
+        storeTrustForReading()
         return ring
+    }
+
+    /**
+     * Whoever was a steward of this notebook on this phone, also if they left since: nobody is ever taken off
+     * [ContainerTrustFloor.authorizedStewards]. A steward of another notebook only counts at the first contact.
+     */
+    private fun historySenders(containerId: String): List<ByteArray> {
+        val before = floorsBefore[containerId]?.takeIf { it.knowsItsStewards() }
+        return pinsBefore
+            .filter { (uid, pin) -> (before == null || uid in before.authorizedStewards) && trust.pinnedStewards[uid] == pin }
+            .values.mapNotNull(::validKey)
+    }
+
+    private fun openEnvelope(containerId: String, env: RemoteEnvelope, raw: ByteArray, senderPub: ByteArray): ByteArray? = runCatching {
+        EnvelopeCrypto.openEnvelope(
+            alg = env.alg,
+            envelope = raw,
+            recipientPrivateKey = identity.privateKey,
+            orgId = orgId,
+            containerId = containerId,
+            generation = env.keyGeneration,
+            recipientDeviceId = identityDeviceId,
+            senderPublicKey = senderPub,
+        )
+    }.getOrNull()?.takeIf { it.size == 32 }
+
+    /**
+     * Who of [unlisted] really sealed one of the [waiting] envelopes, with the key the server shows for them. The
+     * content key is dropped again: it counts only once the user trusted the person ([trustNewSteward]).
+     */
+    private fun newStewards(
+        creds: SessionCredentials,
+        containerId: String,
+        unlisted: Set<String>,
+        waiting: List<RemoteEnvelope>,
+        digests: Map<Long, String>,
+    ): Map<String, String> {
+        if (waiting.isEmpty()) return emptyMap()
+        val before = trust.containers[containerId]?.newStewards.orEmpty()
+        val found = LinkedHashMap<String, String>()
+        for (uid in unlisted) {
+            val shown = try {
+                client.userPublicIdentity(creds, uid)
+            } catch (_: ApiException) {
+                before[uid]?.let { found[uid] = it }
+                continue
+            } catch (_: IOException) {
+                before[uid]?.let { found[uid] = it }
+                continue
+            } ?: continue
+            if (shown.deviceId.isBlank() || shown.deviceId == identityDeviceId || !isOwnOrg(shown.orgId)) continue
+            val pub = validKey(shown.publicKeyBase64) ?: continue
+            val sealedOne = waiting.any { env ->
+                val raw = runCatching { Base64.getDecoder().decode(env.envelopeB64) }.getOrNull() ?: return@any false
+                if (runCatching { EnvelopeCrypto.envelopeSender(env.alg, raw) }.getOrNull() != shown.deviceId) return@any false
+                val contentKey = openEnvelope(containerId, env, raw, pub) ?: return@any false
+                val digest = SharingAndAttachments.sha256Hex(contentKey)
+                contentKey.fill(0)
+                digests[env.keyGeneration].let { it == null || it == digest }
+            }
+            if (!sealedOne) continue
+            val key = Base64.getEncoder().encodeToString(pub)
+            val pinned = trust.pinnedStewards[uid]
+            if (pinned != null && !pub.contentEquals(validKey(pinned))) {
+                // First the changed key (trustNewKey), then this notebook.
+                trust.keyChanges[uid] = key
+                trust.verifiedStewards.remove(uid)
+            } else {
+                found[uid] = key
+            }
+        }
+        return found
     }
 
     /**
@@ -1600,6 +1747,11 @@ class NotesSyncEngine(
         trust.containers[containerId] = reported[containerId]?.let { floor.retiredBy(it.generation) } ?: floor
         storeTrustForReading()
     }
+
+    /** A record that names stewards although no key ever opened: an earlier version stored whomever the server named. */
+    private fun ContainerTrustFloor.nothingOpened() = proven && digests.isEmpty()
+
+    private fun ContainerTrustFloor.knowsItsStewards() = stewardsEstablished && !nothingOpened()
 
     private fun storeTrust() {
         val now = TrustStateCodec.serialize(trust)
@@ -1767,15 +1919,17 @@ class NotesSyncEngine(
         creds: SessionCredentials,
         containerId: String,
         pageId: String,
+        page: NotePage?,
     ): List<DecryptedAttachment> {
         val ring = keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
         val remote = client.listObjectAttachments(creds, pageId)
+        val pins = OlderAttachments(containerId, pageId, page)
         val out = mutableListOf<DecryptedAttachment>()
         for (att in remote) {
             val key = ring[att.keyGeneration] ?: continue
             val metaBytes = runCatching {
                 val raw = Base64.getDecoder().decode(att.metadataCiphertextB64)
-                NoteCrypto.openContent(key, containerId, pageId, ContentKind.ATTACHMENT_META, raw, allowV1 = false).plaintext
+                pins.open(key, "${att.id}/meta", ContentKind.ATTACHMENT_META, raw)
             }.getOrNull() ?: continue
             val meta = runCatching {
                 SharingAndAttachments.parseAttachmentMetaJson(metaBytes)
@@ -1799,48 +1953,100 @@ class NotesSyncEngine(
         creds: SessionCredentials,
         containerId: String,
         pageId: String,
+        page: NotePage?,
         attachment: DecryptedAttachment,
-    ): ByteArray {
-        val expectedDigest = attachment.ciphertextDigest?.takeIf { SharingAndAttachments.isValidSha256Hex(it) }
-            ?: throw GeneralSecurityException("Attachment ${attachment.id} metadata is missing authenticated ciphertext digest")
-        return downloadAttachment(
-            creds = creds,
-            containerId = containerId,
-            pageId = pageId,
-            attachmentId = attachment.id,
-            keyGeneration = attachment.keyGeneration,
-            expectedCiphertextDigest = expectedDigest,
-        )
-    }
+    ): ByteArray = downloadAttachment(
+        creds = creds,
+        containerId = containerId,
+        pageId = pageId,
+        page = page,
+        attachmentId = attachment.id,
+        keyGeneration = attachment.keyGeneration,
+        expectedCiphertextDigest = attachment.ciphertextDigest,
+    )
 
+    /** [expectedCiphertextDigest] is the one in the attachment's sealed metadata, or null when it names none:
+     *  the web app has not always written one. The content key and the page still have to match. */
     fun downloadAttachment(
         creds: SessionCredentials,
         containerId: String,
         pageId: String,
+        page: NotePage?,
         attachmentId: String,
         keyGeneration: Long,
-        expectedCiphertextDigest: String,
+        expectedCiphertextDigest: String?,
     ): ByteArray {
-        if (!SharingAndAttachments.isValidSha256Hex(expectedCiphertextDigest)) {
+        if (expectedCiphertextDigest != null && !SharingAndAttachments.isValidSha256Hex(expectedCiphertextDigest)) {
             throw GeneralSecurityException("Invalid expected ciphertext digest for attachment $attachmentId")
         }
         val ring = keyrings[containerId] ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }
         val key = ring[keyGeneration]
             ?: throw GeneralSecurityException("Missing key generation $keyGeneration for attachment $attachmentId")
         val ciphertext = client.downloadAttachment(creds, attachmentId)
-        val actualDigest = SharingAndAttachments.sha256Hex(ciphertext)
-        if (!java.security.MessageDigest.isEqual(
-                actualDigest.toByteArray(StandardCharsets.US_ASCII),
+        if (expectedCiphertextDigest != null && !java.security.MessageDigest.isEqual(
+                SharingAndAttachments.sha256Hex(ciphertext).toByteArray(StandardCharsets.US_ASCII),
                 expectedCiphertextDigest.lowercase().toByteArray(StandardCharsets.US_ASCII),
             )
         ) {
             throw GeneralSecurityException("Downloaded ciphertext digest does not match authenticated metadata for $attachmentId")
         }
-        return NoteCrypto.openContent(key, containerId, pageId, ContentKind.ATTACHMENT, ciphertext, allowV1 = false).plaintext
+        return OlderAttachments(containerId, pageId, page).open(key, attachmentId, ContentKind.ATTACHMENT, ciphertext)
     }
 
-    fun deleteAttachment(creds: SessionCredentials, pageId: String, attachmentId: String) {
-        client.deleteObjectAttachment(creds, pageId, attachmentId)
+    /**
+     * Files from before the format that names their page. Such a file opens only if the page lists its checksum, or
+     * if neither the page nor the notebook has been moved to the new format yet: the same rule as in the web app.
+     */
+    private inner class OlderAttachments(
+        private val containerId: String,
+        private val pageId: String,
+        /** The page as this phone opened it, never asked for again here. Without it no older file opens. */
+        private val page: NotePage?,
+    ) {
+        private val migrated = trust.containers[containerId]?.migratedV2 == true
+
+        fun open(key: ByteArray, childId: String, kind: ContentKind, sealed: ByteArray): ByteArray = try {
+            NoteCrypto.openContent(key, containerId, pageId, kind, sealed, allowV1 = false).plaintext
+        } catch (e: GeneralSecurityException) {
+            if (!mayBeOlder(childId, sealed)) throw e
+            NoteCrypto.openContent(key, containerId, pageId, kind, sealed, allowV1 = true).plaintext
+        }
+
+        private fun mayBeOlder(childId: String, sealed: ByteArray): Boolean {
+            val listed = (page?.takeIf { it.id == pageId } ?: return false).legacy ?: return !migrated
+            return listed[childId] == SharingAndAttachments.sha256Hex(sealed)
+        }
+    }
+
+    /**
+     * Pages made in the web app show files inside their text. The server deletes a removed file for good after a
+     * while, so the page is read again first, and the removal names the version that no longer shows the file. If
+     * that can't be told, nothing is removed.
+     */
+    fun deleteAttachment(creds: SessionCredentials, containerId: String, pageId: String, attachmentId: String) {
+        val remote = try {
+            client.readObject(creds, pageId)
+        } catch (e: ApiException) {
+            if (e.verdict == 404 || e.verdict == 410) return
+            throw e
+        }
+        val key = keyrings[containerId]?.get(remote.keyGeneration)
+            ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }[remote.keyGeneration]
+            ?: throw IOException(PAGE_NOT_READABLE)
+        val allowV1 = trust.containers[containerId]?.migratedV2 != true
+        val page = runCatching {
+            val opened = NoteCrypto.openContent(key, containerId, pageId, ContentKind.OBJECT, remote.bytes, allowV1)
+            PayloadCodec.parse(String(opened.plaintext, StandardCharsets.UTF_8)) as? ObjectPayload.Page
+        }.getOrNull() ?: throw IOException(PAGE_NOT_READABLE)
+        val waiting = pendingEdits.filter { it.containerId == containerId && it.objectId == pageId }
+            .mapNotNull { it.payload as? ObjectPayload.Page }
+        if ((waiting + page).any { attachmentId in it.body }) throw IOException(ATTACHMENT_STILL_SHOWN)
+        try {
+            client.deleteObjectAttachment(creds, pageId, attachmentId, remote.version)
+        } catch (e: ApiException) {
+            if (e.fromServer && e.code == "version_conflict") throw IOException(PAGE_CHANGED_MEANWHILE, e)
+            throw e
+        }
     }
 
     fun createShareLink(
@@ -1864,6 +2070,15 @@ class NotesSyncEngine(
 
         /** The notebook list is read again before an edit, and before an upload is finished, if the last look is older than this. */
         const val LIST_FRESH_MS = 5_000L
+
+        const val ATTACHMENT_STILL_SHOWN =
+            "The page still shows this file. Remove it from the page and sync, then remove it here."
+
+        const val PAGE_CHANGED_MEANWHILE =
+            "The page was changed on another device or has an open conflict. The file was not removed. Sync and try again."
+
+        const val PAGE_NOT_READABLE =
+            "This phone can't read the page right now. The file was not removed. Sync and try again."
 
         const val TRUST_NOT_SAVED =
             "This phone couldn't store what it knows about the notebook's keys. Edits wait here until it can."
@@ -2014,6 +2229,7 @@ class NotesSyncEngine(
             val overlaid = baseSnapshots.map { snap ->
                 val cid = snap.notebook.id
                 val existingIds = HashSet<String>(snap.pages.size)
+                val waiting = pendingByContainer[cid].orEmpty().map { it.objectId }
                 val updatedPages = snap.pages.map { page ->
                     existingIds.add(page.id)
                     val pending = pendingByKey[cid to page.id] ?: return@map page
@@ -2045,7 +2261,7 @@ class NotesSyncEngine(
                         ),
                     )
                 }
-                snap.copy(pages = updatedPages)
+                snap.copy(pages = updatedPages, changedHere = snap.changedHere?.plus(waiting))
             }
 
             val reachablePages = HashSet<DraftKey>()

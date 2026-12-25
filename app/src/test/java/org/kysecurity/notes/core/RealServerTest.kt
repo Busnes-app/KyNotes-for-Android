@@ -200,7 +200,7 @@ class RealServerTest {
                         plaintextBytes = sampleBytes,
                     )
                     assertTrue(Ids.isValid("att", uploaded.id))
-                    val listedByB = engineB.listAttachments(credsB, nb.notebook.id, recovered.serverPage.id)
+                    val listedByB = engineB.listAttachments(credsB, nb.notebook.id, recovered.serverPage.id, recovered.serverPage)
                     assertEquals(1, listedByB.size)
                     assertEquals("itinerary.txt", listedByB[0].name)
                     assertEquals("text/plain", listedByB[0].mimeType)
@@ -210,11 +210,12 @@ class RealServerTest {
                         creds = credsB,
                         containerId = nb.notebook.id,
                         pageId = recovered.serverPage.id,
+                        page = recovered.serverPage,
                         attachment = listedByB[0],
                     )
                     assertEquals(String(sampleBytes, StandardCharsets.UTF_8), String(downloadedByB, StandardCharsets.UTF_8))
-                    engineA.deleteAttachment(credsA, recovered.serverPage.id, uploaded.id)
-                    assertTrue(engineB.listAttachments(credsB, nb.notebook.id, recovered.serverPage.id).isEmpty())
+                    engineA.deleteAttachment(credsA, nb.notebook.id, recovered.serverPage.id, uploaded.id)
+                    assertTrue(engineB.listAttachments(credsB, nb.notebook.id, recovered.serverPage.id, recovered.serverPage).isEmpty())
 
                     // Sealed share links: Client A seals a share link, unauthenticated reader opens via
                     // GET /api/v1/share-links/{token} + #fragment key, then Client A lists and revokes it.

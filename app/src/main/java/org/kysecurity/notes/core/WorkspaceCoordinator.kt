@@ -35,6 +35,23 @@ class WorkspaceCoordinator {
         block: suspend (isStillCurrent: () -> Boolean) -> T,
     ): T? = mutex.withLock { runCurrent(expectedEpoch, block) }
 
+    /**
+     * Saves [edited] while no other workspace operation runs. [current] is asked only once it is this save's turn, and
+     * [saved] ends before the next one starts, so a second save of the same page never goes out on the version before the
+     * first. Returns `null` when there was nothing left to save or the session ended.
+     */
+    suspend fun <T : Any> savePage(
+        expectedEpoch: Long,
+        edited: NotePage,
+        submitted: PageDraft?,
+        current: () -> PageDraft?,
+        save: suspend (NotePage) -> T,
+        saved: (result: T, sent: PageDraft?) -> Unit,
+    ): T? = run(expectedEpoch) {
+        val now = current()
+        PageDrafts.inTurn(edited, submitted, now)?.let { page -> save(page).also { saved(it, now) } }
+    }
+
     /** [run] on an independent mutex, so a slow network sync never delays draft loading. */
     suspend fun <T> runDraft(
         expectedEpoch: Long,

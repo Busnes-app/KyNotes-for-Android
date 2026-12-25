@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -86,6 +87,7 @@ class MainActivity : ComponentActivity() {
         var railOnRight by mutableStateOf(app.preferencesStore.railOnRight())
         var requireDeviceLockForKeyring by mutableStateOf(app.preferencesStore.requireDeviceLockForKeyring())
         var showSettings by mutableStateOf(false)
+        var syncRequest by mutableIntStateOf(0)
 
         setContent {
             KyNotesTheme(selection = themeSelection) {
@@ -215,57 +217,61 @@ class MainActivity : ComponentActivity() {
                     )
 
                     active.authMode == AuthMode.DEMO -> {
-                        if (showSettings) {
-                            SettingsScreen(
-                                account = active,
-                                colleagueKeys = remember { DemoColleagueKeys() },
-                                themeSelection = themeSelection,
-                                railOnRight = railOnRight,
-                                onSelectTheme = { next ->
-                                    app.preferencesStore.setThemeSelection(next)
-                                    themeSelection = next
-                                },
-                                onSelectRailOnRight = { onRight ->
-                                    app.preferencesStore.setRailOnRight(onRight)
-                                    railOnRight = onRight
-                                },
-                                onExitDemo = {
-                                    app.clearDemoDrafts()
-                                    showSettings = false
-                                    app.signInController.signOut()
-                                },
-                                onBack = { showSettings = false },
-                            )
-                        } else {
-                            AppShell(
-                                account = active,
-                                notesClient = app.notesClient,
-                                loadIdentity = { null },
-                                noteCache = app.noteCache,
-                                trustStore = app.trustStore,
-                                workspaceCoordinator = app.workspaceCoordinator,
-                                railOnRight = railOnRight,
-                                drafts = pageDrafts,
-                                draftPersistenceError = draftPersistenceError,
-                                onRestoreDrafts = { epoch, restored ->
-                                    app.drafts.restore(active.origin, active.userId, epoch, restored)
-                                },
-                                onDraftChange = { epoch, key, draft ->
-                                    app.drafts.edited(active.origin, active.userId, epoch, key, draft)
-                                },
-                                onDraftSaved = { epoch, key, submitted, savedVersion ->
-                                    app.drafts.saved(active.origin, active.userId, epoch, key, submitted, savedVersion)
-                                },
-                                onDraftDeleted = { epoch, key ->
-                                    app.drafts.deleted(active.origin, active.userId, epoch, key)
-                                },
-                                onDraftsFlushed = { epoch, flushedVersions ->
-                                    app.drafts.flushed(active.origin, active.userId, epoch, flushedVersions)
-                                },
-                                onOpenSettings = { showSettings = true },
-                                onSignOut = performSignOut,
-                            )
-                        }
+                        AppShell(
+                            account = active,
+                            notesClient = app.notesClient,
+                            loadIdentity = { null },
+                            noteCache = app.noteCache,
+                            trustStore = app.trustStore,
+                            workspaceCoordinator = app.workspaceCoordinator,
+                            railOnRight = railOnRight,
+                            drafts = pageDrafts,
+                            liveDraft = { app.drafts.current(active.origin, active.userId, it) },
+                            draftPersistenceError = draftPersistenceError,
+                            onRestoreDrafts = { epoch, restored ->
+                                app.drafts.restore(active.origin, active.userId, epoch, restored)
+                            },
+                            onDraftChange = { epoch, key, draft ->
+                                app.drafts.edited(active.origin, active.userId, epoch, key, draft)
+                            },
+                            onDraftSaved = { epoch, key, submitted, savedVersion ->
+                                app.drafts.saved(active.origin, active.userId, epoch, key, submitted, savedVersion)
+                            },
+                            onDraftDeleted = { epoch, key ->
+                                app.drafts.deleted(active.origin, active.userId, epoch, key)
+                            },
+                            onDraftsFlushed = { epoch, flushedVersions ->
+                                app.drafts.flushed(active.origin, active.userId, epoch, flushedVersions)
+                            },
+                            settings = if (showSettings) {
+                                {
+                                    SettingsScreen(
+                                        account = active,
+                                        colleagueKeys = remember { DemoColleagueKeys() },
+                                        themeSelection = themeSelection,
+                                        railOnRight = railOnRight,
+                                        onSelectTheme = { next ->
+                                            app.preferencesStore.setThemeSelection(next)
+                                            themeSelection = next
+                                        },
+                                        onSelectRailOnRight = { onRight ->
+                                            app.preferencesStore.setRailOnRight(onRight)
+                                            railOnRight = onRight
+                                        },
+                                        onExitDemo = {
+                                            app.clearDemoDrafts()
+                                            showSettings = false
+                                            app.signInController.signOut()
+                                        },
+                                        onBack = { showSettings = false },
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onOpenSettings = { showSettings = true },
+                            onSignOut = performSignOut,
+                        )
                     }
 
                     else -> {
@@ -388,38 +394,6 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             }
-                        } else if (showSettings) {
-                            SettingsScreen(
-                                account = active,
-                                colleagueKeys = remember(active) {
-                                    LiveColleagueKeys(
-                                        account = active,
-                                        notesClient = app.notesClient,
-                                        loadIdentity = { app.loadIdentityFor(active) },
-                                        trustStore = app.trustStore,
-                                        coordinator = app.workspaceCoordinator,
-                                    )
-                                },
-                                themeSelection = themeSelection,
-                                railOnRight = railOnRight,
-                                onSelectTheme = { next ->
-                                    app.preferencesStore.setThemeSelection(next)
-                                    themeSelection = next
-                                },
-                                onSelectRailOnRight = { onRight ->
-                                    app.preferencesStore.setRailOnRight(onRight)
-                                    railOnRight = onRight
-                                },
-                                keyringState = keyringState,
-                                requireDeviceLockForKeyring = requireDeviceLockForKeyring,
-                                onToggleRequireDeviceLockForKeyring = toggleRequireDeviceLock,
-                                onOpenUrl = { url -> openExternalHttps(url) },
-                                onUnlockKeyring = {
-                                    showSettings = false
-                                    app.keyring.unlock()
-                                },
-                                onBack = { showSettings = false },
-                            )
                         } else {
                             AppShell(
                                 account = active,
@@ -430,6 +404,7 @@ class MainActivity : ComponentActivity() {
                                 workspaceCoordinator = app.workspaceCoordinator,
                                 railOnRight = railOnRight,
                                 drafts = pageDrafts,
+                                liveDraft = { app.drafts.current(active.origin, active.userId, it) },
                                 draftPersistenceError = draftPersistenceError,
                                 onRestoreDrafts = { epoch, restored ->
                                     app.drafts.restore(active.origin, active.userId, epoch, restored)
@@ -445,6 +420,45 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onDraftsFlushed = { epoch, flushedVersions ->
                                     app.drafts.flushed(active.origin, active.userId, epoch, flushedVersions)
+                                },
+                                syncRequest = syncRequest,
+                                settings = if (showSettings) {
+                                    {
+                                        SettingsScreen(
+                                            account = active,
+                                            colleagueKeys = remember(active) {
+                                                LiveColleagueKeys(
+                                                    account = active,
+                                                    notesClient = app.notesClient,
+                                                    loadIdentity = { app.loadIdentityFor(active) },
+                                                    trustStore = app.trustStore,
+                                                    coordinator = app.workspaceCoordinator,
+                                                    onTrusted = { syncRequest++ },
+                                                )
+                                            },
+                                            themeSelection = themeSelection,
+                                            railOnRight = railOnRight,
+                                            onSelectTheme = { next ->
+                                                app.preferencesStore.setThemeSelection(next)
+                                                themeSelection = next
+                                            },
+                                            onSelectRailOnRight = { onRight ->
+                                                app.preferencesStore.setRailOnRight(onRight)
+                                                railOnRight = onRight
+                                            },
+                                            keyringState = keyringState,
+                                            requireDeviceLockForKeyring = requireDeviceLockForKeyring,
+                                            onToggleRequireDeviceLockForKeyring = toggleRequireDeviceLock,
+                                            onOpenUrl = { url -> openExternalHttps(url) },
+                                            onUnlockKeyring = {
+                                                showSettings = false
+                                                app.keyring.unlock()
+                                            },
+                                            onBack = { showSettings = false },
+                                        )
+                                    }
+                                } else {
+                                    null
                                 },
                                 onOpenSettings = { showSettings = true },
                                 onSignOut = performSignOut,
@@ -466,7 +480,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        (application as? KyNotesApp)?.clearActiveActivity(this)
+        (application as? KyNotesApp)?.let {
+            it.drafts.saveNow()
+            it.clearActiveActivity(this)
+        }
         super.onStop()
     }
 

@@ -3,6 +3,7 @@
 ## Encrypted attachments
 
 - Page attachments are encrypted on the device (`SharingAndAttachments.kt`, `ContentKind.ATTACHMENT` / `ATTACHMENT_META`) and uploaded in chunks through `/api/v1/containers/{id}/uploads` and `/api/v1/objects/{id}/attachments`.
+- Before it removes an attachment, the app reads the page again (`NotesSyncEngine.deleteAttachment`). If the page or an edit waiting on the phone still shows the file, nothing is removed. Otherwise `DELETE …/attachments/{id}?objectVersion=N` names the version it checked. The server frees the file, or answers `409 version_conflict` if the page changed meanwhile, and the file stays.
 - Attachment document URIs are validated through `DocumentUriGuard` before reading local files.
 
 ## Sealed share links

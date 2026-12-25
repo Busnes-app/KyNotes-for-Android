@@ -179,14 +179,21 @@ class KeyChangeTest {
         }
     }
 
-    /** Krotri always names the organization; other servers may leave it out. */
+    /** The server may name no organization; a key wrapped for another one never opens (WebNotebookTest). */
     @Test
-    fun aColleagueWithoutAnOrganizationCountsOnlyWhereNoneIsRequired() {
+    fun aColleagueOfAnotherOrganizationNeverCounts() {
         val alice = Ids.mint("usr", rng)
         val aliceDevice = Ids.mint("dev", rng)
         val bob = Ids.mint("usr", rng)
+        val bobDevice = Ids.mint("dev", rng)
         val containerId = Ids.mint("cnt", rng)
-        val bobKey = b64.encodeToString(IdentityCrypto.generatePqIdentity(random = rng).publicKey)
+        val aliceId = IdentityCrypto.generatePqIdentity(random = rng)
+        val bobId = IdentityCrypto.generatePqIdentity(random = rng)
+        val bobKey = b64.encodeToString(bobId.publicKey)
+        val envelope = EnvelopeCrypto.sealPqEnvelope(
+            contentKey = ByteArray(32).also { rng.nextBytes(it) }, recipientPublicKey = aliceId.publicKey, orgId = "org_a", containerId = containerId,
+            generation = 1L, recipientDeviceId = aliceDevice, senderPrivateKey = bobId.privateKey, senderDeviceId = bobDevice,
+        )
         val shownOrg = java.util.concurrent.atomic.AtomicReference("")
         server.createContext("/api/v1/") { ex ->
             val path = ex.requestURI.path
@@ -197,9 +204,12 @@ class KeyChangeTest {
                 ).toString()
                 path.endsWith("/members") -> JSONArray()
                     .put(JSONObject().put("userId", bob).put("username", "bob").put("role", "owner").put("approved", true)).toString()
-                path.endsWith("/identity") -> JSONObject().put("deviceId", "dev_bob").put("orgId", shownOrg.get())
+                path.endsWith("/identity") -> JSONObject().put("deviceId", bobDevice).put("orgId", shownOrg.get())
                     .put("publicKey", bobKey).put("wrapAlg", "aes-256-gcm").toString()
-                path.endsWith("/envelopes") -> "[]"
+                path.endsWith("/envelopes") -> JSONArray().put(
+                    JSONObject().put("id", "e1").put("deviceId", aliceDevice).put("keyGeneration", 1L)
+                        .put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG).put("envelope", b64.encodeToString(envelope)),
+                ).toString()
                 else -> """{"changes":[],"nextCursor":"1","hasMore":false}"""
             }.toByteArray()
             ex.responseHeaders.add("Content-Type", "application/json")
@@ -208,28 +218,26 @@ class KeyChangeTest {
         }
         server.start()
         val creds = SessionCredentials(origin, null, "sess", "csrf")
-        fun engine(trust: TrustState, required: Boolean) =
-            NotesSyncEngine(client, alice, aliceDevice, "org_a", IdentityCrypto.generatePqIdentity(random = rng), trust, rng, required)
-        fun pinned(org: String, required: Boolean): Boolean {
+        fun engine(trust: TrustState) =
+            NotesSyncEngine(client, alice, aliceDevice, "org_a", aliceId, trust, rng)
+        fun pinned(org: String): Boolean {
             shownOrg.set(org)
             val trust = TrustState()
-            // Nothing can be opened here; only who counts as a colleague matters.
-            engine(trust, required).use { runCatching { it.syncAll(creds) } }
+            engine(trust).use { it.syncAll(creds) }
             return bob in trust.pinnedStewards
         }
-        assertTrue(pinned("org_a", required = true))
-        assertFalse(pinned("", required = true))
-        assertTrue(pinned("", required = false))
-        assertFalse(pinned("org_b", required = false))
+        assertTrue(pinned("org_a"))
+        assertTrue(pinned(""))
+        assertFalse(pinned("org_b"))
 
         // The same rule when the user confirms a changed key.
-        fun trusted(required: Boolean): Boolean {
-            shownOrg.set("")
+        fun trusted(org: String): Boolean {
+            shownOrg.set(org)
             val trust = TrustState().apply { keyChanges[bob] = bobKey }
-            return engine(trust, required).use { it.trustNewKey(creds, bob, bobKey) }
+            return engine(trust).use { it.trustNewKey(creds, bob, bobKey) }
         }
-        assertFalse(trusted(required = true))
-        assertTrue(trusted(required = false))
+        assertTrue(trusted(""))
+        assertFalse(trusted("org_b"))
     }
 
     @Test

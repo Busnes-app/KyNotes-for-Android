@@ -65,7 +65,6 @@ internal class FakeServer : KeyringServer {
     var profileGate: CompletableDeferred<Unit>? = null
     var profileResult = Fx.profile
     val userId get() = profileResult.id
-    val logouts = mutableListOf<String>()
 
     override suspend fun advert(origin: String, pin: String?): KeyringAdvert? {
         advertCalls++
@@ -109,10 +108,6 @@ internal class FakeServer : KeyringServer {
         checkCalls++
         checkGate?.await()
         return checks.removeFirstOrNull() ?: check
-    }
-
-    override suspend fun logout(origin: String, token: String, pin: String?) {
-        logouts += token
     }
 
     fun binding() = KeyringBinding(

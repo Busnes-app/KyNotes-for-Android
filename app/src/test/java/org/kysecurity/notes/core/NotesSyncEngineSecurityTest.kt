@@ -793,6 +793,13 @@ class NotesSyncEngineSecurityTest {
                 ex.responseBody.use { it.write(served) }
                 return@createContext
             }
+            if (method == "GET" && path.startsWith("/api/v1/objects/") && !path.endsWith("/attachments")) {
+                val gone = """{"error":"not found"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(404, gone.size.toLong())
+                ex.responseBody.use { it.write(gone) }
+                return@createContext
+            }
             val body: ByteArray = when {
                 method == "GET" && path == "/api/v1/containers/$containerId/members" -> JSONArray()
                     .put(JSONObject().put("userId", aliceUserId).put("username", "alice").put("role", "owner").put("approved", true))
@@ -834,20 +841,31 @@ class NotesSyncEngineSecurityTest {
 
         val creds = SessionCredentials(origin, null, "sess", "csrf")
         NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
-            val listed = engine.listAttachments(creds, containerId, pageId)
+            val listed = engine.listAttachments(creds, containerId, pageId, page = null)
             assertEquals(2, listed.size)
             val attA = listed.first { it.id == attAId }
             assertEquals(digestA, attA.ciphertextDigest)
 
             // Normal download succeeds and returns exact plaintext A.
-            val okBytes = engine.downloadAttachment(creds, containerId, pageId, attA)
+            val okBytes = engine.downloadAttachment(creds, containerId, pageId, null, attA)
             assertEquals("legitimate-contract-pdf", String(okBytes, StandardCharsets.UTF_8))
 
             // Malicious server substitutes attachment B's valid ciphertext (which passes AES-GCM
             // under the same container/page/gen!) for attachment A -> must fail closed on digest check.
             swapCiphertext.set(true)
             assertThrows(GeneralSecurityException::class.java) {
-                engine.downloadAttachment(creds, containerId, pageId, attA)
+                engine.downloadAttachment(creds, containerId, pageId, null, attA)
+            }
+            swapCiphertext.set(false)
+
+            // As the web app wrote it at first: no digest in the metadata. A digest that is none is refused.
+            assertEquals("legitimate-contract-pdf", String(engine.downloadAttachment(creds, containerId, pageId, null, attA.copy(ciphertextDigest = null)), StandardCharsets.UTF_8))
+            assertThrows(GeneralSecurityException::class.java) {
+                engine.downloadAttachment(creds, containerId, pageId, null, attA.copy(ciphertextDigest = ""))
+            }
+            // Without a digest the file still has to belong to this page.
+            assertThrows(GeneralSecurityException::class.java) {
+                engine.downloadAttachment(creds, containerId, Ids.mint("obj", rng), null, attA.copy(ciphertextDigest = null))
             }
         }
     }
@@ -1637,7 +1655,7 @@ class NotesSyncEngineSecurityTest {
             engine.syncAll(SessionCredentials(origin, null, "sess", "csrf"))
         }
         assertTrue("The sync must go on past the empty member list", envelopesRead.get() > 0)
-        assertEquals(setOf(userId), trust.containers[containerId]?.authorizedStewards)
+        assertEquals("Nobody was found, so nothing is settled", false, trust.containers[containerId]?.stewardsEstablished)
     }
 
     private fun membersFailureChangesNoStewards(failStatus: Int, failType: String, failBody: String) {

@@ -2,6 +2,7 @@ package org.kysecurity.notes.storage
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -65,8 +66,8 @@ class WorkspaceCacheSecurityTest {
             version = 2L,
             savedAt = "2026-12-03T00:00:00Z",
             legacy = mapOf(
-                "att_01h0000000000000000000001" to "a".repeat(64),
-                "cmt_01h0000000000000000000002" to "b".repeat(64),
+                "att_01h00000000000000000000001" to "a".repeat(64),
+                "cmt_01h00000000000000000000002" to "b".repeat(64),
             ),
         )
         val snap = NotebookSnapshot(
@@ -105,6 +106,18 @@ class WorkspaceCacheSecurityTest {
             pendingEdits = listOf(pending),
         )
     }
+
+    @Test
+    fun whichPagesWaitForTheServerIsKnownAfterARestart() {
+        val cache = testCache(tmpCacheDir())
+        val sample = sampleWorkspace("Plan")
+        for (changedHere in listOf(null, emptySet(), setOf(sample.pendingEdits.single().objectId))) {
+            cache.save("https://a.example.com", "usr_1", sample.copy(snapshots = sample.snapshots.map { it.copy(changedHere = changedHere) }))
+            assertEquals(changedHere, cache.load("https://a.example.com", "usr_1")!!.snapshots.single().changedHere)
+        }
+    }
+
+    private fun tmpCacheDir() = Files.createTempDirectory("kynotes-changed-here").toFile().apply { deleteOnExit() }
 
     @Test
     fun inFlightSaveAfterSignOutCannotRestoreCacheAndCrossOriginSameUserIdStaysIsolated() = runBlocking {
@@ -159,6 +172,21 @@ class WorkspaceCacheSecurityTest {
     }
 
     @Test
+    fun anEmptyListOfOlderFilesStaysAList() {
+        val root = java.nio.file.Files.createTempDirectory("lists").toFile()
+        val cache = testCache(File(root, "cache"))
+        val workspace = sampleWorkspace("Lists")
+        fun back(legacy: Map<String, String>?): Map<String, String>? {
+            val snapshots = workspace.snapshots.map { s -> s.copy(pages = s.pages.map { it.copy(legacy = legacy) }) }
+            cache.save("https://notes.example", "usr_a", workspace.copy(snapshots = snapshots))
+            return cache.load("https://notes.example", "usr_a")!!.snapshots.first().pages.first().legacy
+        }
+        assertEquals(emptyMap<String, String>(), back(emptyMap()))
+        assertEquals(null, back(null))
+        root.deleteRecursively()
+    }
+
+    @Test
     fun cacheIsBoundToBothOriginAndUserIdInPathAndAad() {
         val root = Files.createTempDirectory("kynotes-cache-origin-test").toFile()
         val cacheDir = File(root, "kynotes_cache").apply { mkdirs() }
@@ -177,8 +205,8 @@ class WorkspaceCacheSecurityTest {
             assertEquals("Alpha-only note", loadedA!!.snapshots.single().pages.single().title)
             assertEquals(
                 mapOf(
-                    "att_01h0000000000000000000001" to "a".repeat(64),
-                    "cmt_01h0000000000000000000002" to "b".repeat(64),
+                    "att_01h00000000000000000000001" to "a".repeat(64),
+                    "cmt_01h00000000000000000000002" to "b".repeat(64),
                 ),
                 loadedA.snapshots.single().pages.single().legacy,
             )
@@ -321,7 +349,7 @@ class WorkspaceCacheSecurityTest {
         try {
             val coordinator = WorkspaceCoordinator()
             val late = mutableListOf<suspend () -> Unit>()
-            val store = DraftStore(coordinator, cache::saveDrafts) { late += it }
+            val store = DraftStore(coordinator, cache::saveDrafts) { late += it; Job() }
             fun writeToDisk() = runBlocking { late.toList().forEach { it() } }.also { late.clear() }
             val origin = "https://notes.example.com"
             val alice = "usr_01h0000000000000000000001"
