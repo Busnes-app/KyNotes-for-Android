@@ -1,6 +1,8 @@
 package org.kysecurity.notes.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,9 +17,15 @@ import kotlinx.coroutines.flow.asStateFlow
 class DraftStore(
     private val coordinator: WorkspaceCoordinator,
     private val save: (origin: String, userId: String, drafts: Map<DraftKey, PageDraft>) -> Unit,
-    private val launch: (suspend () -> Unit) -> Unit,
+    private val launch: (suspend () -> Unit) -> Job,
 ) {
     private val memory = Any()
+
+    /** The accounts whose typing is not on disk yet, each with the epoch of its newest edit. Guarded by [memory]. */
+    private val unsaved = HashMap<Pair<String, String>, Long>()
+
+    /** Who waits to save an account's typing. One that was cancelled no longer counts. Guarded by [memory]. */
+    private val timers = HashMap<Pair<String, String>, Job>()
     private val _drafts = MutableStateFlow<Map<Pair<String, String>, Map<DraftKey, PageDraft>>>(emptyMap())
     val drafts: StateFlow<Map<Pair<String, String>, Map<DraftKey, PageDraft>>> = _drafts.asStateFlow()
 
@@ -31,8 +39,34 @@ class DraftStore(
         change(origin to userId, epoch) { PageDrafts.mergePreservingExisting(it.orEmpty(), persisted) }
     }
 
-    fun edited(origin: String, userId: String, epoch: Long, key: DraftKey, draft: PageDraft) =
-        changeAndSave(origin to userId, epoch) { it.orEmpty() + (key to draft) }
+    /** Typing: whatever comes within [SAVE_EVERY_MS] is saved in one write. [saveNow] doesn't wait for it. */
+    fun edited(origin: String, userId: String, epoch: Long, key: DraftKey, draft: PageDraft) {
+        val scope = origin to userId
+        change(scope, epoch) { it.orEmpty() + (key to draft) }
+        if (origin == DemoNotes.DEMO_ORIGIN) return
+        synchronized(memory) {
+            markUnsaved(scope, epoch)
+            if (timers[scope]?.isActive == true) return
+            timers[scope] = launch {
+                delay(SAVE_EVERY_MS)
+                synchronized(memory) { timers.remove(scope) } // whatever is typed from here on needs the next one
+                saveTyped(scope)
+            }
+        }
+    }
+
+    /** Call with [memory] held. */
+    private fun markUnsaved(scope: Pair<String, String>, epoch: Long) {
+        unsaved[scope] = maxOf(epoch, unsaved[scope] ?: epoch)
+    }
+
+    /** Saves what was typed last without waiting. Call when the app leaves the screen: it may not come back. */
+    fun saveNow() = synchronized(memory) { unsaved.keys.toList() }.forEach { launch { saveTyped(it) } }
+
+    private fun saveTyped(scope: Pair<String, String>) {
+        val epoch = synchronized(memory) { unsaved.remove(scope) } ?: return
+        write(scope, epoch)
+    }
 
     fun saved(origin: String, userId: String, epoch: Long, key: DraftKey, submitted: PageDraft?, savedVersion: Long?) =
         changeAndSave(origin to userId, epoch) { cur -> cur?.let { PageDrafts.afterSave(it, key, submitted, savedVersion) } }
@@ -46,8 +80,11 @@ class DraftStore(
     }
 
     /** Drops one account's drafts from memory. For a wipe, call [WorkspaceCoordinator.invalidateForWipe] first. */
-    fun forget(origin: String, userId: String) = synchronized(memory) {
-        _drafts.value -= origin to userId
+    fun forget(origin: String, userId: String): Unit = synchronized(memory) {
+        val scope = origin to userId
+        _drafts.value -= scope
+        unsaved.remove(scope)
+        timers.remove(scope)?.cancel()
         _persistenceError.value = null
     }
 
@@ -58,18 +95,21 @@ class DraftStore(
     ) {
         change(scope, epoch, next)
         if (scope.first == DemoNotes.DEMO_ORIGIN) return
-        launch {
-            try {
-                coordinator.writeDrafts(epoch, scope) {
-                    val now = _drafts.value[scope] ?: return@writeDrafts
-                    save(scope.first, scope.second, now)
-                    _persistenceError.value = null
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                if (coordinator.isCurrent(epoch)) _persistenceError.value = "Draft kept in memory; could not save locally"
+        launch { write(scope, epoch) }
+    }
+
+    private fun write(scope: Pair<String, String>, epoch: Long) {
+        try {
+            coordinator.writeDrafts(epoch, scope) {
+                val now = _drafts.value[scope] ?: return@writeDrafts
+                save(scope.first, scope.second, now)
+                _persistenceError.value = null
             }
+        } catch (e: Exception) {
+            // Still only in memory: leaving the app or the next typing tries again.
+            synchronized(memory) { if (coordinator.keepsDrafts(epoch, scope)) markUnsaved(scope, epoch) }
+            if (e is CancellationException) throw e
+            if (coordinator.isCurrent(epoch)) _persistenceError.value = "Draft kept in memory; could not save locally"
         }
     }
 
@@ -85,5 +125,9 @@ class DraftStore(
         synchronized(memory) {
             if (coordinator.keepsDrafts(epoch, scope)) next(_drafts.value[scope])?.let { _drafts.value += scope to it }
         }
+    }
+
+    companion object {
+        const val SAVE_EVERY_MS = 250L
     }
 }

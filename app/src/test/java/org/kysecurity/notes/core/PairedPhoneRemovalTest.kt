@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -32,6 +33,7 @@ import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import kotlin.coroutines.CoroutineContext
 
 /** When a paired phone asks whether it was removed, and what may run beside the deletion. Uses the real list of wipes. */
 class PairedPhoneRemovalTest {
@@ -78,8 +80,8 @@ class PairedPhoneRemovalTest {
             load = file::load,
             save = file::save,
             send = { api.revokeOwnDevice(it.origin, it.deviceId, it.deviceSecret, it.pin) },
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
-            dispatcher = Dispatchers.Unconfined,
+            scope = CoroutineScope(SupervisorJob()),
+            dispatcher = AtOnce,
             now = { PhoneTime(elapsedMs = 1, boot = 1, wallMs = 1) },
             wentThrough = { true },
         )
@@ -120,6 +122,11 @@ class PairedPhoneRemovalTest {
     private fun record(a: StoredAccount) {
         wiper.record(WipeTarget(a.origin, a.userId, a.deviceId, a.hostedKeyring))
         coordinator.invalidate()
+    }
+
+    /** Like [Dispatchers.Unconfined], which can't take turns. */
+    private object AtOnce : CoroutineDispatcher() {
+        override fun dispatch(context: CoroutineContext, block: Runnable) = block.run()
     }
 
     /** By default everything a call starts is done when it returns. */

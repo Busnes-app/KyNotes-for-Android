@@ -53,6 +53,7 @@ class KeyringLifecycleHttpTest {
     private var lastStartHadUnknownField = false
     private var returnCodeExpired = false
     private var returnHandoffExpected = true
+    private var returnUsername: String? = null
     private var returnBindingHandoffExpected = true
     private val nonce = "nonce-test-123"
     private val keyringVersion = "26142ca4-a93c-4dc3-b314-dad35b7fb82f"
@@ -122,6 +123,7 @@ class KeyringLifecycleHttpTest {
                     .put("user_id", "usr-notes-1")
                     .put("org_id", "org-notes-1")
                     .put("handoff_expected", returnHandoffExpected)
+                    .putOpt("username", returnUsername)
                     .toString(),
             )
         }
@@ -238,6 +240,22 @@ class KeyringLifecycleHttpTest {
         assertEquals("kyid-sub-42", app.persisted!!.account!!.subject)
         assertArrayEquals(subkey, vault.activeSubkey())
         assertNull(vault.pending)
+    }
+
+    @Test
+    fun theServersNameForThePersonIsShownAndItsAddressWithoutOne() = runBlocking {
+        for ((sent, shown) in listOf("mila\u202e\n" to "mila", null to "127.0.0.1", "  " to "127.0.0.1")) {
+            returnUsername = sent
+            vault = FakeVault()
+            app = FakeApp()
+            val lc = lifecycle()
+            assertTrue(lc.beginSignIn(request(hostedSsoConfig().toAdvert())))
+            lc.await { it is KeyringUiState.AwaitingBrowser }
+            lc.deliverCallback(sealPacketForCurrentStart())
+            lc.await { it is KeyringUiState.Ready }
+            assertEquals(shown, app.persisted!!.profile.username)
+            assertEquals("usr-notes-1", app.persisted!!.profile.id)
+        }
     }
 
     @Test

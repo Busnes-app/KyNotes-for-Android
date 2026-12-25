@@ -1,8 +1,10 @@
 package org.kysecurity.notes
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -26,6 +28,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.CoroutineContext
 
 class SignInControllerTest {
     private lateinit var server: HttpServer
@@ -403,6 +406,7 @@ class SignInControllerTest {
         recordSignOut: (StoredAccount) -> Unit,
         finishWipes: () -> Boolean = { true },
         wipesUnreadable: Boolean = false,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     ) = SignInController(
         authApi = AuthApi(tls = { _, _ -> null }, allowLoopbackHttp = true),
         loadSession = { saved.get() },
@@ -412,7 +416,8 @@ class SignInControllerTest {
         finishWipes = finishWipes,
         wipesUnreadable = { wipesUnreadable },
         advertisesKeyring = { _, _ -> ServerMode.UNKNOWN },
-        scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+        ioDispatcher = ioDispatcher,
+        scope = CoroutineScope(SupervisorJob() + ioDispatcher),
     )
 
     private val ordinaryAccount = StoredAccount(
@@ -441,6 +446,26 @@ class SignInControllerTest {
             controller.account.value == null
         }
         await { controller.error.value == KeyringLifecycle.WIPE_UNFINISHED }
+    }
+
+    @Test
+    fun aSecondTapOnSignOutDoesNotHideWhatTheFirstHasToSay() {
+        val atOnce = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) = block.run()
+        }
+        lateinit var controller: SignInController
+        controller = ordinaryController(
+            AtomicReference(ordinaryAccount),
+            recordSignOut = {},
+            finishWipes = {
+                controller.signOut()
+                false
+            },
+            ioDispatcher = atOnce,
+        )
+        controller.signOut()
+        assertNull(controller.account.value)
+        assertEquals(KeyringLifecycle.WIPE_UNFINISHED, controller.error.value)
     }
 
     @Test

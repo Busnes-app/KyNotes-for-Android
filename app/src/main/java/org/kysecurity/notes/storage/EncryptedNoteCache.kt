@@ -380,7 +380,8 @@ class EncryptedNoteCache internal constructor(
                             }
                         },
                     )
-                    .put("unreadableCount", snap.unreadableCount),
+                    .put("unreadableCount", snap.unreadableCount)
+                    .putOpt("changedHere", snap.changedHere?.let(::JSONArray)),
             )
         }
     }
@@ -444,6 +445,7 @@ class EncryptedNoteCache internal constructor(
                     )
                 },
                 unreadableCount = obj.optInt("unreadableCount", 0),
+                changedHere = obj.optJSONArray("changedHere")?.let { ids -> (0 until ids.length()).map(ids::optString).toSet() },
             )
         }.getOrNull()
     }

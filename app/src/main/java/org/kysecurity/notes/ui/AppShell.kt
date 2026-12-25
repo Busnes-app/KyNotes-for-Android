@@ -140,6 +140,10 @@ fun AppShell(
     onDraftSaved: (Long, DraftKey, PageDraft?, Long?) -> Unit = { _, _, _, _ -> },
     onDraftDeleted: (Long, DraftKey) -> Unit = { _, _ -> },
     onDraftsFlushed: (Long, Map<DraftKey, Long>) -> Unit = { _, _ -> },
+    /** Raised when something outside asks for a sync, such as a key trusted in Settings. */
+    syncRequest: Int = 0,
+    /** Shown instead of the notes while it is set. The open note, the selection and a sync under way stay. */
+    settings: (@Composable () -> Unit)? = null,
     onOpenSettings: () -> Unit,
     onSignOut: () -> Unit,
 ) {
@@ -474,6 +478,9 @@ fun AppShell(
         }
     }
 
+    val syncRequestAtStart = remember(accountKey) { syncRequest }
+    LaunchedEffect(syncRequest) { if (syncRequest != syncRequestAtStart) triggerSync() }
+
     LaunchedEffect(accountKey, sessionEpoch, attachmentContainerId, attachmentPageId) {
         val cid = attachmentContainerId
         val pid = attachmentPageId
@@ -642,6 +649,11 @@ fun AppShell(
                 }
             }
         }
+    }
+
+    if (settings != null) {
+        settings()
+        return
     }
 
     keyChangePrompts.firstOrNull { Triple(it.userId, it.changedTo, it.isNew) !in dismissedKeyChanges }?.let { row ->
@@ -1055,7 +1067,7 @@ fun AppShell(
                                                 is PageSaveOutcome.QueuedOffline -> {
                                                     val updated = base.map { s ->
                                                         if (s.notebook.id != containerId) s
-                                                        else s.copy(pages = s.pages.map { if (it.id == page.id) page else it })
+                                                        else s.withWaiting(page)
                                                     }
                                                     persistCache(updated, engine)
                                                     Triple(

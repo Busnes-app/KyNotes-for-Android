@@ -2,6 +2,7 @@ package org.kysecurity.notes.storage
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -105,6 +106,18 @@ class WorkspaceCacheSecurityTest {
             pendingEdits = listOf(pending),
         )
     }
+
+    @Test
+    fun whichPagesWaitForTheServerIsKnownAfterARestart() {
+        val cache = testCache(tmpCacheDir())
+        val sample = sampleWorkspace("Plan")
+        for (changedHere in listOf(null, emptySet(), setOf(sample.pendingEdits.single().objectId))) {
+            cache.save("https://a.example.com", "usr_1", sample.copy(snapshots = sample.snapshots.map { it.copy(changedHere = changedHere) }))
+            assertEquals(changedHere, cache.load("https://a.example.com", "usr_1")!!.snapshots.single().changedHere)
+        }
+    }
+
+    private fun tmpCacheDir() = Files.createTempDirectory("kynotes-changed-here").toFile().apply { deleteOnExit() }
 
     @Test
     fun inFlightSaveAfterSignOutCannotRestoreCacheAndCrossOriginSameUserIdStaysIsolated() = runBlocking {
@@ -336,7 +349,7 @@ class WorkspaceCacheSecurityTest {
         try {
             val coordinator = WorkspaceCoordinator()
             val late = mutableListOf<suspend () -> Unit>()
-            val store = DraftStore(coordinator, cache::saveDrafts) { late += it }
+            val store = DraftStore(coordinator, cache::saveDrafts) { late += it; Job() }
             fun writeToDisk() = runBlocking { late.toList().forEach { it() } }.also { late.clear() }
             val origin = "https://notes.example.com"
             val alice = "usr_01h0000000000000000000001"

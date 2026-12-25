@@ -50,6 +50,7 @@ class LiveColleagueKeys(
     private val loadIdentity: () -> HeldIdentity?,
     private val trustStore: TrustStore,
     private val coordinator: WorkspaceCoordinator,
+    private val onTrusted: () -> Unit = {},
 ) : ColleagueKeySource {
     private val epoch = coordinator.currentEpoch()
     private val creds = SessionCredentials(
@@ -88,7 +89,7 @@ class LiveColleagueKeys(
                 row.isNew -> it.trustNewSteward(creds, row.userId, row.changedTo)
                 else -> it.trustNewKey(creds, row.userId, row.changedTo)
             }
-        } == true
+        }.let { trusted -> (trusted == true).also { if (it) onTrusted() } }
 }
 
 /** Settings → Colleague keys: each pin's fingerprint, safety number and verified mark, as in Notes web. */

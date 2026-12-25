@@ -42,6 +42,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -50,6 +51,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.kysecurity.notes.R
 import org.kysecurity.notes.core.DecryptedAttachment
 import org.kysecurity.notes.core.DraftKey
@@ -260,6 +263,7 @@ fun NotesWorkspace(
                     }
                 }
 
+                val previews = remember(activeSnapshot.notebook.id) { mutableMapOf<String, String>() }
                 LazyColumn(
                     modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -306,7 +310,7 @@ fun NotesWorkspace(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    val previewText = (draft?.document ?: page.document()).toPlainText().replace('\n', ' ').trim().take(80)
+                                    val previewText = pagePreview(page, draft?.document, previews)
                                     val preview = if (draft != null) {
                                         val tag = stringResource(R.string.notes_unsaved)
                                         if (previewText.isNotBlank()) "$tag · $previewText" else tag
@@ -502,4 +506,19 @@ private fun SyncStatusBanner(syncStatus: String?, pendingCount: Int) {
         color = MaterialTheme.colorScheme.primary,
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
     )
+}
+
+/**
+ * The first words of a page for the list. Reading a long note takes a while, so it happens off the main thread;
+ * until then the row keeps its height, or shows what [last] remembers from before it was scrolled away.
+ */
+@Composable
+private fun pagePreview(page: NotePage, draft: NoteDocument?, last: MutableMap<String, String>): String {
+    val shown by produceState(last[page.id] ?: if (page.body.isBlank()) "" else "\u00a0", page.id, page.body, draft) {
+        value = withContext(Dispatchers.Default) {
+            (draft ?: page.document()).toPlainText().replace('\n', ' ').trim().take(80)
+        }
+        last[page.id] = value
+    }
+    return shown
 }

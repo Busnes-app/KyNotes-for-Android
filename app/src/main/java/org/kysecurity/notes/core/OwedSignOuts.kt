@@ -4,9 +4,11 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlin.coroutines.CoroutineContext
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -173,11 +175,13 @@ class OwedSignOuts(
     private val save: (List<OwedSignOut>) -> Unit,
     private val send: (OwedSignOut) -> SignOutAnswer,
     private val scope: CoroutineScope,
-    private val dispatcher: CoroutineDispatcher,
+    dispatcher: CoroutineDispatcher,
     private val now: () -> PhoneTime,
     /** [signOutSettler], for what an earlier run left. Asked on every try until it knows. */
     private val wentThrough: (OwedSignOut) -> Boolean?,
 ) {
+    /** One try at a time: a cancelled one may still wait for its answer. */
+    private val inTurn = dispatcher.limitedParallelism(1)
     private var entries = emptyList<OwedSignOut>()
 
     /** Until the file was read it is never written over. */
@@ -235,9 +239,9 @@ class OwedSignOuts(
     @Synchronized
     fun retry() {
         job?.cancel()
-        job = scope.launch(dispatcher) {
+        job = scope.launch(inTurn) {
             var step = 0
-            while (tryAll()) {
+            while (tryAll(coroutineContext)) {
                 delay(PAUSES_MS[minOf(step++, PAUSES_MS.lastIndex)])
             }
         }
@@ -250,13 +254,17 @@ class OwedSignOuts(
     }
 
     /** False once nothing is left to tell, to settle or to save. */
-    private fun tryAll(): Boolean {
+    private fun tryAll(context: CoroutineContext): Boolean {
         change { list -> list.mapNotNull(::settled) }
         for (owed in synchronized(this) { entries }.filter { it.pending }) {
+            context.ensureActive()
             val answer = runCatching { send(owed) }.getOrDefault(SignOutAnswer.Retry)
-            val time = now()
             synchronized(this) { failed = if (answer == SignOutAnswer.Ended) failed - owed.deviceId else failed + owed.deviceId }
-            change { list -> list.mapNotNull { if (it.isSame(owed)) it.after(answer, time) else it } }
+            // An answer that came counts, also if a newer try waits for this one to end.
+            change { list ->
+                val time = now()
+                list.mapNotNull { if (it.isSame(owed)) it.after(answer, time) else it }
+            }
         }
         return synchronized(this) { entries != onDisk || entries.any { !it.gaveUp } }
     }
@@ -277,8 +285,14 @@ class OwedSignOuts(
 
     /** The time since the last try that is certain. A negative boot isn't known, so it proves no restart. */
     private fun OwedSignOut.sinceLastTry(time: PhoneTime): Long {
-        val restarted = time.elapsedMs < lastElapsedMs || (time.boot != lastBoot && time.boot >= 0 && lastBoot >= 0)
-        return if (restarted) time.elapsedMs else time.elapsedMs - lastElapsedMs
+        val bootsKnown = time.boot >= 0 && lastBoot >= 0
+        return when {
+            bootsKnown && time.boot != lastBoot -> time.elapsedMs
+            time.elapsedMs >= lastElapsedMs -> time.elapsedMs - lastElapsedMs
+            // The same start can't have run for less time than before: nothing is certain.
+            bootsKnown -> 0
+            else -> time.elapsedMs
+        }
     }
 
     private fun OwedSignOut.after(answer: SignOutAnswer, time: PhoneTime): OwedSignOut? {

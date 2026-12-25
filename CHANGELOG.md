@@ -8,7 +8,7 @@
 - Only the account on this phone can sign in again while its session is paused. Anybody else has to wait until it signed out. Signing out now asks first and says that notes not sent yet are lost.
 - If the saved account can't be opened, the sign-in screen says so and offers to try again or, after a warning, to remove the old data from this phone. The app removes nothing by itself.
 - A sync that is under way sends nothing more once you sign out or the phone is removed.
-- If a sign-in fails after the server has already accepted it, the app ends that access again. For a paired phone it keeps trying until the server confirms.
+- If a sign-in fails after the server has already accepted it, the app ends that access again. For a paired phone or a hosted account it keeps trying until the server confirms.
 - Signing out also ends this phone's own access on the server. The copy on this phone is deleted whatever the server answers, also offline. If the phone's storage is too full to note the sign-out, nothing is deleted, you stay signed in and the app says so. If the server can't be reached, the app keeps asking for up to 90 days and says so on the sign-in screen.
 - An edit the server can't take now, because it is too large, storage is full or the organization is paused, stays queued with the reason shown. It no longer holds up the other edits and the sync.
 - When a notebook's key changes and the new key isn't on this phone yet, the app says so. You can still read the notebook, and edits wait on the phone until the key arrives. The other notebooks keep syncing. The notebook's name also opens while it is still under the previous key.
@@ -17,6 +17,11 @@
 - Attachments added in the web app open on the phone, also those without a checksum in their description and those added before the present format.
 - Notebooks shared by a colleague open on hosted accounts, also where the server doesn't name the organization. If a colleague's key can't be found at first, the next sync looks for it again.
 - If another owner or administrator shares a newer notebook key later, the app shows their fingerprint and asks before it trusts them. Settings → Colleague keys lists them too.
+- A sync loads only the notes that changed since the last one. Opening Settings no longer closes the open note or starts a new sync.
+- Notes from before an owner or administrator left a shared notebook stay readable.
+- If a note you edited was deleted elsewhere and its copy can't be saved now, the copy waits and the other notes keep syncing.
+- Typing is saved to the phone in short steps instead of at every letter, and at once when you leave the app. If a write fails, the next letter or leaving the app tries again. Lists with long notes scroll more smoothly.
+- The app shows your account name if the server sends it at sign-in.
 - Leaving a note again while its first save is still on the way no longer makes a copy of your own edit.
 - If the list of attachments can't be loaded, the app shows the error instead of an empty list.
 - Pages from the web app can be edited. Text boxes keep their place and size, and drawings stay as they are. A page this app can't keep whole stays read-only and says so.

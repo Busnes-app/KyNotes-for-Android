@@ -63,7 +63,18 @@ data class NotebookSnapshot(
     val unreadableCount: Int = 0,
     /** The server reports a newer key than this phone opened: readable, but edits wait. */
     val waitsForKey: Boolean = false,
-)
+    /**
+     * Pages here with text the server hasn't confirmed: the next sync loads them again, also if they didn't change
+     * on the server. Null if it isn't known, for a copy an older version saved; then everything is loaded again.
+     */
+    val changedHere: Set<String>? = null,
+) {
+    /** With [page] as it was edited here, still waiting for the server. */
+    fun withWaiting(page: NotePage) = copy(
+        pages = pages.map { if (it.id == page.id) page else it },
+        changedHere = changedHere?.plus(page.id),
+    )
+}
 
 sealed interface ObjectPayload {
     data class Page(

@@ -237,6 +237,32 @@ class AccountSwitchTest {
     }
 
     @Test
+    fun aSessionThatIsShutAlwaysStaysForTheNextStartToSee() {
+        val notes = tmp.newFolder("no_backup")
+        val file = File(tmp.newFolder("files"), "kynotes_session.sealed")
+        var key: TestSeal? = TestSeal()
+        fun store() = SessionStore(
+            file, { plain, aad -> key!!.seal(plain, aad) }, { sealed, aad -> (key ?: throw KeystoreKeyMissingException()).open(sealed, aad) },
+            File(notes, "kynotes_session.shut"), dropKey = { key = null; true },
+        )
+        store().save(account(alice))
+        assertTrue(store().shut())
+        assertNotNull("the note was enough", key)
+        assertTrue(store().load()!!.keyringPaused)
+
+        // Deleting still works on a full disk, writing doesn't.
+        store().save(account(alice))
+        assumeTrue(notes.setWritable(false) && !notes.canWrite())
+        try {
+            assertTrue(store().shut())
+            assertTrue("the session is never what goes", file.exists())
+            assertTrue("nobody opens it, and the next start says so", store().load() == null && store().unreadable)
+        } finally {
+            notes.setWritable(true)
+        }
+    }
+
+    @Test
     fun aRefusalTheDiskTakesNowhereNeedsASignInAfterARestart() = runTest {
         val files = tmp.newFolder("files")
         val notes = tmp.newFolder("no_backup")
