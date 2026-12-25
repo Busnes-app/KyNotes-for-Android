@@ -976,10 +976,17 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
         assertEquals(listOf("tok-new-1", "tok-new-2", "tok-new-3"), app.owedSignOuts)
 
+        // The work after the exchange is dropped before it said anything.
         server.profileGate = null
+        app.verifyGate = CompletableDeferred<Unit>().also { it.cancel() }
+        signIn(lc)
+        assertTrue(lc.state.value is KeyringUiState.Locked)
+        assertEquals(listOf("tok-new-1", "tok-new-2", "tok-new-3", "tok-new-4"), app.owedSignOuts)
+
+        app.verifyGate = null
         signIn(lc)
         assertTrue(lc.state.value is KeyringUiState.Ready)
-        assertEquals("one that succeeded stays", 3, app.owedSignOuts.size)
+        assertEquals("one that succeeded stays", 4, app.owedSignOuts.size)
     }
 
     /** A full disk: the wipe is recorded or the session stays, so that the next start knows of it either way. */
@@ -1138,12 +1145,13 @@ class KeyringLifecycleTest {
     fun aPairedPhoneMustSignOutBeforeAnybodySignsIn() = runTest {
         val ended = mutableListOf<String>()
         var reachable = false
+        val telling = TestCoroutineScheduler() // its pauses never end here
         val owed = OwedSignOuts(
             load = { owedList },
             save = { owedList = it },
             send = { if (reachable) SignOutAnswer.Ended.also { _ -> ended += "${it.deviceId}/${it.deviceSecret}" } else SignOutAnswer.Retry },
             scope = CoroutineScope(SupervisorJob()).also { scopes += it },
-            dispatcher = UnconfinedTestDispatcher(TestCoroutineScheduler()), // its pauses never end here
+            dispatcher = StandardTestDispatcher(telling),
             now = { Fx.at(nowMs) },
             wentThrough = { true },
         )
@@ -1170,11 +1178,12 @@ class KeyringLifecycleTest {
 
         lc.signOut() // from the locked screen, and offline
         advanceUntilIdle()
+        telling.runCurrent()
         assertEquals(listOf("dev-1" to true), owedList.map { it.deviceId to it.started })
         assertFalse("drafts" in app.store)
         reachable = true
         owed.retry()
-        advanceUntilIdle()
+        telling.runCurrent()
         assertEquals(listOf("dev-1/sec-1"), ended)
         assertTrue(owedList.isEmpty())
 

@@ -80,6 +80,8 @@ data class NativeExchange(
     val userId: String,
     val orgId: String,
     val handoffExpected: Boolean,
+    /** Null if the answer has none: then [KeyringServer.profile] is asked. */
+    val profile: KeyringProfile? = null,
 )
 
 enum class SessionCheck { VALID, REVOKED, EXPIRED, UNAUTHENTICATED, TRANSIENT_ERROR }

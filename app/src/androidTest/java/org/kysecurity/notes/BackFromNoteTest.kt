@@ -62,15 +62,19 @@ class BackFromNoteTest {
         app.clearDemoDrafts()
         app.signInController.enterDemo()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+            // Opened and read upright: sideways, a small screen has no room left for the list's rows.
             click(await("Welcome to ${BuildConfig.BRAND_NAME}"))
             await("Saved (v1)")
             typeTitle("Typed before Settings")
             await(UNSAVED)
+            scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+            await(app.getString(R.string.notes_pages_header, 1)) // the list is beside the note now
 
             click(await(app.getString(R.string.action_settings)))
             await(app.getString(R.string.settings_account))
             scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            await(app.getString(R.string.notes_pages_header, 1))
+            scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
 
             await(UNSAVED)
             val title = checkNotNull(find { it.isEditable && shows(it, "Typed before Settings") }) { "the note was closed" }

@@ -2,6 +2,7 @@ package org.kysecurity.notes.storage
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -348,7 +349,7 @@ class WorkspaceCacheSecurityTest {
         try {
             val coordinator = WorkspaceCoordinator()
             val late = mutableListOf<suspend () -> Unit>()
-            val store = DraftStore(coordinator, cache::saveDrafts) { late += it }
+            val store = DraftStore(coordinator, cache::saveDrafts) { late += it; Job() }
             fun writeToDisk() = runBlocking { late.toList().forEach { it() } }.also { late.clear() }
             val origin = "https://notes.example.com"
             val alice = "usr_01h0000000000000000000001"

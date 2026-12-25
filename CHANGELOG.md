@@ -20,7 +20,7 @@
 - A sync loads only the notes that changed since the last one. Opening Settings no longer closes the open note or starts a new sync.
 - Notes from before an owner or administrator left a shared notebook stay readable.
 - If a note you edited was deleted elsewhere and its copy can't be saved now, the copy waits and the other notes keep syncing.
-- Typing is saved to the phone in short steps instead of at every letter, and at once when you leave the app. Lists with long notes scroll more smoothly.
+- Typing is saved to the phone in short steps instead of at every letter, and at once when you leave the app. If a write fails, the next letter or leaving the app tries again. Lists with long notes scroll more smoothly.
 - The app shows your account name if the server sends it at sign-in.
 - Leaving a note again while its first save is still on the way no longer makes a copy of your own edit.
 - If the list of attachments can't be loaded, the app shows the error instead of an empty list.

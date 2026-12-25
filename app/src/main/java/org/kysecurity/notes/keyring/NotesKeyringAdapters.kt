@@ -5,7 +5,6 @@ import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.DeviceCredentialToken
 import org.kysecurity.notes.core.IdentityCrypto
 import org.kysecurity.notes.core.IdentityKeyPair
-import org.kysecurity.notes.core.NativeKeyringExchangeResponse
 import org.kysecurity.notes.core.ServerIdentityRecord
 import org.kysecurity.notes.core.SessionCheckStatus
 import org.kysecurity.notes.core.keyring.KeyringBinding
@@ -31,15 +30,12 @@ import org.kysecurity.notes.storage.StoredAccount
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
 
 /** Notes' [AuthApi] as the lifecycle's [KeyringServer]. Blocking calls; run on work dispatcher. */
 class AuthApiKeyringServer(
     private val api: () -> AuthApi,
     private val existingProfile: (origin: String, token: String) -> KeyringProfile? = { _, _ -> null },
 ) : KeyringServer {
-    private val recentExchanges = ConcurrentHashMap<String, NativeKeyringExchangeResponse>()
-
     override suspend fun advert(origin: String, pin: String?): KeyringAdvert? =
         mapped { api().ssoConfig(origin, pin).toAdvert() }
 
@@ -79,10 +75,21 @@ class AuthApiKeyringServer(
             labelCiphertextBase64 = "",
             pin = pin,
         )
-        val token = DeviceCredentialToken.encode(res.deviceId, res.deviceSecret)
-        if (recentExchanges.size > 16) recentExchanges.clear()
-        recentExchanges[token] = res
-        NativeExchange(token = token, userId = res.userId, orgId = res.orgId, handoffExpected = res.handoffExpected)
+        NativeExchange(
+            token = DeviceCredentialToken.encode(res.deviceId, res.deviceSecret),
+            userId = res.userId,
+            orgId = res.orgId,
+            handoffExpected = res.handoffExpected,
+            profile = KeyringProfile(
+                id = res.userId,
+                // A server that sends no name yet is shown by its address.
+                username = res.username.ifBlank { KeyringOriginPolicy.hostOf(origin).orEmpty() }.ifBlank { res.userId },
+                displayName = "",
+                role = "member",
+                orgId = res.orgId,
+                keyringState = "ready",
+            ),
+        )
     }
 
     override suspend fun profile(origin: String, token: String, pin: String?): KeyringProfile = mapped {
@@ -92,21 +99,7 @@ class AuthApiKeyringServer(
         if (DeviceCredentialToken.decode(token) == null) {
             throw KeyringServerException(401, "Missing device credential.", "unauthenticated")
         }
-        existingProfile(origin, token) ?: run {
-            val ids = recentExchanges.remove(token)
-            val uid = ids?.userId.orEmpty()
-            val oid = ids?.orgId.orEmpty()
-            // A server that sends no name yet is shown by its address.
-            val label = ids?.username.orEmpty().ifBlank { KeyringOriginPolicy.hostOf(origin).orEmpty() }.ifBlank { uid }
-            KeyringProfile(
-                id = uid,
-                username = label,
-                displayName = "",
-                role = "member",
-                orgId = oid,
-                keyringState = "ready",
-            )
-        }
+        existingProfile(origin, token) ?: throw KeyringServerException(404, "No profile for this session.")
     }
 
     private fun appendPromptLogin(rawUrl: String): String {

@@ -42,6 +42,11 @@ class WebNotebookTest {
 
     // What the server says; the tests change it.
     @Volatile private var bobIsMember = true
+    @Volatile private var bobsRole = "owner"
+
+    /** Another notebook, listed first, with the key envelopes for it. */
+    @Volatile private var another: Pair<String, List<Pair<Long, ByteArray>>>? = null
+    @Volatile private var resolveStatus = 200
     @Volatile private var bobsIdentity: JSONObject? = null
     @Volatile private var envelopes = listOf<Pair<Long, ByteArray>>()
     @Volatile private var generation = 1L
@@ -69,23 +74,31 @@ class WebNotebookTest {
             var status = 200
             var type = "application/json"
             val body: ByteArray = when {
-                path == "/api/v1/containers" -> JSONArray().put(
+                path == "/api/v1/containers" -> JSONArray().apply {
+                    another?.let { (id, _) ->
+                        put(
+                            JSONObject().put("id", id).put("kind", "workbook")
+                                .put("metaCiphertext", b64.encodeToString(seal(id, ContentKind.CONTAINER_META, """{"name":"Other","objects":2}""", container = id)))
+                                .put("metaVersion", 1L).put("changeSeq", 1L).put("keyGeneration", 1L).put("sharedGeneration", 1L),
+                        )
+                    }
+                }.put(
                     JSONObject().put("id", notebook).put("kind", "workbook")
                         .put("metaCiphertext", b64.encodeToString(seal(notebook, ContentKind.CONTAINER_META, """{"name":"Team","objects":$marker}""", nameKey)))
                         .put("metaVersion", 1L).put("changeSeq", listSeq).put("keyGeneration", generation).put("sharedGeneration", generation),
                 ).toString().toByteArray()
                 path.endsWith("/members") -> JSONArray()
                     .put(JSONObject().put("userId", alice).put("username", "alice").put("role", if (bobIsMember) "member" else "owner").put("approved", true))
-                    .apply { if (bobIsMember) put(JSONObject().put("userId", bob).put("username", "bob").put("role", "owner").put("approved", true)) }
+                    .apply { if (bobIsMember) put(JSONObject().put("userId", bob).put("username", "bob").put("role", if (another?.first?.let(path::contains) == true) "owner" else bobsRole).put("approved", true)) }
                     .toString().toByteArray()
                 path == "/api/v1/users/$bob/identity" && bobsIdentity != null -> bobsIdentity.toString().toByteArray()
                 path.endsWith("/envelopes") -> JSONArray().apply {
-                    envelopes.forEach { (gen, envelope) ->
+                    (another?.takeIf { it.first in path }?.second ?: envelopes).forEach { (gen, envelope) ->
                         put(JSONObject().put("id", "e$gen").put("deviceId", aliceDevice).put("keyGeneration", gen).put("alg", EnvelopeCrypto.PQ_ENVELOPE_ALG).put("envelope", b64.encodeToString(envelope)))
                     }
                 }.toString().toByteArray()
                 path.endsWith("/changes") -> JSONObject()
-                    .put("changes", JSONArray().put(JSONObject().put("id", page).put("kind", "object").put("changeSeq", pageSeq).put("deleted", pageDeleted)))
+                    .put("changes", JSONArray().put(JSONObject().put("id", if (another?.first?.let(path::contains) == true) other else page).put("kind", "object").put("changeSeq", pageSeq).put("deleted", pageDeleted)))
                     .put("nextCursor", "1").put("hasMore", false).toString().toByteArray()
                 path == "/api/v1/objects/$page/attachments" && attachmentsFail -> {
                     status = 503
@@ -104,6 +117,16 @@ class WebNotebookTest {
                 ex.requestMethod == "PUT" -> {
                     saved += path.substringAfterLast('/')
                     """{"version":2,"commitReceipt":"r"}""".toByteArray()
+                }
+                ex.requestMethod == "POST" && path.endsWith("/resolve") -> {
+                    status = resolveStatus
+                    """{"error":"not_now"}""".toByteArray()
+                }
+                path == "/api/v1/objects/$other" && another != null -> {
+                    type = "application/octet-stream"
+                    ex.responseHeaders.add("X-Kynotes-Version", "1")
+                    ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
+                    seal(other, ContentKind.OBJECT, pagePayload(emptyMap()), container = another!!.first)
                 }
                 path == "/api/v1/objects/$page" -> {
                     pageReads.incrementAndGet()
@@ -465,6 +488,113 @@ class WebNotebookTest {
         }
     }
 
+    /** A notebook of Alice's own at key 2, on a phone that never opened key 1. */
+    private fun atKeyTwo(nextKey: ByteArray, stewards: Set<String> = setOf(alice)) = ContainerTrustFloor(
+        keyGeneration = 2L, sharedGeneration = 2L, migratedV2 = true, stewardsEstablished = true,
+        authorizedStewards = stewards, digests = mapOf(2L to sha(nextKey)),
+    )
+
+    @Test
+    fun aStewardOfAnotherNotebookOpensNoHistoryHere() {
+        val nextKey = ByteArray(32).also { rng.nextBytes(it) }
+        generation = 2L
+        nameKey = nextKey
+        envelopes = listOf(1L to wrapped(key, 1L, bobId, bobDevice), 2L to wrapped(nextKey, 2L, aliceId, aliceDevice))
+        val elsewhere = Ids.mint("cnt", rng)
+        another = elsewhere to listOf(1L to wrapped(key, 1L, bobId, bobDevice, container = elsewhere))
+        val floor = atKeyTwo(nextKey)
+
+        val metInThisSync = reload(TrustState().apply { containers[notebook] = floor })
+        engine(metInThisSync).use { engine ->
+            val shown = engine.syncAll(creds)
+            assertEquals("he does open the notebook he shares", listOf(1, 0), shown.map { it.pages.size })
+        }
+        assertEquals(setOf(alice, bob), metInThisSync.containers.getValue(elsewhere).authorizedStewards)
+        assertEquals(floor.digests, metInThisSync.containers.getValue(notebook).digests)
+        assertEquals("the person is asked instead", setOf(bob), metInThisSync.containers.getValue(notebook).newStewards.keys)
+
+        val knownBefore = reload(metInThisSync)
+        engine(knownBefore).use { assertEquals(listOf(1, 0), it.syncAll(creds).map { n -> n.pages.size }) }
+        assertEquals(floor.digests, knownBefore.containers.getValue(notebook).digests)
+    }
+
+    @Test
+    fun atTheFirstContactOnlySomebodyKnownBeforeOpensHistory() {
+        // Bob hands out no keys here any more; Alice's own browser made the newest one.
+        bobsRole = "member"
+        val nextKey = ByteArray(32).also { rng.nextBytes(it) }
+        generation = 2L
+        nameKey = nextKey
+        envelopes = listOf(1L to wrapped(key, 1L, bobId, bobDevice), 2L to wrapped(nextKey, 2L, aliceId, aliceDevice))
+        val elsewhere = Ids.mint("cnt", rng)
+        another = elsewhere to listOf(1L to wrapped(key, 1L, bobId, bobDevice, container = elsewhere))
+        val metInThisSync = TrustState()
+        engine(metInThisSync).use { assertEquals(listOf(1, 0), it.syncAll(creds).map { n -> n.pages.size }) }
+        assertTrue(bob in metInThisSync.pinnedStewards)
+
+        another = null
+        val known = TrustState().apply { pinnedStewards[bob] = b64.encodeToString(bobId.publicKey) }
+        engine(known).use { assertEquals("Plan", it.syncAll(creds).single().pages.single().title) }
+        assertEquals(setOf(alice), known.containers.getValue(notebook).authorizedStewards)
+    }
+
+    @Test
+    fun aDemotedStewardOpensHisHistoryAndNeverTheNewestKey() {
+        bobsRole = "member"
+        val nextKey = ByteArray(32).also { rng.nextBytes(it) }
+        generation = 2L
+        nameKey = nextKey
+        val old = 1L to wrapped(key, 1L, bobId, bobDevice)
+        fun trust(floor: ContainerTrustFloor) = reload(
+            TrustState().apply {
+                containers[notebook] = floor
+                pinnedStewards[bob] = b64.encodeToString(bobId.publicKey)
+            },
+        )
+        val his = trust(atKeyTwo(nextKey, setOf(alice, bob)))
+        envelopes = listOf(old, 2L to wrapped(nextKey, 2L, aliceId, aliceDevice))
+        engine(his).use { assertEquals("Plan", it.syncAll(creds).single().pages.single().title) }
+
+        // Nothing is stored for key 2 yet, so only its number stands against him.
+        val unopened = atKeyTwo(nextKey, setOf(alice, bob)).copy(digests = mapOf(1L to sha(key)))
+        val newest = trust(unopened)
+        envelopes = listOf(old, 2L to wrapped(ByteArray(32).also { rng.nextBytes(it) }, 2L, bobId, bobDevice))
+        nameKey = key
+        engine(newest).use { assertTrue(it.syncAll(creds).single().waitsForKey) }
+        assertEquals(unopened.digests, newest.containers.getValue(notebook).digests)
+    }
+
+    @Test
+    fun sectionsAndGroupsThatDidNotChangeAreNotLoadedAgainEither() {
+        bobIsMember = false
+        envelopes = listOf(1L to wrapped(key, 1L, aliceId, aliceDevice))
+        engine(TrustState()).use { engine ->
+            for (item in listOf(ObjectPayload.SectionItem("Work", "", "a0", null), ObjectPayload.GroupItem("Work", "", "a0", null))) {
+                pageBytes = seal(page, ContentKind.OBJECT, PayloadCodec.serialize(item))
+                pageReads.set(0)
+                val first = engine.syncAll(creds)
+                val again = engine.syncAll(creds, first)
+                assertEquals("$item", 1, pageReads.get())
+                assertEquals(listOf("Work"), again.single().sections.map { it.title } + again.single().groups.map { it.title })
+            }
+        }
+    }
+
+    @Test
+    fun textThatWaitsHereIsMarkedAsChangedHere() {
+        bobIsMember = false
+        envelopes = listOf(1L to wrapped(key, 1L, aliceId, aliceDevice))
+        engine(TrustState()).use { engine ->
+            val synced = engine.syncAll(creds)
+            assertEquals(emptySet<String>(), synced.single().changedHere)
+            val text = ObjectPayload.Page("Mine", NoteDocument.empty().toWireJson(), null, "a0", 0, emptyMap())
+            val waiting = NotesSyncEngine.applyOfflineOverlays(synced, listOf(PendingEdit(notebook, page, text, 1L, "idem")))
+            assertEquals("Mine", waiting.single().pages.single().title)
+            assertEquals(setOf(page), waiting.single().changedHere)
+            assertEquals(setOf(page), synced.single().withWaiting(synced.single().pages.single()).changedHere)
+        }
+    }
+
     @Test
     fun aDeletedPageWhoseCopyIsRefusedHoldsUpNothingElse() {
         bobIsMember = false
@@ -488,6 +618,24 @@ class WebNotebookTest {
         }
     }
 
+    @Test
+    fun aConflictTheServerCannotResolveNowIsTriedAgain() {
+        bobIsMember = false
+        envelopes = listOf(1L to wrapped(key, 1L, aliceId, aliceDevice))
+        val conflict = "conflict-1"
+        engine(TrustState()).use { engine ->
+            engine.loadPendingConflictResolutions(listOf(conflict))
+            for (later in listOf(409, 413)) {
+                resolveStatus = later
+                engine.flushPendingEditsDetailed(creds)
+                assertEquals("$later", listOf(conflict), engine.pendingConflictResolutionsSnapshot())
+            }
+            resolveStatus = 200
+            engine.flushPendingEditsDetailed(creds)
+            assertTrue(engine.pendingConflictResolutionsSnapshot().isEmpty())
+        }
+    }
+
     private fun assertNobodyIsTrusted(trust: TrustState) {
         assertTrue(trust.pinnedStewards.isEmpty())
         val floor = trust.containers.getValue(notebook)
@@ -502,14 +650,14 @@ class WebNotebookTest {
     private fun identity(orgId: String?) = JSONObject().put("deviceId", bobDevice).put("publicKey", b64.encodeToString(bobId.publicKey))
         .put("wrapAlg", "aes-256-gcm").apply { if (orgId != null) put("orgId", orgId) }
 
-    private fun wrapped(contentKey: ByteArray, gen: Long, sender: IdentityKeyPair, senderDevice: String, orgId: String = org) =
+    private fun wrapped(contentKey: ByteArray, gen: Long, sender: IdentityKeyPair, senderDevice: String, orgId: String = org, container: String = notebook) =
         EnvelopeCrypto.sealPqEnvelope(
-            contentKey = contentKey, recipientPublicKey = aliceId.publicKey, orgId = orgId, containerId = notebook, generation = gen,
+            contentKey = contentKey, recipientPublicKey = aliceId.publicKey, orgId = orgId, containerId = container, generation = gen,
             recipientDeviceId = aliceDevice, senderPrivateKey = sender.privateKey, senderDeviceId = senderDevice,
         )
 
-    private fun seal(boundId: String, kind: ContentKind, text: String, under: ByteArray = key) =
-        NoteCrypto.sealContent(contentKey = under, containerId = notebook, boundId = boundId, kind = kind, plaintext = text.toByteArray(), random = rng)
+    private fun seal(boundId: String, kind: ContentKind, text: String, under: ByteArray = key, container: String = notebook) =
+        NoteCrypto.sealContent(contentKey = under, containerId = container, boundId = boundId, kind = kind, plaintext = text.toByteArray(), random = rng)
 
     private fun pagePayload(legacy: Map<String, String>?, title: String = "Plan") =
         PayloadCodec.serialize(ObjectPayload.Page(title, NoteDocument.empty().toWireJson(), null, "a0", 0, legacy))

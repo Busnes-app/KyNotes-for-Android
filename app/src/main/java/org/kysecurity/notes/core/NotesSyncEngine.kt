@@ -181,6 +181,10 @@ class NotesSyncEngine(
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : AutoCloseable {
     private val keyrings = LinkedHashMap<String, Map<Long, ByteArray>>()
+
+    /** What was trusted before this action: nobody met during it opens history. An engine lives for one action. */
+    private val floorsBefore = trust.containers.toMap()
+    private val pinsBefore = trust.pinnedStewards.toMap()
     private class Reported(val generation: Long, val shared: Long)
     /** What the server last said about each notebook's key. Only makes writing wait; never stored, never a floor. */
     private val reported = LinkedHashMap<String, Reported>()
@@ -1516,12 +1520,11 @@ class NotesSyncEngine(
     }
 
     private fun openContainerRing(creds: SessionCredentials, containerId: String): Map<Long, ByteArray> {
-        val pinnedBefore = trust.pinnedStewards.values.mapNotNull(::validKey)
         val trustedSenders = LinkedHashMap<String, ByteArray>()
         trustedSenders[identityDeviceId] = identity.publicKey
 
         val floor = trust.containers[containerId]
-        val stewardsEstablished = floor != null && floor.stewardsEstablished && !floor.nothingOpened()
+        val stewardsEstablished = floor?.knowsItsStewards() == true
         // First contact: who may turn out to be a steward, by device ID. Being named by the server isn't enough.
         val candidates = LinkedHashMap<String, Pair<String, String>>()
         val unlisted = LinkedHashSet<String>()
@@ -1611,12 +1614,13 @@ class NotesSyncEngine(
                 candidate?.let { (uid, pubB64) -> opened[uid] = pubB64 }
             }
         }
-        // History from somebody who left or no longer hands out keys: whoever was pinned here before may still open keys
-        // from before the newest accepted one, as in the web app. It raises nothing and makes nobody a steward.
+        // History from somebody who left or no longer hands out keys: they may still open keys from before the newest
+        // accepted one. It raises nothing and makes nobody a steward.
+        val senders = historySenders(containerId)
         for (env in current + older) {
             if (env.deviceId != identityDeviceId || env.keyGeneration !in 1L until newest || env.keyGeneration in ring) continue
             val raw = runCatching { Base64.getDecoder().decode(env.envelopeB64) }.getOrNull() ?: continue
-            val ck = pinnedBefore.firstNotNullOfOrNull { openEnvelope(containerId, env, raw, it) } ?: continue
+            val ck = senders.firstNotNullOfOrNull { openEnvelope(containerId, env, raw, it) } ?: continue
             val digest = SharingAndAttachments.sha256Hex(ck)
             if (digests[env.keyGeneration].let { it != null && it != digest }) {
                 ck.fill(0)
@@ -1644,6 +1648,17 @@ class NotesSyncEngine(
         trust.containers.computeIfPresent(containerId) { _, now -> now.copy(newStewards = asked) }
         storeTrustForReading()
         return ring
+    }
+
+    /**
+     * Whoever was a steward of this notebook on this phone, also if they left since: nobody is ever taken off
+     * [ContainerTrustFloor.authorizedStewards]. A steward of another notebook only counts at the first contact.
+     */
+    private fun historySenders(containerId: String): List<ByteArray> {
+        val before = floorsBefore[containerId]?.takeIf { it.knowsItsStewards() }
+        return pinsBefore
+            .filter { (uid, pin) -> (before == null || uid in before.authorizedStewards) && trust.pinnedStewards[uid] == pin }
+            .values.mapNotNull(::validKey)
     }
 
     private fun openEnvelope(containerId: String, env: RemoteEnvelope, raw: ByteArray, senderPub: ByteArray): ByteArray? = runCatching {
@@ -1735,6 +1750,8 @@ class NotesSyncEngine(
 
     /** A record that names stewards although no key ever opened: an earlier version stored whomever the server named. */
     private fun ContainerTrustFloor.nothingOpened() = proven && digests.isEmpty()
+
+    private fun ContainerTrustFloor.knowsItsStewards() = stewardsEstablished && !nothingOpened()
 
     private fun storeTrust() {
         val now = TrustStateCodec.serialize(trust)

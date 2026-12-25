@@ -24,6 +24,7 @@ import org.kysecurity.notes.core.keyring.KeyringUiState
 import org.kysecurity.notes.core.keyring.KeyringUserAuthRequiredException
 import org.kysecurity.notes.core.keyring.PendingNativeFlow
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /** Opens a Custom Tab; returns false if it could not. */
@@ -501,7 +502,7 @@ class KeyringLifecycle(
             if (!ex.handoffExpected) {
                 return Event.Failed(ep, locked("Server did not confirm keyring handoff for this sign-in. Sign in again.", origin))
             }
-            val profile = try {
+            val profile = ex.profile ?: try {
                 server.profile(origin, ex.token, flow.pin)
             } catch (x: Exception) {
                 if (x is CancellationException) throw x
@@ -584,7 +585,14 @@ class KeyringLifecycle(
         val seal = vault.beginSeal(e.scope)
         val ep = epoch
         setState(KeyringUiState.Unlocking)
-        work(ep, cleanup = { f.close(); vault.discard(seal.ownerId) }) {
+        // The server already knows this phone, so it has to hear of it if nobody takes the session over.
+        val unused = {
+            f.close()
+            e.subkey.fill(0)
+            vault.discard(seal.ownerId)
+            app.oweSignOut(e.session)
+        }
+        work(ep, cleanup = unused) {
             val outcome: VerifyOutcome
             var sealed: SealedSubkey? = null
             var sealError: Exception? = null
@@ -1108,7 +1116,9 @@ class KeyringLifecycle(
         requiresDeviceAuth = requiresDeviceAuth,
     )
 
+    /** [cleanup] runs only if [block] gave no event: what it made is then nobody's. */
     private fun work(ep: Long, cleanup: () -> Unit = {}, block: suspend () -> Event) {
+        val delivered = AtomicBoolean()
         val job = scope.launch(workDispatcher) {
             val event = try {
                 block()
@@ -1116,9 +1126,10 @@ class KeyringLifecycle(
                 if (x is CancellationException) throw x
                 Event.Failed(ep, KeyringUiState.Locked(reason = x.message ?: "Unexpected keyring error."), cleanup)
             }
+            delivered.set(true)
             post(event)
         }
-        job.invokeOnCompletion { cause -> if (cause != null) post(Event.Dropped(ep, cleanup)) }
+        job.invokeOnCompletion { cause -> if (cause != null && !delivered.get()) post(Event.Dropped(ep, cleanup)) }
     }
 
     private fun dispose(e: Event) {

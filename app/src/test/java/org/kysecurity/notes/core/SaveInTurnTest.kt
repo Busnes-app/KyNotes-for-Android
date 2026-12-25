@@ -3,6 +3,7 @@ package org.kysecurity.notes.core
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceTimeBy
@@ -14,13 +15,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 /** Back, reopen, edit and Back again while the first save is still on its way. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class SaveInTurnTest {
     private val coordinator = WorkspaceCoordinator()
     private val epoch = coordinator.currentEpoch()
-    private val store = DraftStore(coordinator, save = { _, _, _ -> }, launch = {})
+    private val store = DraftStore(coordinator, save = { _, _, _ -> }, launch = { Job() })
     private val key = DraftKey("cnt_a", "obj_a")
     private val page = NotePage("obj_a", "Old", NoteDocument.empty().toWireJson(), null, "a0", 0, 1L, "", null)
     private val sent = mutableListOf<Pair<String, Long>>()
@@ -120,6 +122,46 @@ class SaveInTurnTest {
         type("New", afterWipe)
         advanceTimeBy(1_000)
         assertEquals(listOf("New"), titles().map { it.second })
+    }
+
+    @Test
+    fun aFailedWriteAndACancelledTimerLeaveNothingUnsaved() = runTest {
+        val writes = mutableListOf<String?>()
+        val timers = mutableListOf<Job>()
+        var full = true
+        val typed = DraftStore(
+            coordinator,
+            save = { _, _, drafts -> if (full) throw IOException("full") else writes += drafts[key]?.title },
+            launch = { block -> backgroundScope.launch { block() }.also { timers += it } },
+        )
+        fun type(title: String) = typed.edited("o", "u", epoch, key, PageDraft(title, NoteDocument.empty(), 1L, 1L))
+
+        type("One")
+        advanceTimeBy(1_000)
+        assertTrue(typed.persistenceError.value != null)
+        full = false
+        typed.saveNow()
+        runCurrent()
+        assertEquals("leaving the app tries again", listOf("One"), writes)
+        assertNull(typed.persistenceError.value)
+
+        type("Two")
+        timers.last().cancel()
+        type("Three")
+        advanceTimeBy(1_000)
+        assertEquals("a timer runs again", listOf("One", "Three"), writes)
+
+        // After a wipe a failed write leaves nothing to try again.
+        full = true
+        type("Four")
+        typed.saveNow()
+        coordinator.invalidateForWipe("o" to "u")
+        typed.forget("o", "u")
+        full = false
+        runCurrent()
+        typed.saveNow()
+        advanceTimeBy(1_000)
+        assertEquals(listOf("One", "Three"), writes)
     }
 
     @Test
