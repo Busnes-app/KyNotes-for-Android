@@ -788,7 +788,7 @@ fun AppShell(
                                                     withContext(Dispatchers.IO) {
                                                         val cached = noteCache.load(account.origin, account.userId)
                                                         withEngine(cached) { engine ->
-                                                            engine.deleteAttachment(creds, activeAttachmentPageId, att.id)
+                                                            engine.deleteAttachment(creds, activeAttachmentContainerId, activeAttachmentPageId, att.id)
                                                             engine.listAttachments(creds, activeAttachmentContainerId, activeAttachmentPageId, cached.page(activeAttachmentContainerId, activeAttachmentPageId))
                                                         } ?: emptyList()
                                                     }

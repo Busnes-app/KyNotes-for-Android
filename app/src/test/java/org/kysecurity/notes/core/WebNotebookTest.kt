@@ -12,6 +12,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
@@ -62,6 +63,9 @@ class WebNotebookTest {
     private val saved = CopyOnWriteArrayList<String>()
     @Volatile private var attachmentRow: JSONObject? = null
     @Volatile private var attachmentBytes = ByteArray(0)
+    @Volatile private var pageVersion = 1L
+    @Volatile private var removalConflict = false
+    private val removals = CopyOnWriteArrayList<String?>()
 
     @Before
     fun start() {
@@ -100,6 +104,11 @@ class WebNotebookTest {
                 path.endsWith("/changes") -> JSONObject()
                     .put("changes", JSONArray().put(JSONObject().put("id", if (another?.first?.let(path::contains) == true) other else page).put("kind", "object").put("changeSeq", pageSeq).put("deleted", pageDeleted)))
                     .put("nextCursor", "1").put("hasMore", false).toString().toByteArray()
+                ex.requestMethod == "DELETE" && path == "/api/v1/objects/$page/attachments/$FILE" -> {
+                    removals += ex.requestURI.query
+                    if (removalConflict) status = 409
+                    if (removalConflict) """{"error":{"code":"version_conflict","message":"version conflict"}}""".toByteArray() else "{}".toByteArray()
+                }
                 path == "/api/v1/objects/$page/attachments" && attachmentsFail -> {
                     status = 503
                     """{"error":"unavailable"}""".toByteArray()
@@ -131,7 +140,7 @@ class WebNotebookTest {
                 path == "/api/v1/objects/$page" -> {
                     pageReads.incrementAndGet()
                     type = "application/octet-stream"
-                    ex.responseHeaders.add("X-Kynotes-Version", "1")
+                    ex.responseHeaders.add("X-Kynotes-Version", "$pageVersion")
                     ex.responseHeaders.add("X-Kynotes-Key-Generation", "1")
                     ex.responseHeaders.add("X-Kynotes-Saved-At", "2026-12-05T00:00:00Z")
                     pageBytes
@@ -641,6 +650,54 @@ class WebNotebookTest {
         val floor = trust.containers.getValue(notebook)
         assertFalse(floor.stewardsEstablished)
         assertTrue(floor.authorizedStewards.isEmpty())
+    }
+
+    @Test
+    fun removingAFileNamesTheVersionThatNoLongerShowsIt() {
+        envelopes = listOf(1L to wrapped(key, 1L, bobId, bobDevice))
+        // The list of files from before the present format names it, which doesn't show it.
+        pageBytes = seal(page, ContentKind.OBJECT, pagePayload(mapOf(FILE to sha(ByteArray(1)))))
+        engine(TrustState()).use { engine ->
+            engine.syncAll(creds)
+            pageVersion = 7L // changed since the sync
+            engine.deleteAttachment(creds, notebook, page, FILE)
+        }
+        assertEquals(listOf("objectVersion=7"), removals)
+    }
+
+    @Test
+    fun aFileThePageShowsIsNotRemoved() {
+        envelopes = listOf(1L to wrapped(key, 1L, bobId, bobDevice))
+        val showing = """{"blocks":[{"type":"image","props":{"url":"attachment://$FILE"}}]}"""
+        fun payload(body: String) = ObjectPayload.Page("Plan", body, null, "a0", 0, null)
+        engine(TrustState()).use { engine ->
+            engine.syncAll(creds)
+            fun refused() = assertThrows(IOException::class.java) { engine.deleteAttachment(creds, notebook, page, FILE) }.message
+            // Another device put it in after this phone's last sync.
+            pageBytes = seal(page, ContentKind.OBJECT, PayloadCodec.serialize(payload(showing)))
+            assertEquals(NotesSyncEngine.ATTACHMENT_STILL_SHOWN, refused())
+            // Gone on the server, and still in an edit that waits on this phone.
+            pageBytes = seal(page, ContentKind.OBJECT, pagePayload(null))
+            engine.loadPendingEdits(listOf(PendingEdit(notebook, page, payload(showing), 1L, "waiting")))
+            assertEquals(NotesSyncEngine.ATTACHMENT_STILL_SHOWN, refused())
+            engine.loadPendingEdits(emptyList())
+            // A page nobody can read here may show it.
+            pageBytes = seal(page, ContentKind.OBJECT, pagePayload(null), under = ByteArray(32))
+            assertEquals(NotesSyncEngine.PAGE_NOT_READABLE, refused())
+        }
+        assertTrue(removals.isEmpty())
+    }
+
+    @Test
+    fun aFileStaysIfThePageChangesMeanwhile() {
+        envelopes = listOf(1L to wrapped(key, 1L, bobId, bobDevice))
+        removalConflict = true
+        engine(TrustState()).use { engine ->
+            engine.syncAll(creds)
+            val e = assertThrows(IOException::class.java) { engine.deleteAttachment(creds, notebook, page, FILE) }
+            assertEquals(NotesSyncEngine.PAGE_CHANGED_MEANWHILE, e.message)
+        }
+        assertEquals(1, removals.size)
     }
 
     private fun reload(trust: TrustState) = TrustStateCodec.parse(TrustStateCodec.serialize(trust), alice)

@@ -176,7 +176,7 @@ class UnexpectedAnswerTest {
     fun removingAnAttachmentThatIsAlreadyGoneIsDone() {
         val attachmentId = "att_" + objectId.substringAfter('_')
         val path = "/api/v1/objects/$objectId/attachments/$attachmentId"
-        val remove = { client.deleteObjectAttachment(creds, objectId, attachmentId) }
+        val remove = { client.deleteObjectAttachment(creds, objectId, attachmentId, 1L) }
         answers[path] = refusal("not_found", 404)
         remove()
         answers[path] = Answer(404, html, "text/html")
