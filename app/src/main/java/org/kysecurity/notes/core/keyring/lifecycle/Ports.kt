@@ -107,9 +107,6 @@ interface KeyringServer {
      * [KeyringLifecycle.onRejection].
      */
     suspend fun checkSession(origin: String, token: String, pin: String?): SessionCheck
-
-    /** Must not report its own 401/403 back to [KeyringLifecycle.onRejection]. */
-    suspend fun logout(origin: String, token: String, pin: String?)
 }
 
 sealed class VerifyOutcome {
@@ -126,7 +123,7 @@ sealed class VerifyOutcome {
 
 /**
  * The app-specific half. [KeyringLifecycle] calls everything here from its own thread, except
- * [verify], which runs off it and may write only through [WriteFence.write].
+ * [verify], which runs off it and may write only through [WriteFence.write], and [oweSignOut], which may run on any.
  */
 interface HostedAppPort {
     fun persistSession(session: HostedSession)

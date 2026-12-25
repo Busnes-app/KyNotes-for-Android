@@ -261,8 +261,7 @@ class NotesSyncEngine(
         val containers = listed(creds)
         val synced = containers.mapNotNull { c ->
             try {
-                val pages = known.firstOrNull { it.notebook.id == c.id }?.pages.orEmpty()
-                syncContainer(creds, c, pages.associate { it.id to it.legacy })
+                syncContainer(creds, c, known.firstOrNull { it.notebook.id == c.id })
             } catch (e: Exception) {
                 if (onRefused == null || e is IOException) throw e
                 onRefused(c.id, e)
@@ -724,6 +723,9 @@ class NotesSyncEngine(
         data class Recovered(val page: NotePage) : RecoveryAttempt
         data object PreservedLocally : RecoveryAttempt
         data object RetryLater : RecoveryAttempt
+
+        /** The server takes no copy now: too large, storage full, or the notebook's key isn't here yet. */
+        data class KeptBack(val reason: String) : RecoveryAttempt
     }
 
     fun flushPendingEdits(creds: SessionCredentials): Int = flushPendingEditsDetailed(creds).flushedCount
@@ -830,6 +832,10 @@ class NotesSyncEngine(
                     }
                     when (attempt) {
                         is RecoveryAttempt.RetryLater -> continue
+                        is RecoveryAttempt.KeptBack -> {
+                            keptBack = keptBack ?: attempt.reason
+                            continue
+                        }
                         is RecoveryAttempt.Recovered -> {
                             val removedEdits = pendingEdits.filter {
                                 it.containerId == edit.containerId && it.objectId == edit.objectId && it.idempotencyKey == edit.idempotencyKey
@@ -1146,6 +1152,7 @@ class NotesSyncEngine(
             when {
                 e.verdict == 403 || e.verdict == 404 || e.verdict == 410 -> RecoveryAttempt.PreservedLocally
                 e.verdict in 500..599 || e.verdict == 429 -> RecoveryAttempt.RetryLater
+                e.verdict == 409 || e.verdict == 413 -> RecoveryAttempt.KeptBack(e.message)
                 else -> throw e
             }
         } catch (_: java.io.IOException) {
@@ -1163,7 +1170,7 @@ class NotesSyncEngine(
         } catch (e: ApiException) {
             when {
                 e.verdict == 403 || e.verdict == 404 || e.verdict == 410 -> true
-                e.verdict in 500..599 || e.verdict == 429 -> false
+                e.verdict in 500..599 || e.verdict == 429 || e.verdict == 409 || e.verdict == 413 -> false
                 else -> throw e
             }
         } catch (_: java.io.IOException) {
@@ -1362,7 +1369,7 @@ class NotesSyncEngine(
     private fun syncContainer(
         creds: SessionCredentials,
         remote: RemoteContainer,
-        knownLists: Map<String, Map<String, String>?> = emptyMap(),
+        known: NotebookSnapshot? = null,
     ): NotebookSnapshot {
         val before = trust.containers[remote.id]
         if (before?.proven == true && (remote.keyGeneration < before.keyGeneration || remote.sharedGeneration < before.sharedGeneration)) {
@@ -1405,13 +1412,13 @@ class NotesSyncEngine(
         }
         trust.containers[remote.id] = floor
 
-        val liveIds = LinkedHashSet<String>()
+        val liveIds = LinkedHashMap<String, Long>()
         var cursor = "0"
         while (true) {
             val page = client.listChanges(creds, remote.id, since = cursor)
             for (ch in page.changes) {
                 if (ch.kind != "object") continue
-                if (ch.deleted) liveIds.remove(ch.id) else liveIds.add(ch.id)
+                if (ch.deleted) liveIds.remove(ch.id) else liveIds[ch.id] = ch.changeSeq
             }
             if (!page.hasMore || page.nextCursor == cursor) break
             cursor = page.nextCursor
@@ -1421,7 +1428,14 @@ class NotesSyncEngine(
         val sections = mutableListOf<Section>()
         val pages = mutableListOf<NotePage>()
         var unreadable = 0
-        for (oid in liveIds) {
+        val kept = Kept(known, remote, floor.migratedV2)
+        for ((oid, changeSeq) in liveIds) {
+            if (kept.stillHolds(oid, changeSeq)) {
+                kept.groups[oid]?.let(groups::add)
+                kept.sections[oid]?.let(sections::add)
+                kept.pages[oid]?.let(pages::add)
+                continue
+            }
             val raw = try {
                 client.readObject(creds, oid)
             } catch (e: ApiException) {
@@ -1458,7 +1472,7 @@ class NotesSyncEngine(
                         version = raw.version,
                         savedAt = raw.savedAt,
                         // A page never loses its list again, whichever copy the server sends.
-                        legacy = parsed.legacy ?: knownLists[oid],
+                        legacy = parsed.legacy ?: kept.pages[oid]?.legacy,
                     ),
                 )
                 null -> unreadable++
@@ -1481,10 +1495,28 @@ class NotesSyncEngine(
             pages = pages,
             unreadableCount = unreadable,
             waitsForKey = writableGeneration(remote.id) == null,
+            changedHere = emptySet(),
         )
     }
 
+    /**
+     * What the last sync left on this phone. An object whose change number the server hasn't raised since then is
+     * taken from here instead of being loaded again. Everything is loaded if that sync couldn't read all of it, if
+     * the server's count went back, or if it isn't known which pages hold text the server doesn't have.
+     */
+    private class Kept(known: NotebookSnapshot?, remote: RemoteContainer, migratedV2: Boolean) {
+        val groups = known?.groups.orEmpty().associateBy { it.id }
+        val sections = known?.sections.orEmpty().associateBy { it.id }
+        val pages = known?.pages.orEmpty().associateBy { it.id }
+        private val changedHere = known?.changedHere
+        private val upTo = known?.notebook?.changeSeq?.takeIf { known.unreadableCount == 0 && known.notebook.migratedV2 == migratedV2 && it <= remote.changeSeq } ?: 0L
+
+        fun stillHolds(id: String, changeSeq: Long) = changedHere != null && id !in changedHere && changeSeq in 1L..upTo &&
+            (id in pages || id in sections || id in groups)
+    }
+
     private fun openContainerRing(creds: SessionCredentials, containerId: String): Map<Long, ByteArray> {
+        val pinnedBefore = trust.pinnedStewards.values.mapNotNull(::validKey)
         val trustedSenders = LinkedHashMap<String, ByteArray>()
         trustedSenders[identityDeviceId] = identity.publicKey
 
@@ -1578,6 +1610,20 @@ class NotesSyncEngine(
                 accepted = maxOf(accepted, env.keyGeneration)
                 candidate?.let { (uid, pubB64) -> opened[uid] = pubB64 }
             }
+        }
+        // History from somebody who left or no longer hands out keys: whoever was pinned here before may still open keys
+        // from before the newest accepted one, as in the web app. It raises nothing and makes nobody a steward.
+        for (env in current + older) {
+            if (env.deviceId != identityDeviceId || env.keyGeneration !in 1L until newest || env.keyGeneration in ring) continue
+            val raw = runCatching { Base64.getDecoder().decode(env.envelopeB64) }.getOrNull() ?: continue
+            val ck = pinnedBefore.firstNotNullOfOrNull { openEnvelope(containerId, env, raw, it) } ?: continue
+            val digest = SharingAndAttachments.sha256Hex(ck)
+            if (digests[env.keyGeneration].let { it != null && it != digest }) {
+                ck.fill(0)
+                continue
+            }
+            if (env.alg == EnvelopeCrypto.PQ_ENVELOPE_ALG) digests[env.keyGeneration] = digest
+            ring[env.keyGeneration] = ck
         }
         if (!stewardsEstablished && accepted > 0L) {
             // Only whoever sealed a key that opened. Before one did it stays open who the stewards are, so that the
@@ -2130,6 +2176,7 @@ class NotesSyncEngine(
             val overlaid = baseSnapshots.map { snap ->
                 val cid = snap.notebook.id
                 val existingIds = HashSet<String>(snap.pages.size)
+                val waiting = pendingByContainer[cid].orEmpty().map { it.objectId }
                 val updatedPages = snap.pages.map { page ->
                     existingIds.add(page.id)
                     val pending = pendingByKey[cid to page.id] ?: return@map page
@@ -2161,7 +2208,7 @@ class NotesSyncEngine(
                         ),
                     )
                 }
-                snap.copy(pages = updatedPages)
+                snap.copy(pages = updatedPages, changedHere = snap.changedHere?.plus(waiting))
             }
 
             val reachablePages = HashSet<DraftKey>()

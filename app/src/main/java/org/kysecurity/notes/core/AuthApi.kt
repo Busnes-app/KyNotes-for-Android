@@ -94,6 +94,8 @@ data class NativeKeyringExchangeResponse(
     val userId: String,
     val orgId: String,
     val handoffExpected: Boolean,
+    /** The person's name to show, or empty if the server sends none. */
+    val username: String = "",
 )
 
 enum class SessionCheckStatus {
@@ -421,6 +423,8 @@ class AuthApi(
             userId = userId,
             orgId = orgId,
             handoffExpected = json.optBoolean("handoff_expected", false),
+            // Only shown. Never what an account is told apart by.
+            username = (json.opt("username") as? String)?.let(ColleagueKey::displayId).orEmpty(),
         )
     }
 
@@ -805,13 +809,15 @@ class AuthApi(
 
     internal data class RawResponse(
         val status: Int,
-        val body: String,
         val bodyBytes: ByteArray,
         val headers: Map<String, String>,
         val cookies: Map<String, String>,
         /** Reports this answer as a success of the session. Call it only once the endpoint has checked the answer. */
         val accept: () -> Unit = {},
-    )
+    ) {
+        /** Made only when asked for: a downloaded file is never turned into text. */
+        val body: String by lazy(LazyThreadSafetyMode.NONE) { String(bodyBytes, StandardCharsets.UTF_8) }
+    }
 
     private val clients = ConcurrentHashMap<String, OkHttpClient>()
 
@@ -857,7 +863,6 @@ class AuthApi(
                 if (first != null) flatHeaders[name.lowercase()] = first
             }
             val cookies = parseSetCookieValues(response.headers.values("Set-Cookie"))
-            val bodyStr = String(bytes, StandardCharsets.UTF_8)
             var acceptSuccess: () -> Unit = {}
             if (notify) {
                 val devId = headers.entries.firstOrNull { it.key.equals(HEADER_DEVICE_ID, ignoreCase = true) }?.value.orEmpty()
@@ -870,14 +875,13 @@ class AuthApi(
                         origin = origin,
                         credentialToken = credToken,
                         statusCode = response.code,
-                        errorCode = serverErrorCode(flatHeaders, bodyStr),
+                        errorCode = serverErrorCode(flatHeaders, String(bytes, StandardCharsets.UTF_8)),
                         order = order,
                     )
                 }
             }
             return RawResponse(
                 status = response.code,
-                body = bodyStr,
                 bodyBytes = bytes,
                 headers = flatHeaders,
                 cookies = cookies,

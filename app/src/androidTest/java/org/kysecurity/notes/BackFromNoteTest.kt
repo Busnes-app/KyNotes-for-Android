@@ -1,24 +1,26 @@
 package org.kysecurity.notes
 
+import android.content.pm.ActivityInfo
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.kysecurity.notes.ScreenReader.await
+import org.kysecurity.notes.ScreenReader.click
+import org.kysecurity.notes.ScreenReader.find
+import org.kysecurity.notes.ScreenReader.shows
 import org.kysecurity.notes.storage.AuthMode
 
 /** The phone's own Back in an open note saves it and returns to the list, like the arrow. Runs in the offline demo. */
 @RunWith(AndroidJUnit4::class)
 class BackFromNoteTest {
-    private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val app get() = ApplicationProvider.getApplicationContext<KyNotesApp>()
 
     @After
@@ -37,11 +39,7 @@ class BackFromNoteTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             click(await("Welcome to ${BuildConfig.BRAND_NAME}"))
             await("Saved (v1)")
-            val title = checkNotNull(find { it.isEditable && it.text?.contains("Welcome to") == true }) { "no title field" }
-            title.performAction(
-                AccessibilityNodeInfo.ACTION_SET_TEXT,
-                Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "Changed on the phone") },
-            )
+            typeTitle("Changed on the phone")
             await(UNSAVED)
 
             scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
@@ -57,34 +55,37 @@ class BackFromNoteTest {
         }
     }
 
+    /** Turned sideways, list and note are side by side, and Settings can be opened from an open note. */
+    @Test
+    fun settingsLeaveTheOpenNoteAsItIs() {
+        assertNull("another test left an account behind", app.signInController.account.value)
+        app.clearDemoDrafts()
+        app.signInController.enterDemo()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+            click(await("Welcome to ${BuildConfig.BRAND_NAME}"))
+            await("Saved (v1)")
+            typeTitle("Typed before Settings")
+            await(UNSAVED)
+
+            click(await(app.getString(R.string.action_settings)))
+            await(app.getString(R.string.settings_account))
+            scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+
+            await(UNSAVED)
+            val title = checkNotNull(find { it.isEditable && shows(it, "Typed before Settings") }) { "the note was closed" }
+            assertFalse("still open for typing", title.text.isNullOrEmpty())
+            assertNull("nothing was saved meanwhile", find { shows(it, "Saved (v2)") })
+        }
+    }
+
+    private fun typeTitle(text: String) {
+        val title = checkNotNull(find { it.isEditable && it.text?.contains("Welcome to") == true }) { "no title field" }
+        title.performAction(
+            AccessibilityNodeInfo.ACTION_SET_TEXT,
+            Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) },
+        )
+    }
+
     private val UNSAVED get() = app.getString(R.string.notes_unsaved)
-
-    private fun shows(node: AccessibilityNodeInfo, text: String) =
-        node.text?.contains(text) == true || node.contentDescription?.contains(text) == true
-
-    private fun click(node: AccessibilityNodeInfo) {
-        var target: AccessibilityNodeInfo? = node
-        while (target != null && !target.isClickable) target = target.parent
-        assertTrue("nothing to tap", checkNotNull(target).performAction(AccessibilityNodeInfo.ACTION_CLICK))
-    }
-
-    private fun find(matches: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
-        fun walk(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-            if (matches(node)) return node
-            for (i in 0 until node.childCount) node.getChild(i)?.let { child -> walk(child)?.let { return it } }
-            return null
-        }
-        return instrumentation.uiAutomation.rootInActiveWindow?.let(::walk)
-    }
-
-    private fun await(text: String): AccessibilityNodeInfo {
-        repeat(100) {
-            instrumentation.waitForIdleSync()
-            find { shows(it, text) }?.let { return it }
-            Thread.sleep(100)
-        }
-        val shown = mutableListOf<CharSequence>()
-        find { node -> (node.text ?: node.contentDescription)?.let { shown += it }; false }
-        error("'$text' never appeared. On the screen: $shown")
-    }
 }

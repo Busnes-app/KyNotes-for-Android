@@ -282,7 +282,8 @@ jobs:
           unreadable = seen.get('org.kysecurity.notes.UnreadableAccountTest', set())
           assert len(unreadable) >= 3, f'Expected >=3 UnreadableAccountTest cases, got {sorted(unreadable)}'
           back = seen.get('org.kysecurity.notes.BackFromNoteTest', set())
-          assert len(back) >= 1, 'BackFromNoteTest did not run'
+          assert len(back) >= 2, f'Expected >=2 BackFromNoteTest cases, got {sorted(back)}'
+          assert seen.get('org.kysecurity.notes.NewColleagueQuestionTest'), 'NewColleagueQuestionTest did not run'
           print(f'Verified {len(gate)} KeyringLockGateInstrumentedTest and {len(proof)} KeyringDeviceProofTest cases passed.')
           PY
       - name: dependency verification metadata is unchanged

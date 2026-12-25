@@ -107,6 +107,18 @@ class WorkspaceCacheSecurityTest {
     }
 
     @Test
+    fun whichPagesWaitForTheServerIsKnownAfterARestart() {
+        val cache = testCache(tmpCacheDir())
+        val sample = sampleWorkspace("Plan")
+        for (changedHere in listOf(null, emptySet(), setOf(sample.pendingEdits.single().objectId))) {
+            cache.save("https://a.example.com", "usr_1", sample.copy(snapshots = sample.snapshots.map { it.copy(changedHere = changedHere) }))
+            assertEquals(changedHere, cache.load("https://a.example.com", "usr_1")!!.snapshots.single().changedHere)
+        }
+    }
+
+    private fun tmpCacheDir() = Files.createTempDirectory("kynotes-changed-here").toFile().apply { deleteOnExit() }
+
+    @Test
     fun inFlightSaveAfterSignOutCannotRestoreCacheAndCrossOriginSameUserIdStaysIsolated() = runBlocking {
         val root = Files.createTempDirectory("kynotes-cache-test").toFile()
         val cacheDir = File(root, "kynotes_cache").apply { mkdirs() }

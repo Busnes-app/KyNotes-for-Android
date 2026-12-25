@@ -5,6 +5,7 @@ import org.kysecurity.notes.core.AuthApi
 import org.kysecurity.notes.core.DeviceCredentialToken
 import org.kysecurity.notes.core.IdentityCrypto
 import org.kysecurity.notes.core.IdentityKeyPair
+import org.kysecurity.notes.core.NativeKeyringExchangeResponse
 import org.kysecurity.notes.core.ServerIdentityRecord
 import org.kysecurity.notes.core.SessionCheckStatus
 import org.kysecurity.notes.core.keyring.KeyringBinding
@@ -37,7 +38,7 @@ class AuthApiKeyringServer(
     private val api: () -> AuthApi,
     private val existingProfile: (origin: String, token: String) -> KeyringProfile? = { _, _ -> null },
 ) : KeyringServer {
-    private val recentExchanges = ConcurrentHashMap<String, Pair<String, String>>()
+    private val recentExchanges = ConcurrentHashMap<String, NativeKeyringExchangeResponse>()
 
     override suspend fun advert(origin: String, pin: String?): KeyringAdvert? =
         mapped { api().ssoConfig(origin, pin).toAdvert() }
@@ -80,7 +81,7 @@ class AuthApiKeyringServer(
         )
         val token = DeviceCredentialToken.encode(res.deviceId, res.deviceSecret)
         if (recentExchanges.size > 16) recentExchanges.clear()
-        recentExchanges[token] = res.userId to res.orgId
+        recentExchanges[token] = res
         NativeExchange(token = token, userId = res.userId, orgId = res.orgId, handoffExpected = res.handoffExpected)
     }
 
@@ -93,9 +94,10 @@ class AuthApiKeyringServer(
         }
         existingProfile(origin, token) ?: run {
             val ids = recentExchanges.remove(token)
-            val uid = ids?.first.orEmpty()
-            val oid = ids?.second.orEmpty()
-            val label = KeyringOriginPolicy.hostOf(origin).orEmpty().ifBlank { uid }
+            val uid = ids?.userId.orEmpty()
+            val oid = ids?.orgId.orEmpty()
+            // A server that sends no name yet is shown by its address.
+            val label = ids?.username.orEmpty().ifBlank { KeyringOriginPolicy.hostOf(origin).orEmpty() }.ifBlank { uid }
             KeyringProfile(
                 id = uid,
                 username = label,
@@ -132,12 +134,6 @@ class AuthApiKeyringServer(
             SessionCheckStatus.UNAUTHENTICATED -> SessionCheck.UNAUTHENTICATED
             SessionCheckStatus.TRANSIENT_ERROR -> SessionCheck.TRANSIENT_ERROR
         }
-    }
-
-    override suspend fun logout(origin: String, token: String, pin: String?) {
-        recentExchanges.remove(token)
-        val (deviceId, deviceSecret) = DeviceCredentialToken.decode(token) ?: return
-        mapped { api().revokeOwnDevice(origin, deviceId, deviceSecret, pin) }
     }
 
     private inline fun <T> mapped(block: () -> T): T = try {

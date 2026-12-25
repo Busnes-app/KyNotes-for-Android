@@ -553,9 +553,18 @@ class KeyringLifecycle(
         } finally {
             flow.wipe()
             fragment?.wipe()
-            if (!handedOff) minted?.let { runCatching { server.logout(origin, it.token, flow.pin) } }
+            // The server already knows this phone. It has to hear that nobody uses that sign-in, also after no answer or a restart.
+            if (!handedOff) minted?.let { app.oweSignOut(it.unused(flow, device)) }
         }
     }
+
+    private fun NativeExchange.unused(flow: PendingNativeFlow, device: String) = HostedSession(
+        origin = flow.origin,
+        pin = flow.pin,
+        token = token,
+        profile = KeyringProfile(userId, "", "", "", orgId),
+        deviceName = device,
+    )
 
     private fun handoff(e: Event.Handoff) {
         if (e.epoch != epoch) return dispose(e)
@@ -843,8 +852,11 @@ class KeyringLifecycle(
             SessionCheck.TRANSIENT_ERROR -> if (!s.paused && overdue(s)) hold(PAUSED_OUTAGE)
             SessionCheck.EXPIRED, SessionCheck.UNAUTHENTICATED -> if (e.order > successOrder) pause(e.order)
             SessionCheck.REVOKED -> if (e.order > successOrder) {
-                pause(e.order)
-                runCatching { tearDown(s, app::recordWipe) }.onFailure { setState(locked(wipeProblem(), s.origin)) }
+                // The wipe first: once it is recorded, no start can miss it. Only if that fails is the session saved as paused.
+                runCatching { tearDown(s, app::recordWipe) }.onFailure {
+                    pause(e.order)
+                    setState(locked(wipeProblem(), s.origin))
+                }
             }
         }
     }
@@ -861,8 +873,8 @@ class KeyringLifecycle(
     }
 
     /**
-     * The older copy doesn't know of the refusal, and a restart in an outage would open it. Without
-     * one the next start needs a sign-in; the notes, drafts and keys stay. Tried again after
+     * The older copy doesn't know of the refusal, and a restart in an outage would open it. So it gets a
+     * note that makes it start paused; the notes, drafts and keys stay. Tried again after
      * every check of the session, and each return to the app makes one, until it holds.
      */
     private fun savePause() {

@@ -181,15 +181,15 @@ class SessionStore internal constructor(
     fun clear(): Boolean = deleteWithTemp(file).also { if (it) shutNote.delete() }
 
     /**
-     * For a refusal that can't be saved: the saved session doesn't know of it. Deletes that session
-     * or, if it won't go, leaves a note that makes it start paused, until [save] works again. The
-     * note needs no Keystore. If the disk takes neither, the session's key goes: no one can open the
-     * session then, and the next start says so ([unreadable]). Notes, drafts and the identity have keys
-     * of their own. False if none of the three certainly worked.
+     * For a refusal that can't be saved: the saved session doesn't know of it. Leaves a note that makes
+     * it start paused, until [save] works again. The note needs no Keystore. If the disk doesn't take
+     * it, the session's key goes: no one can open the session then, and the next start says so
+     * ([unreadable]). The session's file always stays: without it, the next start would know nothing of
+     * the account, and data that still has to go would stay unnoticed. Notes, drafts and the identity
+     * have keys of their own. False if neither certainly worked.
      */
     @Synchronized
-    fun shut(): Boolean = deleteDurably(file) ||
-        runCatching { writeDurably(shutNote, byteArrayOf()) }.isSuccess ||
+    fun shut(): Boolean = runCatching { writeDurably(shutNote, byteArrayOf()) }.isSuccess ||
         runCatching(dropKey).getOrDefault(false)
 
     /**
