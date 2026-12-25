@@ -14,6 +14,14 @@
 - When a notebook's key changes and the new key isn't on this phone yet, the app says so. You can still read the notebook, and edits wait on the phone until the key arrives. The other notebooks keep syncing. The notebook's name also opens while it is still under the previous key.
 - Hosted accounts show no share button: the server makes share links only in the browser. Self-hosted servers and the demo keep it.
 - Settings links accounts on the hosted server to the account page in the browser, where you can delete your Krotri account and everything in all Krotri apps.
+- Attachments added in the web app open on the phone, also those without a checksum in their description and those added before the present format.
+- Notebooks shared by a colleague open on hosted accounts, also where the server doesn't name the organization. If a colleague's key can't be found at first, the next sync looks for it again.
+- If another owner or administrator shares a newer notebook key later, the app shows their fingerprint and asks before it trusts them. Settings → Colleague keys lists them too.
+- Leaving a note again while its first save is still on the way no longer makes a copy of your own edit.
+- If the list of attachments can't be loaded, the app shows the error instead of an empty list.
+- Pages from the web app can be edited. Text boxes keep their place and size, and drawings stay as they are. A page this app can't keep whole stays read-only and says so.
+- The phone's own Back in an open note saves it and returns to the list instead of closing the app.
+- Removing an attachment that is already gone on the server counts as done instead of showing an error.
 - Unsent drafts are kept per account, so the last edit before a pause or an account switch is saved.
 - Krotri (`play`) operator line now reads "Krotri, built on Ky Technologies." (Krotri is a registered d/b/a; legal pages still name busnes.app LLC).
 - Settings → Colleague keys shows each colleague's fingerprint, the suite's shared v1 safety number (ky-primitives `kt.SafetyNumber`, `kynotes`) and a verified mark, with Mark as verified. A changed colleague key is now shown in a prompt instead of being ignored silently: nothing is opened from it or saved under a notebook key it sealed until you trust it, and the change clears the verified mark.

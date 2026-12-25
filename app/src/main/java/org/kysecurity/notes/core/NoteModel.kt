@@ -284,6 +284,18 @@ object PayloadCodec {
     private val CHILD_ID = Regex("""^(cmt_[0-9a-hjkmnp-tv-z]{26}|att_[0-9a-hjkmnp-tv-z]{26}(/meta)?)$""")
     private val DIGEST_HEX = Regex("""^[0-9a-f]{64}$""")
 
+    /** The older files a page vouches for, or null if it has no list. A list that can't be read vouches for none. */
+    fun legacyList(page: JSONObject): Map<String, String>? {
+        if (!page.has("legacy")) return null
+        val list = page.optJSONObject("legacy") ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (id in list.keys()) {
+            val digest = list.opt(id)
+            if (digest is String && CHILD_ID.matches(id) && DIGEST_HEX.matches(digest)) out[id] = digest
+        }
+        return out
+    }
+
     /** Untrusted decrypted JSON narrowed field by field; malformed fields are dropped, never thrown. */
     fun parse(plaintext: String): ObjectPayload? {
         if (!JsonDepthGuard.withinLimit(plaintext)) return null
@@ -312,19 +324,7 @@ object PayloadCodec {
                 } else {
                     null
                 }
-                val legacyObj = obj.optJSONObject("legacy")
-                val legacy = legacyObj?.let { mapObj ->
-                    val map = LinkedHashMap<String, String>()
-                    val keys = mapObj.keys()
-                    while (keys.hasNext()) {
-                        val k = keys.next()
-                        val v = mapObj.optString(k, "")
-                        if (CHILD_ID.matches(k) && DIGEST_HEX.matches(v)) {
-                            map[k] = v
-                        }
-                    }
-                    map
-                }
+                val legacy = legacyList(obj)
                 ObjectPayload.Page(
                     title = if (obj.opt("title") is String) obj.getString("title") else "",
                     body = if (obj.opt("body") is String) obj.getString("body") else "",

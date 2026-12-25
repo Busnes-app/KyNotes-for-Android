@@ -3,6 +3,7 @@ package org.kysecurity.notes.core
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.util.UUID
 
 data class InlineStyles(
     val bold: Boolean = false,
@@ -66,6 +67,13 @@ object PageDrafts {
             body = draft.document.toWireJson(),
             version = draft.baseVersion,
         )
+
+    /**
+     * What a save sends once it is its turn: the draft as it is by then, on the version it is based on by then.
+     * Null if there's nothing left to send because an earlier save took this draft along.
+     */
+    fun inTurn(edited: NotePage, submitted: PageDraft?, now: PageDraft?): NotePage? =
+        if (now == null && submitted != null) null else pageForSave(edited, now)
 
     fun afterSave(
         drafts: Map<DraftKey, PageDraft>,
@@ -176,6 +184,8 @@ data class NoteBlock(
     val blockId: String? = null,
     val extraPropsJson: String? = null,
     val extraFieldsJson: String? = null,
+    /** Which text box of a canvas page a top-level block belongs to, by its place in the page's list of boxes. */
+    val boxIndex: Int = 0,
 ) {
     val plainText: String get() = spans.joinToString("") { it.text }
 
@@ -264,7 +274,10 @@ data class NoteBlock(
  *
  * Writes `kynotes.blocknote.v1` JSON verbatim so the web client's BlockNote editor opens
  * Android-authored pages with full formatting. Reads `kynotes.blocknote.v1`, legacy
- * `kynotes.tiptap.v1`, `kynotes.canvas.v1` (preserving raw JSON when unmodified), and plain text.
+ * `kynotes.tiptap.v1`, `kynotes.canvas.v1`, and plain text.
+ *
+ * A canvas page is edited in place: only the blocks of a text box that was changed are written again. The box
+ * keeps its ID, position and width, and all other boxes and every stroke stay as they were in [rawCanvasJson].
  */
 data class NoteDocument(
     val blocks: List<NoteBlock>,
@@ -272,11 +285,15 @@ data class NoteDocument(
     val rawCanvasJson: String? = null,
     val isReadOnlyLegacy: Boolean = false,
     val rawLegacyJson: String? = null,
+    /** The page has parts an edit here couldn't keep. */
+    val isReadOnlyCanvas: Boolean = false,
+    /** The page has drawings, which this app keeps but doesn't show. */
+    val hasStrokes: Boolean = false,
 ) {
-    val isReadOnly: Boolean get() = isCanvas || isReadOnlyLegacy
+    val isReadOnly: Boolean get() = isReadOnlyCanvas || isReadOnlyLegacy
 
     fun toWireJson(): String {
-        if (isCanvas && rawCanvasJson != null) return rawCanvasJson
+        if (isCanvas && rawCanvasJson != null) return if (isReadOnlyCanvas) rawCanvasJson else editedCanvas(rawCanvasJson, blocks)
         if (isReadOnlyLegacy && rawLegacyJson != null) return rawLegacyJson
         val doc = JSONArray()
         val effective = blocks.ifEmpty { listOf(NoteBlock(BlockType.PARAGRAPH, emptyList())) }
@@ -341,25 +358,26 @@ data class NoteDocument(
             if (idx !in list.indices) return list
             val next = list.toMutableList()
             if (depth == path.lastIndex) {
-                next.removeAt(idx)
+                val removed = next.removeAt(idx)
+                // A text box never ends up without a block: the web editor refuses that.
+                if (depth == 0 && next.none { it.boxIndex == removed.boxIndex }) next.add(idx, NoteBlock(boxIndex = removed.boxIndex))
             } else {
                 next[idx] = list[idx].copy(children = walk(list[idx].children, depth + 1))
             }
             return next
         }
-        val updated = walk(blocks, 0)
-        return copy(blocks = updated.ifEmpty { listOf(NoteBlock()) })
+        return copy(blocks = walk(blocks, 0))
     }
 
     fun insertAfter(path: List<Int>, inserted: List<NoteBlock>): NoteDocument {
         if (inserted.isEmpty()) return this
-        if (path.isEmpty()) return copy(blocks = blocks + inserted)
+        if (path.isEmpty()) return copy(blocks = blocks + inserted.map { it.copy(boxIndex = blocks.lastOrNull()?.boxIndex ?: 0) })
         fun walk(list: List<NoteBlock>, depth: Int): List<NoteBlock> {
             val idx = path[depth]
             if (idx !in list.indices) return list
             val next = list.toMutableList()
             if (depth == path.lastIndex) {
-                next.addAll(idx + 1, inserted)
+                next.addAll(idx + 1, if (depth == 0) inserted.map { it.copy(boxIndex = list[idx].boxIndex) } else inserted)
             } else {
                 next[idx] = list[idx].copy(children = walk(list[idx].children, depth + 1))
             }
@@ -414,20 +432,7 @@ data class NoteDocument(
                     val arr = obj.optJSONArray("document") ?: return empty()
                     NoteDocument(parseBlockNoteArray(arr).ifEmpty { listOf(NoteBlock()) })
                 }
-                FORMAT_CANVAS_V1 -> {
-                    val boxes = obj.optJSONArray("boxes") ?: JSONArray()
-                    val blocks = mutableListOf<NoteBlock>()
-                    for (i in 0 until boxes.length()) {
-                        val box = boxes.optJSONObject(i) ?: continue
-                        val boxBlocks = box.optJSONArray("blocks") ?: continue
-                        blocks.addAll(parseBlockNoteArray(boxBlocks))
-                    }
-                    NoteDocument(
-                        blocks = blocks.ifEmpty { listOf(NoteBlock()) },
-                        isCanvas = true,
-                        rawCanvasJson = body,
-                    )
-                }
+                FORMAT_CANVAS_V1 -> parseCanvas(obj, body)
                 FORMAT_TIPTAP_V1 -> {
                     val doc = obj.optJSONObject("document")
                     val content = doc?.optJSONArray("content") ?: return empty()
@@ -444,6 +449,89 @@ data class NoteDocument(
             }
         }
 
+        private val CANVAS_ITEM_ID = Regex("[A-Za-z0-9-]{1,64}")
+        private const val MAX_CANVAS_BOXES = 500
+        private const val MAX_CANVAS_COORD = 100_000.0
+        private const val NEW_BOX_WIDTH = 640
+        private const val NEW_BOX_GAP = 40.0
+
+        /** The boxes in the order they are read: top to bottom, then left to right, as in the web app. */
+        private fun parseCanvas(obj: JSONObject, body: String): NoteDocument {
+            val rawBoxes = obj.opt("boxes")
+            val boxes = rawBoxes as? JSONArray ?: JSONArray()
+            var editable = (rawBoxes == null || rawBoxes is JSONArray) && boxes.length() <= MAX_CANVAS_BOXES
+            val ids = HashSet<String>()
+            val order = ArrayList<Triple<Double, Double, Int>>()
+            for (i in 0 until boxes.length()) {
+                val box = boxes.optJSONObject(i)
+                val id = box?.opt("id") as? String
+                val blocks = box?.opt("blocks")
+                // The web app drops a box like this, so where an edit would end up isn't certain.
+                if (id == null || !CANVAS_ITEM_ID.matches(id) || !ids.add(id)) editable = false
+                if (blocks != null && (blocks !is JSONArray || (0 until blocks.length()).any { blocks.opt(it) !is JSONObject })) editable = false
+                if (box != null) order.add(Triple(coordinate(box, "y"), coordinate(box, "x"), i))
+            }
+            order.sortWith(compareBy({ it.first }, { it.second }))
+            return NoteDocument(
+                blocks = order.flatMap { (_, _, i) -> boxBlocks(boxes.getJSONObject(i), i) }.ifEmpty { listOf(NoteBlock()) },
+                isCanvas = true,
+                rawCanvasJson = body,
+                isReadOnlyCanvas = !editable,
+                hasStrokes = (obj.optJSONArray("strokes")?.length() ?: 0) > 0,
+            )
+        }
+
+        private fun coordinate(box: JSONObject, name: String): Double {
+            val value = (box.opt(name) as? Number)?.toDouble() ?: 0.0
+            return if (value.isFinite()) value.coerceIn(0.0, MAX_CANVAS_COORD) else 0.0
+        }
+
+        private fun boxBlocks(box: JSONObject, index: Int): List<NoteBlock> =
+            parseBlockNoteArray(box.optJSONArray("blocks") ?: JSONArray()).ifEmpty { listOf(NoteBlock()) }.map { it.copy(boxIndex = index) }
+
+        /** [raw] with the text of the boxes that changed. A block that didn't change is written exactly as it was. */
+        private fun editedCanvas(raw: String, blocks: List<NoteBlock>): String {
+            val page = JSONObject(raw)
+            val boxes = page.optJSONArray("boxes") ?: JSONArray()
+            var changed = false
+            if (boxes.length() == 0) {
+                if (blocks == listOf(NoteBlock())) return raw
+                // A new page of the web app has no box yet.
+                boxes.put(
+                    JSONObject().put("id", UUID.nameUUIDFromBytes(raw.toByteArray()).toString()).put("x", 0).put("y", belowStrokes(page))
+                        .put("width", NEW_BOX_WIDTH).put("blocks", serializeBlocks(blocks)),
+                )
+                page.put("boxes", boxes)
+                changed = true
+            } else {
+                val byBox = blocks.groupBy { it.boxIndex }
+                for (i in 0 until boxes.length()) {
+                    val box = boxes.getJSONObject(i)
+                    val before = boxBlocks(box, i)
+                    val now = byBox[i] ?: listOf(NoteBlock(boxIndex = i))
+                    if (now == before) continue
+                    val originals = HashMap<NoteBlock, JSONObject>()
+                    box.optJSONArray("blocks")?.let { list -> before.forEachIndexed { n, block -> list.optJSONObject(n)?.let { originals.putIfAbsent(block, it) } } }
+                    box.put("blocks", serializeBlocks(now, originals))
+                    changed = true
+                }
+            }
+            return if (changed) page.toString() else raw
+        }
+
+        private fun belowStrokes(page: JSONObject): Double {
+            val strokes = page.optJSONArray("strokes") ?: return 0.0
+            var lowest = -NEW_BOX_GAP
+            for (i in 0 until strokes.length()) {
+                val points = strokes.optJSONObject(i)?.optJSONArray("points") ?: continue
+                for (n in 1 until points.length() step 3) lowest = maxOf(lowest, points.optDouble(n, 0.0))
+            }
+            return (lowest + NEW_BOX_GAP).coerceIn(0.0, MAX_CANVAS_COORD)
+        }
+
+        private fun serializeBlocks(blocks: List<NoteBlock>, originals: Map<NoteBlock, JSONObject> = emptyMap()) =
+            JSONArray().apply { blocks.forEach { put(originals[it] ?: serializeBlock(it)) } }
+
         private fun serializeBlock(block: NoteBlock): JSONObject {
             if (block.type == BlockType.UNSUPPORTED && block.rawBlockJson != null) {
                 return JSONObject(block.rawBlockJson)
@@ -455,7 +543,7 @@ data class NoteDocument(
             obj.put("type", block.type.wire)
             val propsObj = if (block.extraPropsJson != null) JSONObject(block.extraPropsJson) else JSONObject()
             when (block.type) {
-                BlockType.HEADING -> propsObj.put("level", block.headingLevel.coerceIn(1, 3))
+                BlockType.HEADING -> propsObj.put("level", block.headingLevel.coerceIn(1, 6))
                 BlockType.CHECK_LIST_ITEM -> propsObj.put("checked", block.checked)
                 BlockType.CODE_BLOCK -> propsObj.put("language", block.language)
                 else -> Unit
@@ -569,7 +657,7 @@ data class NoteDocument(
                     NoteBlock(
                         type = type,
                         spans = spans,
-                        headingLevel = (props?.optInt("level", 1) ?: 1).coerceIn(1, 3),
+                        headingLevel = (props?.optInt("level", 1) ?: 1).coerceIn(1, 6),
                         checked = props?.optBoolean("checked", false) ?: false,
                         language = props?.optString("language", "") ?: "",
                         children = children,
@@ -833,6 +921,7 @@ data class NoteDocument(
             val ordinals = IntArray(blocks.size)
             var run = 0
             for (i in blocks.indices) {
+                if (i > 0 && blocks[i].boxIndex != blocks[i - 1].boxIndex) run = 0
                 if (blocks[i].type == BlockType.NUMBERED_LIST_ITEM) {
                     run += 1
                     ordinals[i] = run

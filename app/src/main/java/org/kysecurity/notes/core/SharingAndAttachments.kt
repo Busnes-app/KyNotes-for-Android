@@ -105,8 +105,8 @@ object SharingAndAttachments {
             .ifBlank { "application/octet-stream" }
             .take(128)
         val size = json.optLong("size", 0L).coerceAtLeast(0L)
-        val rawDigest = json.optString("ciphertextDigest", "").lowercase()
-        val digest = rawDigest.takeIf { SHA256_HEX_RE.matches(it) }
+        // Kept as it is, also when it is no digest at all: only a file that names none opens without the check.
+        val digest = if (json.has("ciphertextDigest")) json.optString("ciphertextDigest").lowercase() else null
         return AttachmentMeta(name = name, mimeType = mime, size = size, ciphertextDigest = digest)
     }
 

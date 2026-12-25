@@ -649,6 +649,7 @@ class NotesClient(private val authApi: AuthApi) {
             path = "/api/v1/objects/${enc(objectId)}/attachments/${enc(attachmentId)}",
             headers = creds.authHeaders(includeCsrf = true),
         )
+        if (res.status == 404 && authApi.isServersOwn(res)) return
         requireOk(res)
     }
 

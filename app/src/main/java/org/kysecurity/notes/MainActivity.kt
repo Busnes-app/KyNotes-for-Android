@@ -246,6 +246,7 @@ class MainActivity : ComponentActivity() {
                                 workspaceCoordinator = app.workspaceCoordinator,
                                 railOnRight = railOnRight,
                                 drafts = pageDrafts,
+                                liveDraft = { app.drafts.current(active.origin, active.userId, it) },
                                 draftPersistenceError = draftPersistenceError,
                                 onRestoreDrafts = { epoch, restored ->
                                     app.drafts.restore(active.origin, active.userId, epoch, restored)
@@ -430,6 +431,7 @@ class MainActivity : ComponentActivity() {
                                 workspaceCoordinator = app.workspaceCoordinator,
                                 railOnRight = railOnRight,
                                 drafts = pageDrafts,
+                                liveDraft = { app.drafts.current(active.origin, active.userId, it) },
                                 draftPersistenceError = draftPersistenceError,
                                 onRestoreDrafts = { epoch, restored ->
                                     app.drafts.restore(active.origin, active.userId, epoch, restored)

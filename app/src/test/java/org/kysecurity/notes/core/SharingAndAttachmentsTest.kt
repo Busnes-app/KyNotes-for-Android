@@ -25,6 +25,11 @@ class SharingAndAttachmentsTest {
         assertEquals("application/octet-stream", fallbackMeta.mimeType)
         assertEquals(0L, fallbackMeta.size)
         assertEquals(null, fallbackMeta.ciphertextDigest)
+        // One that is there but is no digest never counts as "none".
+        for (bad in listOf("\"\"", "\"abc\"", "null", "7")) {
+            val wrong = SharingAndAttachments.parseAttachmentMetaJson("""{"name":"a","type":"b","size":1,"ciphertextDigest":$bad}""".toByteArray())
+            assertEquals(false, wrong.ciphertextDigest == null || SharingAndAttachments.isValidSha256Hex(wrong.ciphertextDigest))
+        }
 
         val traversal = SharingAndAttachments.buildAttachmentMetaJson("../../etc/passwd\r\n", "text/plain\n", 12L)
         val traversalMeta = SharingAndAttachments.parseAttachmentMetaJson(traversal)
