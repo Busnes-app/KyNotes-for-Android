@@ -65,7 +65,7 @@ class BackFromNoteTest {
             // Opened and read upright: sideways, a small screen has no room left for the list's rows.
             click(await("Welcome to ${BuildConfig.BRAND_NAME}"))
             await("Saved (v1)")
-            typeTitle("Typed before Settings")
+            typeTitle("Typed before that")
             await(UNSAVED)
             scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
             await(app.getString(R.string.notes_pages_header, 1)) // the list is beside the note now
@@ -77,7 +77,7 @@ class BackFromNoteTest {
             scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
 
             await(UNSAVED)
-            val title = checkNotNull(find { it.isEditable && shows(it, "Typed before Settings") }) { "the note was closed" }
+            val title = checkNotNull(find { it.isEditable && shows(it, "Typed before that") }) { "the note was closed" }
             assertFalse("still open for typing", title.text.isNullOrEmpty())
             assertNull("nothing was saved meanwhile", find { shows(it, "Saved (v2)") })
         }
