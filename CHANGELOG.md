@@ -16,6 +16,9 @@
 - Settings links accounts on the hosted server to the account page in the browser, where you can delete your Krotri account and everything in all Krotri apps.
 - Attachments added in the web app open on the phone, also those without a checksum in their description and those added before the present format.
 - Notebooks shared by a colleague open on hosted accounts, also where the server doesn't name the organization. If a colleague's key can't be found at first, the next sync looks for it again.
+- If another owner or administrator shares a newer notebook key later, the app shows their fingerprint and asks before it trusts them. Settings → Colleague keys lists them too.
+- Leaving a note again while its first save is still on the way no longer makes a copy of your own edit.
+- If the list of attachments can't be loaded, the app shows the error instead of an empty list.
 - Pages from the web app can be edited. Text boxes keep their place and size, and drawings stay as they are. A page this app can't keep whole stays read-only and says so.
 - The phone's own Back in an open note saves it and returns to the list instead of closing the app.
 - Removing an attachment that is already gone on the server counts as done instead of showing an error.

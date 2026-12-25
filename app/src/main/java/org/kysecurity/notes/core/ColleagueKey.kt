@@ -15,6 +15,8 @@ data class ColleagueKey(
     val safetyNumber: String?,
     val changedTo: String?,
     val changedPrint: String?,
+    /** Not trusted yet: this person sealed a key for a notebook on this phone. [changedTo] is their key. */
+    val isNew: Boolean = false,
 ) {
     companion object {
         const val UNREADABLE = "unreadable key"
@@ -32,6 +34,19 @@ data class ColleagueKey(
                     changedTo = changed,
                     changedPrint = changed?.let { c -> decode(c)?.let(SafetyNumber::fingerprint) ?: UNREADABLE },
                 )
+            } + trust.containers.values.flatMap { it.newStewards.toList() }.distinct().sortedBy { it.first }.map { (uid, key) ->
+                val bytes = decode(key)
+                val print = bytes?.let(SafetyNumber::fingerprint) ?: UNREADABLE
+                ColleagueKey(
+                    userId = uid,
+                    pinned = key,
+                    pinnedPrint = print,
+                    verified = false,
+                    safetyNumber = bytes?.let { runCatching { SafetyNumber.forKeys(ownPublicKey, it).digits() }.getOrNull() },
+                    changedTo = key,
+                    changedPrint = print,
+                    isNew = true,
+                )
             }
 
         private fun decode(b64: String): ByteArray? = runCatching { Base64.getDecoder().decode(b64) }.getOrNull()
@@ -47,6 +62,12 @@ data class ColleagueKey(
         /** Notes web's wording for the key-change prompt (pins.ts retrustMessage), without a server name. */
         fun retrustMessage(row: ColleagueKey): String {
             val who = displayId(row.userId)
+            if (row.isNew) {
+                return "Trust the encryption key of $who?\n\nFingerprint: ${row.changedPrint}\n\n" +
+                    "The server names $who as an owner or administrator of a notebook on this phone, and they shared a key for it. " +
+                    "Until you trust it, this device opens nothing that key sealed, and edits may wait. " +
+                    "Compare the fingerprint with $who in person (their Settings shows it) before trusting it."
+            }
             return "Trust the new encryption key of $who?\n\nNew: ${row.changedPrint}\nWas: ${row.pinnedPrint}\n\n" +
                 "A password reset or account recovery changes it; so would a server substituting its own key. " +
                 "Until you trust it, this device opens nothing that key sealed and saves nothing to notebooks it rotated. " +

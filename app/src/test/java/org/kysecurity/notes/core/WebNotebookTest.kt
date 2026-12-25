@@ -7,6 +7,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -42,6 +43,7 @@ class WebNotebookTest {
     @Volatile private var envelopes = listOf<Pair<Long, ByteArray>>()
     @Volatile private var generation = 1L
     @Volatile private var marker = 2
+    @Volatile private var attachmentsFail = false
     @Volatile private var pageBytes = ByteArray(0)
     @Volatile private var attachmentRow: JSONObject? = null
     @Volatile private var attachmentBytes = ByteArray(0)
@@ -75,6 +77,10 @@ class WebNotebookTest {
                 path.endsWith("/changes") -> JSONObject()
                     .put("changes", JSONArray().put(JSONObject().put("id", page).put("kind", "object").put("changeSeq", 1L).put("deleted", false)))
                     .put("nextCursor", "1").put("hasMore", false).toString().toByteArray()
+                path == "/api/v1/objects/$page/attachments" && attachmentsFail -> {
+                    status = 503
+                    """{"error":"unavailable"}""".toByteArray()
+                }
                 path == "/api/v1/objects/$page/attachments" -> JSONArray().apply { attachmentRow?.let { put(it) } }.toString().toByteArray()
                 path == "/api/v1/objects/$page" -> {
                     type = "application/octet-stream"
@@ -119,9 +125,119 @@ class WebNotebookTest {
     fun aKeyWrappedForAnotherOrganizationNeverOpens() {
         bobsIdentity = identity(orgId = null)
         envelopes = listOf(1L to wrapped(key, 1L, bobId, bobDevice, orgId = "org_other"))
-        engine(TrustState()).use { engine ->
-            assertTrue(runCatching { engine.syncAll(creds) }.getOrNull().orEmpty().all { it.pages.isEmpty() })
+        val trust = TrustState()
+        engine(trust).use { assertTrue(it.syncAll(creds).single().pages.isEmpty()) }
+        assertNobodyIsTrusted(trust)
+        assertTrue(trust.containers.getValue(notebook).newStewards.isEmpty())
+    }
+
+    @Test
+    fun beingNamedByTheServerMakesNobodyASteward() {
+        // Bob is an owner according to the server, and no key was sealed for this phone yet.
+        val trust = TrustState()
+        engine(trust).use { assertTrue(it.syncAll(creds).single().pages.isEmpty()) }
+        assertNobodyIsTrusted(trust)
+
+        // The key then comes from this person's own browser. Bob sealed nothing, so he still isn't one.
+        envelopes = listOf(1L to wrapped(key, 1L, aliceId, aliceDevice))
+        val reloaded = reload(trust)
+        engine(reloaded).use { assertEquals("Plan", it.syncAll(creds).single().pages.single().title) }
+        assertEquals(setOf(alice), reloaded.containers.getValue(notebook).authorizedStewards)
+        assertTrue(bob !in reloaded.pinnedStewards)
+    }
+
+    @Test
+    fun aRecordOfNamedStewardsWithoutAnOpenedKeyStartsAgain() {
+        envelopes = listOf(1L to wrapped(key, 1L, bobId, bobDevice))
+        val planted = Ids.mint("usr", rng)
+        val trust = reload(TrustState().apply { containers[notebook] = ContainerTrustFloor(stewardsEstablished = true, authorizedStewards = setOf(alice, planted)) })
+        engine(trust).use { assertEquals("Plan", it.syncAll(creds).single().pages.single().title) }
+        assertEquals(setOf(alice, bob), trust.containers.getValue(notebook).authorizedStewards)
+    }
+
+    /** As in the web app: after the first contact nobody is trusted silently, but the user is asked. */
+    @Test
+    fun aSecondStewardWhoseKeyComesLaterIsAskedAboutAndThenOpens() {
+        val own = 1L to wrapped(key, 1L, aliceId, aliceDevice)
+        envelopes = listOf(own)
+        val trust = TrustState()
+        engine(trust).use { it.syncAll(creds) }
+        assertEquals(setOf(alice), trust.containers.getValue(notebook).authorizedStewards)
+
+        envelopes = listOf(own, 2L to wrapped(ByteArray(32).also { rng.nextBytes(it) }, 2L, bobId, bobDevice))
+        generation = 2L
+        val bobKey = b64.encodeToString(bobId.publicKey)
+        val later = reload(trust)
+        engine(later).use { engine ->
+            val shown = engine.syncAll(creds).single()
+            assertEquals("Plan", shown.pages.single().title)
+            assertTrue(shown.waitsForKey)
+            assertEquals(1L, later.containers.getValue(notebook).keyGeneration)
+            assertTrue(bob !in later.pinnedStewards)
+            val row = engine.colleagueKeys().single()
+            assertTrue(row.isNew)
+            assertFalse(row.verified)
+            assertEquals(bobKey, row.changedTo)
+            assertEquals(SafetyNumber.fingerprint(bobId.publicKey), row.changedPrint)
         }
+
+        // The question outlives a restart. Only the key that was shown is accepted, and only while the server still shows it.
+        val asked = reload(later)
+        engine(asked).use { engine ->
+            assertFalse(engine.trustNewSteward(creds, bob, b64.encodeToString(aliceId.publicKey)))
+            bobsIdentity = identity(orgId = org).put("publicKey", b64.encodeToString(IdentityCrypto.generatePqIdentity(random = rng).publicKey))
+            assertFalse(engine.trustNewSteward(creds, bob, bobKey))
+            assertTrue(bob !in asked.pinnedStewards)
+            bobsIdentity = identity(orgId = org)
+            assertTrue(engine.trustNewSteward(creds, bob, bobKey))
+            assertFalse(engine.syncAll(creds).single().waitsForKey)
+            assertFalse(engine.colleagueKeys().single().isNew)
+        }
+        assertEquals(2L, asked.containers.getValue(notebook).keyGeneration)
+        assertEquals(setOf(alice, bob), asked.containers.getValue(notebook).authorizedStewards)
+    }
+
+    @Test
+    fun theUserIsNotAskedAboutSomebodyWhoSealedNothing() {
+        val own = 1L to wrapped(key, 1L, aliceId, aliceDevice)
+        val stranger = IdentityCrypto.generatePqIdentity(random = rng)
+        // It says it is from Bob's device, but Bob's key doesn't open it.
+        envelopes = listOf(own, 2L to wrapped(ByteArray(32).also { rng.nextBytes(it) }, 2L, stranger, bobDevice))
+        generation = 2L
+        val trust = TrustState()
+        repeat(2) { engine(trust).use { it.syncAll(creds) } }
+        assertTrue(trust.containers.getValue(notebook).newStewards.isEmpty())
+        assertTrue(bob !in trust.pinnedStewards)
+    }
+
+    @Test
+    fun aStewardWhoseIdentityWasMissingAtFirstIsAskedAboutLater() {
+        val own = 1L to wrapped(key, 1L, aliceId, aliceDevice)
+        envelopes = listOf(own, 2L to wrapped(ByteArray(32).also { rng.nextBytes(it) }, 2L, bobId, bobDevice))
+        generation = 2L
+        bobsIdentity = null
+        val trust = TrustState()
+        engine(trust).use { it.syncAll(creds) }
+        assertTrue(trust.containers.getValue(notebook).newStewards.isEmpty())
+        bobsIdentity = identity(orgId = org)
+        engine(trust).use { it.syncAll(creds) }
+        assertEquals(setOf(bob), trust.containers.getValue(notebook).newStewards.keys)
+    }
+
+    /** A record of an earlier version that names only this person and has no checksums of its keys. */
+    @Test
+    fun anOlderRecordStaysClosedToOwnersTheServerNamesLater() {
+        val stored = """{"containers":{"$notebook":{"keyGeneration":1,"sharedGeneration":1,"migratedV2":true,"stewardsEstablished":true,"authorizedStewards":["$alice"]}}}"""
+        val own = 1L to wrapped(key, 1L, aliceId, aliceDevice)
+        envelopes = listOf(own, 2L to wrapped(ByteArray(32).also { rng.nextBytes(it) }, 2L, bobId, bobDevice))
+        generation = 2L
+        val trust = TrustStateCodec.parse(stored, alice)
+        engine(trust).use { assertTrue(it.syncAll(creds).single().waitsForKey) }
+        val floor = trust.containers.getValue(notebook)
+        assertEquals(1L, floor.keyGeneration)
+        assertEquals(setOf(alice), floor.authorizedStewards)
+        assertEquals("Asked about, not trusted", setOf(bob), floor.newStewards.keys)
+        assertTrue(bob !in trust.pinnedStewards)
     }
 
     @Test
@@ -182,8 +298,8 @@ class WebNotebookTest {
             marker = objects
             pageBytes = seal(page, ContentKind.OBJECT, pagePayload(legacy))
             return engine(TrustState()).use { engine ->
-                engine.syncAll(creds)
-                engine.listAttachments(creds, notebook, page).map { engine.downloadAttachment(creds, notebook, page, it) }
+                val shown = engine.syncAll(creds).single().pages.single()
+                engine.listAttachments(creds, notebook, page, shown).map { engine.downloadAttachment(creds, notebook, page, shown, it) }
             }
         }
         val both = mapOf(FILE to sha(attachmentBytes), "$FILE/meta" to sha(sealedMeta))
@@ -194,7 +310,59 @@ class WebNotebookTest {
         assertTrue("The page was moved and lists no file", opened(objects = 0, legacy = emptyMap()).isEmpty())
         assertTrue("Listed with another checksum", opened(objects = 2, legacy = both + ("$FILE/meta" to sha(content))).isEmpty())
         assertThrows("Only the name is listed", GeneralSecurityException::class.java) { opened(objects = 2, legacy = both - FILE) }
+
+        // The page the phone opened decides, whatever copy of it the server sends afterwards.
+        marker = 0
+        pageBytes = seal(page, ContentKind.OBJECT, pagePayload(emptyMap()))
+        engine(TrustState()).use { engine ->
+            val first = engine.syncAll(creds)
+            val shown = first.single().pages.single()
+            pageBytes = sealOld("kynotes/object/v1", pagePayload(null).toByteArray())
+            assertTrue(engine.listAttachments(creds, notebook, page, shown).isEmpty())
+            assertThrows(GeneralSecurityException::class.java) { engine.downloadAttachment(creds, notebook, page, shown, FILE, 1L, null) }
+            assertTrue("A page the phone doesn't know opens none", engine.listAttachments(creds, notebook, page, null).isEmpty())
+            val again = engine.syncAll(creds, first).single().pages.single()
+            assertEquals("The list is kept through the next sync", emptyMap<String, String>(), again.legacy)
+            assertNull("Without it the older copy would count", engine.syncAll(creds).single().pages.single().legacy)
+        }
     }
+
+    @Test
+    fun aPageInTheOlderFormatIsRefusedOnceTheNotebookWasMoved() {
+        bobIsMember = false
+        envelopes = listOf(1L to wrapped(key, 1L, aliceId, aliceDevice))
+        pageBytes = sealOld("kynotes/object/v1", pagePayload(null).toByteArray())
+        marker = 0
+        engine(TrustState()).use { assertEquals("Plan", it.syncAll(creds).single().pages.single().title) }
+        marker = 2
+        engine(TrustState()).use { engine ->
+            val shown = engine.syncAll(creds).single()
+            assertTrue(shown.pages.isEmpty())
+            assertEquals(1, shown.unreadableCount)
+        }
+    }
+
+    @Test
+    fun aFailedAttachmentListIsAnErrorAndNotAnEmptyList() {
+        bobIsMember = false
+        envelopes = listOf(1L to wrapped(key, 1L, aliceId, aliceDevice))
+        engine(TrustState()).use { engine ->
+            val shown = engine.syncAll(creds).single().pages.single()
+            attachmentsFail = true
+            assertEquals(503, assertThrows(ApiException::class.java) { engine.listAttachments(creds, notebook, page, shown) }.status)
+            server.stop(0)
+            assertThrows(java.io.IOException::class.java) { engine.listAttachments(creds, notebook, page, shown) }
+        }
+    }
+
+    private fun assertNobodyIsTrusted(trust: TrustState) {
+        assertTrue(trust.pinnedStewards.isEmpty())
+        val floor = trust.containers.getValue(notebook)
+        assertFalse(floor.stewardsEstablished)
+        assertTrue(floor.authorizedStewards.isEmpty())
+    }
+
+    private fun reload(trust: TrustState) = TrustStateCodec.parse(TrustStateCodec.serialize(trust), alice)
 
     private fun engine(trust: TrustState) = NotesSyncEngine(client, alice, aliceDevice, org, aliceId, trust, rng)
 

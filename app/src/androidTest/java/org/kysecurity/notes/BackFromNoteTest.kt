@@ -7,11 +7,13 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.kysecurity.notes.storage.AuthMode
 
 /** The phone's own Back in an open note saves it and returns to the list, like the arrow. Runs in the offline demo. */
 @RunWith(AndroidJUnit4::class)
@@ -21,15 +23,17 @@ class BackFromNoteTest {
 
     @After
     fun leaveDemo() {
-        app.signInController.signOut()
+        if (app.signInController.account.value != null) app.signInController.signOut()
         app.clearDemoDrafts()
     }
 
     @Test
     fun backSavesTheNoteAndShowsTheListAgain() {
-        app.signInController.signOut()
+        // Not signOut() here: without an account it goes on in the background and would end the demo below.
+        assertNull("another test left an account behind", app.signInController.account.value)
         app.clearDemoDrafts()
         app.signInController.enterDemo()
+        assertEquals(AuthMode.DEMO, app.signInController.account.value?.authMode)
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             click(await("Welcome to ${BuildConfig.BRAND_NAME}"))
             await("Saved (v1)")
@@ -79,6 +83,8 @@ class BackFromNoteTest {
             find { shows(it, text) }?.let { return it }
             Thread.sleep(100)
         }
-        error("'$text' never appeared")
+        val shown = mutableListOf<CharSequence>()
+        find { node -> (node.text ?: node.contentDescription)?.let { shown += it }; false }
+        error("'$text' never appeared. On the screen: $shown")
     }
 }

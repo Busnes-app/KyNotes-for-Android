@@ -24,6 +24,8 @@ class DraftStore(
     private val _persistenceError = MutableStateFlow<String?>(null)
     val persistenceError: StateFlow<String?> = _persistenceError.asStateFlow()
 
+    fun current(origin: String, userId: String, key: DraftKey): PageDraft? = _drafts.value[origin to userId]?.get(key)
+
     fun restore(origin: String, userId: String, epoch: Long, persisted: Map<DraftKey, PageDraft>) {
         if (persisted.isEmpty()) return
         change(origin to userId, epoch) { PageDrafts.mergePreservingExisting(it.orEmpty(), persisted) }

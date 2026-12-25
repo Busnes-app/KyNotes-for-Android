@@ -19,6 +19,11 @@ class NoteModelTest {
         assertEquals(obj1, page.section)
         assertEquals(2, page.level)
         assertEquals(1, page.legacy?.size)
+        // No list and an unreadable one aren't the same: the second vouches for nothing.
+        assertNull((PayloadCodec.parse("""{"type":"page","body":""}""") as ObjectPayload.Page).legacy)
+        for (bad in listOf("{}", "null", "[]", "\"x\"", "7", """{"cmt_00000000000000000000000001":7}""")) {
+            assertEquals(bad, emptyMap<String, String>(), (PayloadCodec.parse("""{"type":"page","body":"","legacy":$bad}""") as ObjectPayload.Page).legacy)
+        }
 
         // Out-of-range level and bad section ID are dropped without throwing.
         val hostile = PayloadCodec.parse("""{"type":"page","title":"X","body":"Y","section":"not-an-id","order":"a0","level":9}""") as ObjectPayload.Page

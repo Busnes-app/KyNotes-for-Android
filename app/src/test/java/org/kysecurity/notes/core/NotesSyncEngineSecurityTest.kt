@@ -841,31 +841,31 @@ class NotesSyncEngineSecurityTest {
 
         val creds = SessionCredentials(origin, null, "sess", "csrf")
         NotesSyncEngine(client, aliceUserId, aliceDeviceId, orgId, aliceIdentity, TrustState(), rng).use { engine ->
-            val listed = engine.listAttachments(creds, containerId, pageId)
+            val listed = engine.listAttachments(creds, containerId, pageId, page = null)
             assertEquals(2, listed.size)
             val attA = listed.first { it.id == attAId }
             assertEquals(digestA, attA.ciphertextDigest)
 
             // Normal download succeeds and returns exact plaintext A.
-            val okBytes = engine.downloadAttachment(creds, containerId, pageId, attA)
+            val okBytes = engine.downloadAttachment(creds, containerId, pageId, null, attA)
             assertEquals("legitimate-contract-pdf", String(okBytes, StandardCharsets.UTF_8))
 
             // Malicious server substitutes attachment B's valid ciphertext (which passes AES-GCM
             // under the same container/page/gen!) for attachment A -> must fail closed on digest check.
             swapCiphertext.set(true)
             assertThrows(GeneralSecurityException::class.java) {
-                engine.downloadAttachment(creds, containerId, pageId, attA)
+                engine.downloadAttachment(creds, containerId, pageId, null, attA)
             }
             swapCiphertext.set(false)
 
             // As the web app wrote it at first: no digest in the metadata. A digest that is none is refused.
-            assertEquals("legitimate-contract-pdf", String(engine.downloadAttachment(creds, containerId, pageId, attA.copy(ciphertextDigest = null)), StandardCharsets.UTF_8))
+            assertEquals("legitimate-contract-pdf", String(engine.downloadAttachment(creds, containerId, pageId, null, attA.copy(ciphertextDigest = null)), StandardCharsets.UTF_8))
             assertThrows(GeneralSecurityException::class.java) {
-                engine.downloadAttachment(creds, containerId, pageId, attA.copy(ciphertextDigest = ""))
+                engine.downloadAttachment(creds, containerId, pageId, null, attA.copy(ciphertextDigest = ""))
             }
             // Without a digest the file still has to belong to this page.
             assertThrows(GeneralSecurityException::class.java) {
-                engine.downloadAttachment(creds, containerId, Ids.mint("obj", rng), attA.copy(ciphertextDigest = null))
+                engine.downloadAttachment(creds, containerId, Ids.mint("obj", rng), null, attA.copy(ciphertextDigest = null))
             }
         }
     }

@@ -100,6 +100,31 @@ class CanvasPageTest {
     }
 
     @Test
+    fun removingABlockLeavesTheDocumentWithTheOthersInTheirBoxes() {
+        val doc = NoteDocument.parse(raw)
+        // First the only block of the upper box, then one of three in the lower box.
+        val emptied = doc.removeAt(listOf(0))
+        assertEquals(doc.blocks.map { it.boxIndex }, emptied.blocks.map { it.boxIndex })
+        assertEquals("", emptied.blocks.first().plainText)
+        val shorter = doc.removeAt(listOf(1))
+        assertEquals(doc.blocks.filterIndexed { i, _ -> i != 1 }, shorter.blocks)
+    }
+
+    @Test
+    fun boxesAtTheSameHeightReadFromLeftToRight() {
+        fun box(id: String, x: Int, y: Int) = """{"id":"$id","x":$x,"y":$y,"blocks":[{"type":"paragraph","content":"$id"}]}"""
+        val doc = NoteDocument.parse("""{"format":"kynotes.canvas.v1","boxes":[${box("right", 300, 50)},${box("low", 0, 90)},${box("left", 20, 50)}],"strokes":[]}""")
+        assertEquals(listOf("left", "right", "low"), doc.blocks.map { it.plainText })
+    }
+
+    @Test
+    fun aPageWithMoreBoxesThanTheWebAppKeepsIsReadOnly() {
+        fun page(count: Int) = """{"format":"kynotes.canvas.v1","boxes":[${(1..count).joinToString(",") { """{"id":"b$it","blocks":[]}""" }}],"strokes":[]}"""
+        assertFalse(NoteDocument.parse(page(500)).isReadOnly)
+        assertTrue(NoteDocument.parse(page(501)).isReadOnly)
+    }
+
+    @Test
     fun aPageThatCantBeKeptWholeIsReadOnly() {
         val block = """{"type":"paragraph","content":"x"}"""
         for (boxes in listOf(

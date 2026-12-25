@@ -68,6 +68,13 @@ object PageDrafts {
             version = draft.baseVersion,
         )
 
+    /**
+     * What a save sends once it is its turn: the draft as it is by then, on the version it is based on by then.
+     * Null if there's nothing left to send because an earlier save took this draft along.
+     */
+    fun inTurn(edited: NotePage, submitted: PageDraft?, now: PageDraft?): NotePage? =
+        if (now == null && submitted != null) null else pageForSave(edited, now)
+
     fun afterSave(
         drafts: Map<DraftKey, PageDraft>,
         key: DraftKey,
