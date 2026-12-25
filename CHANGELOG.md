@@ -27,6 +27,7 @@
 - Pages from the web app can be edited. Text boxes keep their place and size, and drawings stay as they are. A page this app can't keep whole stays read-only and says so.
 - The phone's own Back in an open note saves it and returns to the list instead of closing the app.
 - Removing an attachment that is already gone on the server counts as done instead of showing an error.
+- Removing an attachment frees its storage on servers that support it. A file the page still shows isn't removed: take it out of the page first. If the page changed on another device meanwhile, the file stays and the app says so.
 - Unsent drafts are kept per account, so the last edit before a pause or an account switch is saved.
 - Krotri (`play`) operator line now reads "Krotri, built on Ky Technologies." (Krotri is a registered d/b/a; legal pages still name busnes.app LLC).
 - Settings → Colleague keys shows each colleague's fingerprint, the suite's shared v1 safety number (ky-primitives `kt.SafetyNumber`, `kynotes`) and a verified mark, with Mark as verified. A changed colleague key is now shown in a prompt instead of being ignored silently: nothing is opened from it or saved under a notebook key it sealed until you trust it, and the change clears the verified mark.

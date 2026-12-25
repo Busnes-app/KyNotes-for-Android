@@ -214,7 +214,7 @@ class RealServerTest {
                         attachment = listedByB[0],
                     )
                     assertEquals(String(sampleBytes, StandardCharsets.UTF_8), String(downloadedByB, StandardCharsets.UTF_8))
-                    engineA.deleteAttachment(credsA, recovered.serverPage.id, uploaded.id)
+                    engineA.deleteAttachment(credsA, nb.notebook.id, recovered.serverPage.id, uploaded.id)
                     assertTrue(engineB.listAttachments(credsB, nb.notebook.id, recovered.serverPage.id, recovered.serverPage).isEmpty())
 
                     // Sealed share links: Client A seals a share link, unauthenticated reader opens via

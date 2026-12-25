@@ -2018,8 +2018,35 @@ class NotesSyncEngine(
         }
     }
 
-    fun deleteAttachment(creds: SessionCredentials, pageId: String, attachmentId: String) {
-        client.deleteObjectAttachment(creds, pageId, attachmentId)
+    /**
+     * Pages made in the web app show files inside their text. The server deletes a removed file for good after a
+     * while, so the page is read again first, and the removal names the version that no longer shows the file. If
+     * that can't be told, nothing is removed.
+     */
+    fun deleteAttachment(creds: SessionCredentials, containerId: String, pageId: String, attachmentId: String) {
+        val remote = try {
+            client.readObject(creds, pageId)
+        } catch (e: ApiException) {
+            if (e.verdict == 404 || e.verdict == 410) return
+            throw e
+        }
+        val key = keyrings[containerId]?.get(remote.keyGeneration)
+            ?: openContainerRing(creds, containerId).also { keyrings[containerId] = it }[remote.keyGeneration]
+            ?: throw IOException(PAGE_NOT_READABLE)
+        val allowV1 = trust.containers[containerId]?.migratedV2 != true
+        val page = runCatching {
+            val opened = NoteCrypto.openContent(key, containerId, pageId, ContentKind.OBJECT, remote.bytes, allowV1)
+            PayloadCodec.parse(String(opened.plaintext, StandardCharsets.UTF_8)) as? ObjectPayload.Page
+        }.getOrNull() ?: throw IOException(PAGE_NOT_READABLE)
+        val waiting = pendingEdits.filter { it.containerId == containerId && it.objectId == pageId }
+            .mapNotNull { it.payload as? ObjectPayload.Page }
+        if ((waiting + page).any { attachmentId in it.body }) throw IOException(ATTACHMENT_STILL_SHOWN)
+        try {
+            client.deleteObjectAttachment(creds, pageId, attachmentId, remote.version)
+        } catch (e: ApiException) {
+            if (e.fromServer && e.code == "version_conflict") throw IOException(PAGE_CHANGED_MEANWHILE, e)
+            throw e
+        }
     }
 
     fun createShareLink(
@@ -2043,6 +2070,15 @@ class NotesSyncEngine(
 
         /** The notebook list is read again before an edit, and before an upload is finished, if the last look is older than this. */
         const val LIST_FRESH_MS = 5_000L
+
+        const val ATTACHMENT_STILL_SHOWN =
+            "The page still shows this file. Remove it from the page and sync, then remove it here."
+
+        const val PAGE_CHANGED_MEANWHILE =
+            "The page was changed on another device or has an open conflict. The file was not removed. Sync and try again."
+
+        const val PAGE_NOT_READABLE =
+            "This phone can't read the page right now. The file was not removed. Sync and try again."
 
         const val TRUST_NOT_SAVED =
             "This phone couldn't store what it knows about the notebook's keys. Edits wait here until it can."
