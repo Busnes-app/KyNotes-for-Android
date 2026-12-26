@@ -68,7 +68,7 @@ class AccessCheckJobDeviceTest {
     @Test
     fun afterAnUpdateTheCheckWaitsForWhatIsLeftAlsoInTheDemo() {
         val wipes = File(app.noBackupFilesDir, "pending_wipes.json")
-        assertFalse(wipes.exists())
+        val before = wipes.takeIf { it.exists() }?.readBytes()
         try {
             app.preferencesStore.setRemovedNotice(true)
             app.enterDemo()
@@ -79,7 +79,7 @@ class AccessCheckJobDeviceTest {
             for (i in 1..50) if (jobs.getPendingJob(AccessCheckJob.JOB_ID) == null) Thread.sleep(100)
             assertNotNull(jobs.getPendingJob(AccessCheckJob.JOB_ID))
         } finally {
-            wipes.delete()
+            if (before == null) wipes.delete() else wipes.writeBytes(before)
             app.signInController.signOut()
             app.keepAccessChecks()
         }
