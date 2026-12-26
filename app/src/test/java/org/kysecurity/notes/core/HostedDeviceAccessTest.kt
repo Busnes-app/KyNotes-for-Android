@@ -196,7 +196,7 @@ class HostedDeviceAccessTest {
         refuse(removed, removed, removed)
         assertEquals("the server needs no word of it", listOf("record dev-1", "delete"), steps.toList())
         assertNull(last.account.value)
-        assertEquals(SignInController.PHONE_REMOVED, last.error.value)
+        assertNull(last.error.value)
         refuse(removed, removed, removed)
         assertEquals("once", 2, steps.size)
     }

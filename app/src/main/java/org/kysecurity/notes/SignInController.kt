@@ -7,6 +7,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -149,7 +150,7 @@ class SignInController(
 
     /** Guards the three below it. */
     private val removalLock = Any()
-    private var removalCheckRuns = false
+    private val removalCheckRuns = MutableStateFlow(false)
     private var askAgain = false
     /** When the server last accepted this phone, and in which generation: any change of the session forgets it. */
     private var accepted: Pair<Long, Long>? = null
@@ -622,11 +623,17 @@ class SignInController(
      * may send no other request that could be refused. The keyring lifecycle does this for hosted accounts.
      */
     fun checkRemoval() {
-        if (_account.value?.pairedPhoneToken() == null) return
-        val recent = synchronized(removalLock) {
-            accepted?.let { (session, at) -> session == sessionGeneration && elapsedMs() - at in 0 until REMOVAL_CHECK_EVERY_MS } ?: false
-        }
-        if (!recent) startRemovalCheck(refused = false)
+        if (isRemovalCheckDue()) startRemovalCheck(refused = false)
+    }
+
+    /** From any thread: this is a paired phone, and the server hasn't accepted it for 15 minutes. */
+    fun isRemovalCheckDue(): Boolean = _account.value?.pairedPhoneToken() != null && synchronized(removalLock) {
+        accepted?.let { (session, at) -> session != sessionGeneration || elapsedMs() - at !in 0 until REMOVAL_CHECK_EVERY_MS } ?: true
+    }
+
+    /** Until no check runs, and the answer of one that ran was acted on. */
+    suspend fun awaitRemovalCheck() {
+        removalCheckRuns.first { !it }
     }
 
     private fun pairedPhoneRefused(rejection: AuthenticatedRejection) {
@@ -643,11 +650,11 @@ class SignInController(
     /** One check at a time. A refusal that arrives during one is followed by another, for the account of that moment. */
     private fun startRemovalCheck(refused: Boolean) {
         synchronized(removalLock) {
-            if (removalCheckRuns) {
+            if (removalCheckRuns.value) {
                 askAgain = askAgain || refused
                 return
             }
-            removalCheckRuns = true
+            removalCheckRuns.value = true
         }
         scope.launch(ioDispatcher) {
             do {
@@ -655,7 +662,7 @@ class SignInController(
                 val again = synchronized(removalLock) {
                     askAgain.also {
                         askAgain = false
-                        removalCheckRuns = it
+                        removalCheckRuns.value = it
                     }
                 }
             } while (again)
@@ -683,7 +690,8 @@ class SignInController(
             endedLocked()
             endings
         }
-        tellIfStillEnded(ending, if (finishWipes()) PHONE_REMOVED else wipeProblem(KeyringLifecycle.WIPE_UNFINISHED))
+        // Why the account is gone is told by the app: it must still be there after a restart (PreferencesStore.removedNotice).
+        if (!finishWipes()) tellIfStillEnded(ending, wipeProblem(KeyringLifecycle.WIPE_UNFINISHED))
     }
 
     /** Says how the last account ended, unless somebody has signed in since. A second tap on "Sign out" doesn't matter. */
@@ -704,7 +712,6 @@ class SignInController(
         private const val REMOVAL_CHECK_EVERY_MS = 15 * 60 * 1000L
         const val SIGN_IN_INTERRUPTED = "This sign-in was interrupted. Try again."
         const val SIGN_OUT_FIRST = "Another account is signed in. Sign out first."
-        const val PHONE_REMOVED = "Your account no longer exists or was disabled, so its notes were deleted from this phone."
         const val SAVED_UNREADABLE = "This phone holds an account that can't be opened right now. Try again, or remove its data first."
         const val STILL_UNREADABLE = "The account still can't be opened. Nothing was deleted."
         const val REMOVE_NOT_SAVED = "The data could not be removed. Nothing was deleted. Try again."

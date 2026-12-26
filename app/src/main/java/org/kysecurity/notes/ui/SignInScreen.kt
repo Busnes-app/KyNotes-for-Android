@@ -78,6 +78,8 @@ fun SignInScreen(
     onDismissKeyringState: () -> Unit = {},
     signOutNotice: SignOutNotice? = null,
     onDismissSignOutNotice: () -> Unit = {},
+    removedNotice: Boolean = false,
+    onDismissRemovedNotice: () -> Unit = {},
     savedUnreadable: Boolean = false,
     savedKeyLost: Boolean = false,
     onRetryUnreadable: () -> Unit = {},
@@ -151,6 +153,7 @@ fun SignInScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (removedNotice) RemovedNoticeCard(onDismissRemovedNotice)
                 signOutNotice?.let { SignOutNoticeCard(it, onDismissSignOutNotice) }
                 if (savedUnreadable) {
                     UnreadableAccountCard(savedKeyLost, busy, errorMessage, onRetryUnreadable, onRemoveUnreadable)
@@ -732,6 +735,17 @@ internal fun SignOutNoticeCard(notice: SignOutNotice, onDismiss: () -> Unit) {
             if (notice.gaveUp) {
                 TextButton(onClick = onDismiss) { Text(stringResource(R.string.signout_ok)) }
             }
+        }
+    }
+}
+
+/** Why the account that was here is gone; the app may have erased it while nobody was looking. */
+@Composable
+internal fun RemovedNoticeCard(onDismiss: () -> Unit) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.removed_notice), style = MaterialTheme.typography.bodyMedium)
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.signout_ok)) }
         }
     }
 }

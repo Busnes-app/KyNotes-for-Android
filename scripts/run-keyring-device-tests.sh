@@ -66,7 +66,7 @@ sh "$ready" windows
 # 5) Run the keyring lock-gate and Keystore device suites (APKs already assembled above).
 #    They take under a minute in CI; Gradle would wait forever for a frozen emulator.
 with_limit "${DEVICE_TEST_LIMIT:-600}" ./gradlew --no-daemon "$@" "connected${variant}DebugAndroidTest" \
-  -Pandroid.testInstrumentationRunnerArguments.class=org.kysecurity.notes.KeyringLockGateInstrumentedTest,org.kysecurity.notes.KeyringDeviceProofTest,org.kysecurity.notes.UnreadableAccountTest,org.kysecurity.notes.BackFromNoteTest,org.kysecurity.notes.NewColleagueQuestionTest
+  -Pandroid.testInstrumentationRunnerArguments.class=org.kysecurity.notes.KeyringLockGateInstrumentedTest,org.kysecurity.notes.KeyringDeviceProofTest,org.kysecurity.notes.UnreadableAccountTest,org.kysecurity.notes.BackFromNoteTest,org.kysecurity.notes.NewColleagueQuestionTest,org.kysecurity.notes.AccessCheckJobDeviceTest,org.kysecurity.notes.ui.ReturnCoverDeviceTest
 
 # 6) Confirm the emulator stayed unlocked throughout the entire test run.
 adb shell dumpsys trust </dev/null | grep 'deviceLocked=0' > /dev/null

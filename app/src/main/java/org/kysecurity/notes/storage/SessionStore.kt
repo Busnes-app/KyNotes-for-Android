@@ -1,6 +1,9 @@
 package org.kysecurity.notes.storage
 
 import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONException
 import org.json.JSONObject
 import org.kysecurity.notes.BuildConfig
@@ -249,6 +252,16 @@ class PreferencesStore(context: Context) {
         prefs.edit().putBoolean(KEY_KEYRING_REQUIRE_LOCK, required).apply()
     }
 
+    private val _removedNotice = MutableStateFlow(prefs.getBoolean(KEY_REMOVED_NOTICE, false))
+    /** The server removed the account of this phone, and nobody has signed in or read that since. Names no account. */
+    val removedNotice: StateFlow<Boolean> = _removedNotice.asStateFlow()
+
+    fun setRemovedNotice(shown: Boolean) {
+        if (_removedNotice.value == shown) return
+        _removedNotice.value = shown
+        prefs.edit().putBoolean(KEY_REMOVED_NOTICE, shown).apply()
+    }
+
     /** Origins seen in keyring mode; only ever added to. */
     val keyringOrigins = object : KeyringOriginMemory {
         override fun isKeyring(origin: String): Boolean {
@@ -268,6 +281,7 @@ class PreferencesStore(context: Context) {
 
     companion object {
         private const val KEY_KEYRING_ORIGINS = "keyring_origins"
+        private const val KEY_REMOVED_NOTICE = "removed_notice"
         private const val KEY_THEME_PAIR = "theme_pair"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_RAIL_RIGHT = "rail_on_right"
