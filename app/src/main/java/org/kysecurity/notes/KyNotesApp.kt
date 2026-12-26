@@ -9,6 +9,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import org.kysecurity.notes.core.AccountWiper
 import org.kysecurity.notes.core.AuthApi
@@ -180,6 +181,28 @@ class KyNotesApp : Application() {
         subkeyVault = vault
         startWith(stored)
         owedSignOuts.retry()
+        appScope.launch { starts.collectLatest { signInController.account.collect { keepAccessChecks() } } }
+    }
+
+    /** Has [AccessCheckJob] wait while it is needed, and forgets it otherwise. */
+    fun keepAccessChecks() = AccessCheckJob.keep(this) {
+        needsAccessChecks(signInController.account.value, unreadable = { sessionStore.unreadable }, recorded = { wiper.recorded })
+    }
+
+    /** The demo is a new start: why an earlier account is gone has been read by then. */
+    fun enterDemo() {
+        signInController.enterDemo()
+        if (signInController.account.value?.authMode == AuthMode.DEMO) preferencesStore.setRemovedNotice(false)
+    }
+
+    /** Whether the account on this phone is shown on a confirmation older than 15 minutes. */
+    fun isAccessCheckDue(): Boolean = keyring.isCheckDue() || signInController.isRemovalCheckDue()
+
+    /** Asks the server whether this phone still has access, and returns once the answer was acted on. The caller sets a limit. */
+    suspend fun confirmAccess() {
+        keyring.confirmAccess()
+        signInController.checkRemoval()
+        signInController.awaitRemovalCheck()
     }
 
     /** [stored] is what [SessionStore.load] just returned: null with a saved session there means it couldn't be opened. */
@@ -270,7 +293,10 @@ class KyNotesApp : Application() {
             authApi = authApi,
             loadSession = { restored },
             startedUnreadable = unreadable,
-            saveSession = { sessionStore.save(it) },
+            saveSession = {
+                sessionStore.save(it)
+                preferencesStore.setRemovedNotice(false)
+            },
             clearSession = {
                 ordinary.clear()
                 sessionStore.clear()
@@ -284,6 +310,7 @@ class KyNotesApp : Application() {
             },
             recordRemoval = { account ->
                 recordWipe(account)
+                preferencesStore.setRemovedNotice(true)
                 workspaceCoordinator.invalidate()
                 ordinary.clear()
             },
@@ -352,7 +379,10 @@ class KyNotesApp : Application() {
             if (shown != stored) signInController.publishHostedAccount(stored)
         }
 
-        override fun saveSignIn(session: HostedSession, save: () -> Unit) = signInController.saveHostedSignIn(session, save)
+        override fun saveSignIn(session: HostedSession, save: () -> Unit) {
+            signInController.saveHostedSignIn(session, save)
+            preferencesStore.setRemovedNotice(false)
+        }
 
         private fun accountOf(session: HostedSession): StoredAccount? = signInController.account.value
             ?.takeIf { it.hostedKeyring && it.toHostedSession().identity == session.identity }
@@ -406,7 +436,10 @@ class KyNotesApp : Application() {
 
         override fun recordSignOut(session: HostedSession) = recordSignOut(accountOf(session) ?: session.toStoredAccount())
 
-        override fun recordWipe(session: HostedSession) = recordWipe(accountOf(session) ?: session.toStoredAccount())
+        override fun recordWipe(session: HostedSession) {
+            recordWipe(accountOf(session) ?: session.toStoredAccount())
+            preferencesStore.setRemovedNotice(true)
+        }
 
         override fun finishWipes(eraseSubkey: () -> Boolean): Boolean = wiper.finish(eraseSubkey)
 

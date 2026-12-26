@@ -109,6 +109,9 @@ class KeyringLockGateInstrumentedTest {
     private var nativeKeyringPk: String = ""
     private val nativeState = "native-state-forged-test"
 
+    private var originsBefore: Set<String>? = null
+    private val uiPrefs get() = app.getSharedPreferences("kynotes_ui_prefs", android.content.Context.MODE_PRIVATE)
+
     @Before
     fun setUp() {
         app = ApplicationProvider.getApplicationContext()
@@ -121,6 +124,10 @@ class KeyringLockGateInstrumentedTest {
         httpsServer = srv
         val ss = srv.serverSocket
         testOrigin = srv.origin
+        // Hosted origins are remembered for good, and a later test's server can get an earlier one's port.
+        originsBefore = uiPrefs.getStringSet(KEYRING_ORIGINS, null)?.toSet()
+        assertTrue(uiPrefs.edit().remove(KEYRING_ORIGINS).commit())
+        assertFalse(app.preferencesStore.keyringOrigins.isKeyring(testOrigin))
         serverRunning.set(true)
         serverThread = Thread {
             while (serverRunning.get()) {
@@ -238,6 +245,7 @@ class KeyringLockGateInstrumentedTest {
         serverThread?.join(1_000)
         harnessBackup?.let { app.restoreTestHarness(it) }
         harnessBackup = null
+        uiPrefs.edit().putStringSet(KEYRING_ORIGINS, originsBefore).commit()
         app.noteCache.clear(testOrigin, "usr-gate")
         app.keyringIdentityCache.clear(testOrigin, "usr-gate")
         app.keyringIdentityCache.clear(testOrigin, "usr-previous")
@@ -942,3 +950,5 @@ class KeyringLockGateInstrumentedTest {
     private fun allSemantics(node: SemanticsNode): List<SemanticsNode> =
         listOf(node) + node.children.flatMap { allSemantics(it) }
 }
+
+private const val KEYRING_ORIGINS = "keyring_origins"

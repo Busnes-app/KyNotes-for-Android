@@ -129,6 +129,7 @@
     <string name="keyring_link_handling_disabled_body">Enable \"Open supported links\" for %1$s in Android app settings so %2$s can return sign-in securely, then tap Try again.</string>
     <string name="signout_pending">You are signed out and your data is deleted from this phone. %1$s hasn\'t confirmed that this phone\'s access has ended. The app keeps asking while it is open.</string>
     <string name="signout_gave_up">%1$s never confirmed that this phone\'s access has ended. Open your account in the browser and remove this phone there.</string>
+    <string name="removed_notice">This phone no longer has access to the account, so its notes, drafts and keys are deleted from it. If that\'s a mistake, ask your administrator, then sign in again.</string>
     <string name="signout_server">The server</string>
     <string name="signout_ok">OK</string>
     <string name="keyring_open_link_settings">Open app link settings</string>

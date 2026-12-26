@@ -22,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -30,6 +31,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -37,7 +39,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import org.kysecurity.notes.core.DemoColleagueKeys
 import org.kysecurity.notes.core.SsoConfig
 import org.kysecurity.notes.core.keyring.BrowserAllowList
@@ -54,6 +58,8 @@ import org.kysecurity.notes.ui.AppShell
 import org.kysecurity.notes.ui.KeyringLockScreen
 import org.kysecurity.notes.ui.KyNotesTheme
 import org.kysecurity.notes.ui.LiveColleagueKeys
+import org.kysecurity.notes.ui.LocalReturnCover
+import org.kysecurity.notes.ui.ReturnCover
 import org.kysecurity.notes.ui.SettingsScreen
 import org.kysecurity.notes.ui.SignInScreen
 import org.kysecurity.notes.ui.SignOutDialog
@@ -61,7 +67,13 @@ import org.kysecurity.notes.ui.SignOutDialog
 private const val ACCESS_CHECK_EVERY_MS = 15 * 60 * 1000L
 private const val TIME_CHECK_EVERY_MS = 30 * 1000L
 
+/** How long the notes stay covered on a return while the server doesn't answer. */
+private const val COVER_LIMIT_MS = 3_000L
+
 class MainActivity : ComponentActivity() {
+    private val cover = ReturnCover(this)
+    private var returns by mutableIntStateOf(0)
+
     private var scannedPairUri by mutableStateOf<String?>(null)
 
     private val qrLauncher = registerForActivityResult(ScanContract()) { result ->
@@ -81,7 +93,7 @@ class MainActivity : ComponentActivity() {
 
         val app = application as KyNotesApp
         if (BuildConfig.ALLOW_SCREENSHOTS && savedInstanceState == null && intent.getBooleanExtra("demo_mode", false)) {
-            app.signInController.enterDemo()
+            app.enterDemo()
         }
         var themeSelection by mutableStateOf(app.preferencesStore.themeSelection())
         var railOnRight by mutableStateOf(app.preferencesStore.railOnRight())
@@ -90,13 +102,14 @@ class MainActivity : ComponentActivity() {
         var syncRequest by mutableIntStateOf(0)
 
         setContent {
-            KyNotesTheme(selection = themeSelection) {
+            CompositionLocalProvider(LocalReturnCover provides cover) { KyNotesTheme(selection = themeSelection) {
                 app.starts.collectAsState().value // takes the controllers below anew once they are replaced
                 val active = app.signInController.account.collectAsState().value
                 val allDrafts by app.drafts.drafts.collectAsState()
                 val draftPersistenceError by app.drafts.persistenceError.collectAsState()
                 val pageDrafts = active?.let { allDrafts[it.origin to it.userId] }.orEmpty()
                 val signOutNotice by app.owedSignOuts.notice.collectAsState()
+                val removedNotice by app.preferencesStore.removedNotice.collectAsState()
                 val signInBusy by app.signInController.busy.collectAsState()
                 val signInError by app.signInController.error.collectAsState()
                 val awaitingSsoPair by app.signInController.awaitingSsoPair.collectAsState()
@@ -164,7 +177,22 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Asks again while access is paused, and for a paired phone.
+                // Notes shown on an old confirmation wait for a new one. Only an answer ends that early.
+                LaunchedEffect(returns) {
+                    if (app.isAccessCheckDue()) {
+                        withTimeoutOrNull(COVER_LIMIT_MS) {
+                            app.confirmAccess()
+                            if (app.isAccessCheckDue()) awaitCancellation()
+                        }
+                    }
+                    if (cover.isUp) {
+                        // What the answer changed is drawn first, so the notes never show in between.
+                        repeat(2) { withFrameNanos { } }
+                        cover.lift()
+                    }
+                }
+
+                // Asks again while the app stays open.
                 LaunchedEffect(app.keyring) {
                     while (true) {
                         delay(ACCESS_CHECK_EVERY_MS)
@@ -192,11 +220,13 @@ class MainActivity : ComponentActivity() {
                             app.signInController.submitManualPairing(raw)
                         },
                         onEnterDemo = {
-                            app.signInController.enterDemo()
+                            app.enterDemo()
                         },
                         keyringState = keyringState,
                         signOutNotice = signOutNotice,
                         onDismissSignOutNotice = { app.owedSignOuts.dismiss() },
+                        removedNotice = removedNotice,
+                        onDismissRemovedNotice = { app.preferencesStore.setRemovedNotice(false) },
                         savedUnreadable = savedUnreadable,
                         savedKeyLost = savedKeyLost,
                         onRetryUnreadable = { app.signInController.retryUnreadable() },
@@ -466,13 +496,15 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-            }
+            } }
         }
     }
 
     override fun onStart() {
         super.onStart()
         (application as? KyNotesApp)?.let {
+            if (it.isAccessCheckDue()) cover.put()
+            returns++
             it.setActiveActivity(this)
             it.owedSignOuts.retry()
             it.signInController.checkRemoval()

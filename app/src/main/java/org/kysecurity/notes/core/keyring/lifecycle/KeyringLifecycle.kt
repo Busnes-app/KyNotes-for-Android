@@ -88,6 +88,7 @@ class KeyringLifecycle(
 
     // ---- Actor-confined state: touched only inside step(). ----
     private var epoch = 0L
+    @Volatile
     private var session: HostedSession? = restored
     private var published = false
     private var fence: WriteFence? = null
@@ -105,6 +106,7 @@ class KeyringLifecycle(
     private var verifying: HostedSession? = null
 
     /** The lock on screen is a pause, so a newer success may open it again. */
+    @Volatile
     private var held = false
 
     /** [RequestOrder] of the newest refusal and success of [session]. */
@@ -117,6 +119,9 @@ class KeyringLifecycle(
     private var unsavedPause = false
     private var probeJob: Job? = null
 
+    /** Waiting in [confirmAccess] until nothing is being asked any more. */
+    private val confirmations = mutableListOf<CompletableDeferred<Unit>>()
+
     /** Starts the actor. Call once, after everything [app] uses is assigned. */
     fun start() {
         scope.launch(actorDispatcher) {
@@ -128,6 +133,10 @@ class KeyringLifecycle(
                 } catch (e: Exception) {
                     runCatching { dispose(event) }
                     runCatching { fail(e.message ?: "Unexpected keyring error.", lastOrigin()) }
+                }
+                if (!probing) {
+                    confirmations.forEach { it.complete(Unit) }
+                    confirmations.clear()
                 }
             }
         }
@@ -201,8 +210,24 @@ class KeyringLifecycle(
         post(Event.Succeeded(SessionIdentity(KeyringOriginPolicy.normalizeOrigin(origin), token), order))
     }
 
-    /** Asks the server again if access is paused or the grace period is over, and retries unfinished wipes. */
+    /** Asks the server again if access is paused or its last success is older than [CONFIRM_EVERY_MS], and retries unfinished wipes. */
     fun checkAccess() = post(Event.CheckAccess)
+
+    /**
+     * [checkAccess], but asks at once even between two tries, and returns only when the answer was acted
+     * on: by then the account is confirmed, paused or erased. Takes minutes in an outage; the caller sets a limit.
+     */
+    suspend fun confirmAccess() {
+        val done = CompletableDeferred<Unit>()
+        post(Event.Confirm(done))
+        done.await()
+    }
+
+    /** From any thread: a hosted account is open, or may open, on a confirmation older than [CONFIRM_EVERY_MS]. */
+    fun isCheckDue(): Boolean {
+        val s = session ?: return false
+        return !held && !s.paused && _state.value !is KeyringUiState.AwaitingBrowser && !s.verified.within(CONFIRM_EVERY_MS)
+    }
 
     /** For an open screen, often: closes it once the grace period is over. Until then, and while access is paused, nothing is asked. */
     fun checkTime() = post(Event.CheckTime)
@@ -266,6 +291,10 @@ class KeyringLifecycle(
             is Event.Succeeded -> succeeded(event)
             is Event.Checked -> checked(event)
             Event.CheckAccess -> checkAccessNow()
+            is Event.Confirm -> {
+                confirmations += event.done
+                checkAccessNow(restart = true)
+            }
             Event.CheckTime -> if (closeIfOverdue()) probe(checkNotNull(session), restart = true)
             Event.Refresh -> refresh()
             is Event.Profile -> profileFetched(event)
@@ -796,7 +825,7 @@ class KeyringLifecycle(
         if (!storedSuccess.within(STORE_SUCCESS_EVERY_MS)) save(next)
     }
 
-    private fun checkAccessNow() {
+    private fun checkAccessNow(restart: Boolean = false) {
         val s = session
         if (s == null) {
             val waiting = (_state.value as? KeyringUiState.Locked)?.reason in setOf(WIPE_UNFINISHED, WIPES_UNREADABLE)
@@ -804,7 +833,10 @@ class KeyringLifecycle(
             return
         }
         closeIfOverdue()
-        if (held) probe(s, restart = true)
+        when {
+            held -> probe(s, restart = true)
+            !s.verified.within(CONFIRM_EVERY_MS) -> probe(s, restart)
+        }
     }
 
     /** True when it closed the session. Before the server is asked: the retries take minutes, and the confirmation has run out now. */
@@ -1193,6 +1225,7 @@ class KeyringLifecycle(
         class Succeeded(val identity: SessionIdentity, val order: Long) : Event()
         class Checked(val identity: SessionIdentity, val order: Long, val check: SessionCheck, val last: Boolean) : Event()
         data object CheckAccess : Event()
+        class Confirm(val done: CompletableDeferred<Unit>) : Event()
         data object CheckTime : Event()
         data object Refresh : Event()
         class Profile(val identity: SessionIdentity, val profile: KeyringProfile) : Event()
@@ -1219,6 +1252,9 @@ class KeyringLifecycle(
 
         /** How long access survives without any success from the server. */
         const val ACCESS_GRACE_MS = 24 * 60 * 60 * 1000L
+
+        /** The server is asked again once its last success is older than this: a removed phone must hear of it. */
+        const val CONFIRM_EVERY_MS = 15 * 60 * 1000L
         private const val STORE_SUCCESS_EVERY_MS = 5 * 60 * 1000L
         private const val PROBE_RETRY_MS = 30_000L
         private const val PROBE_ATTEMPTS = 6

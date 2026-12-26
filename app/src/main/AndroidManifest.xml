@@ -5,6 +5,10 @@
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- For the hourly access check (AccessCheckJob): it waits for a network, and is kept after a restart of the phone.
+         Android refuses the job without them. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Only the pairing scanner needs the camera, and pairing is not offered (PAIRING_OFFERED in build.gradle.kts). -->
     <uses-permission android:name="android.permission.CAMERA" tools:node="remove" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -72,6 +76,20 @@
                     android:path="/auth/android/callback" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".AccessCheckJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- Starts the app after an update, so the hourly access check waits although nobody opens it. -->
+        <receiver
+            android:name=".UpdatedReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!-- zxing's CaptureActivity attributes; FLAG_SECURE is set in code. -->
         <activity

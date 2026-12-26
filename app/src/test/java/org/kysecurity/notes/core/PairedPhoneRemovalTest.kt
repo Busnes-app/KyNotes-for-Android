@@ -6,6 +6,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -64,11 +66,13 @@ class PairedPhoneRemovalTest {
     private val data by lazy { tmp.newFolder("data") }
     private val lists by lazy { tmp.newFolder("lists") }
     private var stuck = false
+    private var stuckUser: String? = null
+    private var removedNotice = false
     private var now = 0L
     private val wiper by lazy {
         AccountWiper(File(lists, "pending_wipes.json")) { t ->
             coordinator.invalidateForWipe(t.origin to t.userId) // as the app does
-            !stuck && deleteFully(dataOf(t.userId))
+            !stuck && t.userId != stuckUser && deleteFully(dataOf(t.userId))
         }
     }
     private var full = false
@@ -146,7 +150,10 @@ class PairedPhoneRemovalTest {
             clearSession = { if (full) dataOf("").delete() },
             oweSignOut = { owedSignOuts().add(OwedSignOut(it.origin, it.pin, it.deviceId, it.deviceSecret)) },
             recordSignOut = ::record,
-            recordRemoval = ::record,
+            recordRemoval = {
+                record(it)
+                removedNotice = true
+            },
             finishWipes = { wiper.finish { false } },
             wipesUnreadable = { wiper.unreadable },
             advertisesKeyring = { _, _ -> mode() },
@@ -165,7 +172,8 @@ class PairedPhoneRemovalTest {
         assertNull(c.account.value)
         assertFalse(dataOf("").exists())
         assertEquals(emptyList<WipeTarget>(), wiper.recorded)
-        assertEquals(SignInController.PHONE_REMOVED, c.error.value)
+        assertNull(c.error.value)
+        assertTrue("kept for the sign-in screen, also after a restart", removedNotice)
     }
 
     private fun assertKept(c: SignInController) {
@@ -202,6 +210,38 @@ class PairedPhoneRemovalTest {
         now += 1
         c.checkRemoval()
         assertErased(c)
+    }
+
+    @Test
+    fun aCheckIsDueForAPairedPhoneOnly() = runBlocking {
+        serverSays(Answer(200, "[]"))
+        val c = controller()
+        assertFalse("accepted just now", c.isRemovalCheckDue())
+        now += 15 * 60_000
+        assertTrue(c.isRemovalCheckDue())
+        serverSays(removed)
+        c.checkRemoval()
+        withTimeout(10_000) { c.awaitRemovalCheck() }
+        assertErased(c)
+        assertFalse(c.isRemovalCheckDue())
+        assertFalse(controller(account = null).isRemovalCheckDue())
+        assertFalse(controller(phone().copy(authMode = AuthMode.SESSION)).isRemovalCheckDue())
+    }
+
+    @Test
+    fun neitherAnotherAccountsWipeNorAnOwedSignOutDelaysTheErase() {
+        // Both of an earlier account: its files can't be deleted, and its server can't be reached.
+        stuckUser = "usr-earlier"
+        dataOf("usr-earlier").writeText("in the way")
+        wiper.record(WipeTarget(origin, "usr-earlier", "dev-0", false))
+        owedSignOuts().add(OwedSignOut(origin, null, "dev-0", "sec-0"))
+        serverSays(removed)
+        val c = controller()
+        assertNull(c.account.value)
+        assertFalse(dataOf("").exists())
+        assertEquals("only the other one is still owed", listOf("usr-earlier"), wiper.recorded.orEmpty().map { it.userId })
+        assertTrue(owedFile.exists())
+        assertTrue(removedNotice)
     }
 
     @Test

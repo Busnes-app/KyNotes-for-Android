@@ -11,6 +11,7 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -507,7 +508,7 @@ class KeyringLifecycleTest {
         lc.checkAccess()
         advanceUntilIdle()
         assertEquals(KeyringUiState.Ready(2), lc.state.value)
-        assertEquals(0, server.checkCalls)
+        assertTrue("asked, but nobody answered", server.checkCalls > 0)
 
         nowMs += 1
         lc.checkAccess()
@@ -525,6 +526,72 @@ class KeyringLifecycleTest {
         advanceUntilIdle()
         assertEquals(KeyringUiState.Ready(2), relaunch.state.value)
         assertEquals(Fx.at(nowMs), app.persisted!!.verified)
+    }
+
+    @Test
+    fun aHealthyAccountIsAskedAboutAgainOnlyAfterItsConfirmationIsOld() = runTest {
+        vault.seed()
+        server.check = SessionCheck.VALID
+        val lc = lifecycle(restored = Fx.session("tok-0"))
+        lc.unlock()
+        advanceUntilIdle()
+        assertFalse(lc.isCheckDue())
+        server.checkCalls = 0
+        nowMs += KeyringLifecycle.CONFIRM_EVERY_MS - 1
+        lc.confirmAccess()
+        assertEquals(0, server.checkCalls)
+
+        nowMs += 1
+        assertTrue(lc.isCheckDue())
+        lc.confirmAccess()
+        assertEquals(1, server.checkCalls)
+        assertFalse(lc.isCheckDue())
+        assertEquals(KeyringUiState.Ready(2), lc.state.value)
+
+        // A clock that went back, or a restarted phone, proves nothing: it asks.
+        phone = PhoneTime(elapsedMs = 1, boot = Fx.at(nowMs).boot + 1, wallMs = nowMs)
+        assertTrue(lc.isCheckDue())
+    }
+
+    @Test
+    fun confirmingReturnsOnceTheAnswerWasActedOn() = runTest {
+        for (answer in listOf(SessionCheck.REVOKED, SessionCheck.EXPIRED, SessionCheck.TRANSIENT_ERROR)) {
+            vault.seed()
+            server.check = SessionCheck.VALID
+            val lc = lifecycle(restored = Fx.session("tok-0"))
+            lc.unlock()
+            advanceUntilIdle()
+            nowMs += KeyringLifecycle.CONFIRM_EVERY_MS
+            server.check = answer
+            app.wipedStores.clear()
+            val gate = CompletableDeferred<Unit>().also { server.checkGate = it }
+            val waits = launch { lc.confirmAccess() }
+            runCurrent()
+            assertTrue("no answer yet", waits.isActive)
+            gate.complete(Unit)
+            waits.join()
+            assertEquals(answer.name, if (answer == SessionCheck.REVOKED) 1 else 0, app.wipedStores.size)
+            when (answer) {
+                SessionCheck.REVOKED -> assertFalse("nobody is left to ask about", lc.isCheckDue())
+                SessionCheck.EXPIRED -> {
+                    assertTrue(lc.state.value is KeyringUiState.Locked)
+                    assertFalse("paused: nothing is shown", lc.isCheckDue())
+                }
+                else -> {
+                    assertEquals(KeyringUiState.Ready(2), lc.state.value)
+                    assertTrue(lc.isCheckDue())
+                }
+            }
+            server.checkGate = null
+        }
+    }
+
+    @Test
+    fun confirmingWithoutAnAccountReturnsAtOnce() = runTest {
+        val lc = lifecycle(restored = null)
+        assertFalse(lc.isCheckDue())
+        lc.confirmAccess()
+        assertEquals(0, server.checkCalls)
     }
 
     @Test

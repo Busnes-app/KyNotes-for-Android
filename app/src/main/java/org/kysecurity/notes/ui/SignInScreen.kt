@@ -15,7 +15,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -78,6 +77,8 @@ fun SignInScreen(
     onDismissKeyringState: () -> Unit = {},
     signOutNotice: SignOutNotice? = null,
     onDismissSignOutNotice: () -> Unit = {},
+    removedNotice: Boolean = false,
+    onDismissRemovedNotice: () -> Unit = {},
     savedUnreadable: Boolean = false,
     savedKeyLost: Boolean = false,
     onRetryUnreadable: () -> Unit = {},
@@ -151,6 +152,7 @@ fun SignInScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (removedNotice) RemovedNoticeCard(onDismissRemovedNotice)
                 signOutNotice?.let { SignOutNoticeCard(it, onDismissSignOutNotice) }
                 if (savedUnreadable) {
                     UnreadableAccountCard(savedKeyLost, busy, errorMessage, onRetryUnreadable, onRemoveUnreadable)
@@ -736,6 +738,17 @@ internal fun SignOutNoticeCard(notice: SignOutNotice, onDismiss: () -> Unit) {
     }
 }
 
+/** Why the account that was here is gone; the app may have erased it while nobody was looking. */
+@Composable
+internal fun RemovedNoticeCard(onDismiss: () -> Unit) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.removed_notice), style = MaterialTheme.typography.bodyMedium)
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.signout_ok)) }
+        }
+    }
+}
+
 /** In place of every way to sign in: whose data this phone holds is not known, and nothing deletes it unasked. */
 @Composable
 internal fun UnreadableAccountCard(lost: Boolean, busy: Boolean, error: String?, onRetry: () -> Unit, onRemove: () -> Unit) {
@@ -759,7 +772,7 @@ internal fun UnreadableAccountCard(lost: Boolean, busy: Boolean, error: String?,
         }
     }
     if (asking) {
-        AlertDialog(
+        AppDialog(
             onDismissRequest = { asking = false },
             title = { Text(stringResource(R.string.unreadable_confirm_title)) },
             text = { Text(stringResource(R.string.unreadable_confirm_body)) },
@@ -776,7 +789,7 @@ internal fun UnreadableAccountCard(lost: Boolean, busy: Boolean, error: String?,
 /** Asks before a sign-out deletes the account's data. */
 @Composable
 internal fun SignOutDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(
+    AppDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.signout_confirm_title)) },
         text = { Text(stringResource(R.string.signout_confirm_body)) },
