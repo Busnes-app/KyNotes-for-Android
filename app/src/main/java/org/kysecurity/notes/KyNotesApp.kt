@@ -184,16 +184,15 @@ class KyNotesApp : Application() {
         appScope.launch { starts.collectLatest { signInController.account.collect { keepAccessChecks() } } }
     }
 
-    /**
-     * Whether something on this phone may have to be erased while nobody opens the app: an account the
-     * server can remove, one that can't be opened now, or a wipe that isn't finished.
-     */
-    fun keepAccessChecks() {
-        val account = signInController.account.value
-        AccessCheckJob.keep(
-            this,
-            wanted = account?.isRemovable() ?: (sessionStore.unreadable || !wiper.recorded.isNullOrEmpty()),
-        )
+    /** Has [AccessCheckJob] wait while it is needed, and forgets it otherwise. */
+    fun keepAccessChecks() = AccessCheckJob.keep(this) {
+        needsAccessChecks(signInController.account.value, unreadable = { sessionStore.unreadable }, recorded = { wiper.recorded })
+    }
+
+    /** The demo is a new start: why an earlier account is gone has been read by then. */
+    fun enterDemo() {
+        signInController.enterDemo()
+        if (signInController.account.value?.authMode == AuthMode.DEMO) preferencesStore.setRemovedNotice(false)
     }
 
     /** Whether the account on this phone is shown on a confirmation older than 15 minutes. */

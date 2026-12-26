@@ -110,6 +110,13 @@ class SourceRulesTest {
     }
 
     /** What stands before each `{` around [at], from the inside out. */
+    /** Only a dialog that knows the cover waits for it (ReturnCover). */
+    @Test
+    fun everyDialogWaitsForTheCover() {
+        val window = Regex("""\b(AlertDialog|Dialog|Popup|DropdownMenu|ModalBottomSheet)\(""")
+        assertEquals(listOf("ReturnCover.kt"), sources.filter { window.containsMatchIn(it.readText()) }.map { it.name })
+    }
+
     private fun enclosingCalls(text: String, at: Int): List<String> {
         val found = mutableListOf<String>()
         var depth = 0

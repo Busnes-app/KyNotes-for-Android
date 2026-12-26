@@ -22,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -57,6 +58,7 @@ import org.kysecurity.notes.ui.AppShell
 import org.kysecurity.notes.ui.KeyringLockScreen
 import org.kysecurity.notes.ui.KyNotesTheme
 import org.kysecurity.notes.ui.LiveColleagueKeys
+import org.kysecurity.notes.ui.LocalReturnCover
 import org.kysecurity.notes.ui.ReturnCover
 import org.kysecurity.notes.ui.SettingsScreen
 import org.kysecurity.notes.ui.SignInScreen
@@ -91,7 +93,7 @@ class MainActivity : ComponentActivity() {
 
         val app = application as KyNotesApp
         if (BuildConfig.ALLOW_SCREENSHOTS && savedInstanceState == null && intent.getBooleanExtra("demo_mode", false)) {
-            app.signInController.enterDemo()
+            app.enterDemo()
         }
         var themeSelection by mutableStateOf(app.preferencesStore.themeSelection())
         var railOnRight by mutableStateOf(app.preferencesStore.railOnRight())
@@ -100,7 +102,7 @@ class MainActivity : ComponentActivity() {
         var syncRequest by mutableIntStateOf(0)
 
         setContent {
-            KyNotesTheme(selection = themeSelection) {
+            CompositionLocalProvider(LocalReturnCover provides cover) { KyNotesTheme(selection = themeSelection) {
                 app.starts.collectAsState().value // takes the controllers below anew once they are replaced
                 val active = app.signInController.account.collectAsState().value
                 val allDrafts by app.drafts.drafts.collectAsState()
@@ -218,7 +220,7 @@ class MainActivity : ComponentActivity() {
                             app.signInController.submitManualPairing(raw)
                         },
                         onEnterDemo = {
-                            app.signInController.enterDemo()
+                            app.enterDemo()
                         },
                         keyringState = keyringState,
                         signOutNotice = signOutNotice,
@@ -494,7 +496,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-            }
+            } }
         }
     }
 

@@ -29,7 +29,6 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -677,7 +676,7 @@ fun AppShell(
 
     createdShareLink?.let { link ->
         val copiedMsg = stringResource(R.string.notes_share_copied)
-        AlertDialog(
+        AppDialog(
             onDismissRequest = { createdShareLink = null },
             title = { Text(stringResource(R.string.notes_share_dialog_title)) },
             text = {
@@ -731,7 +730,7 @@ fun AppShell(
     val activeAttachmentContainerId = attachmentContainerId
     val activeAttachmentPageId = attachmentPageId
     if (activeAttachmentContainerId != null && activeAttachmentPageId != null) {
-        AlertDialog(
+        AppDialog(
             onDismissRequest = {
                 attachmentContainerId = null
                 attachmentPageId = null

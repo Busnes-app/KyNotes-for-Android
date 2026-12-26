@@ -15,7 +15,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -773,7 +772,7 @@ internal fun UnreadableAccountCard(lost: Boolean, busy: Boolean, error: String?,
         }
     }
     if (asking) {
-        AlertDialog(
+        AppDialog(
             onDismissRequest = { asking = false },
             title = { Text(stringResource(R.string.unreadable_confirm_title)) },
             text = { Text(stringResource(R.string.unreadable_confirm_body)) },
@@ -790,7 +789,7 @@ internal fun UnreadableAccountCard(lost: Boolean, busy: Boolean, error: String?,
 /** Asks before a sign-out deletes the account's data. */
 @Composable
 internal fun SignOutDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(
+    AppDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.signout_confirm_title)) },
         text = { Text(stringResource(R.string.signout_confirm_body)) },

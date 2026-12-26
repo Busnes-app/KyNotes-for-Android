@@ -82,6 +82,15 @@
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
 
+        <!-- Starts the app after an update, so the hourly access check waits although nobody opens it. -->
+        <receiver
+            android:name=".UpdatedReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <!-- zxing's CaptureActivity attributes; FLAG_SECURE is set in code. -->
         <activity
             android:name=".SecureCaptureActivity"
