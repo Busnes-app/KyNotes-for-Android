@@ -22,7 +22,7 @@ Root owns the Gradle build, brand × channel flavors, security policy, CI workfl
 
 ## Local Contracts
 
-- **Package ID:** `org.kysecurity.notes` (never change; shared by all four variants).
+- **Package ID:** `org.kysecurity.notes` (never change; shared by all four variants). The one exception is the `staging` build type, `org.kysecurity.notes.github.staging`, which is never released.
 - **Flavor dimensions (`brand` × `channel`):**
   - `brand`: `krotri` (default; from `app/brand-build-krotri.json`: `Krotri Notes`, launcher label `Notes`, `Krotri Account`, Heather Light/Dark and Krotri adaptive/monochrome/mipmap launcher icons in `app/src/krotri/res/`, round icon override in `app/src/krotri/AndroidManifest.xml`, Play Store 512×512 icon and 1024×500 feature graphic in `store/play/en-US/images/`, operator line `"Krotri, built on Ky Technologies."`) and `ky` (from `app/brand-build.json`: `KyNotes`, launcher label `KyNotes`, `KyIdentity`, Busnes Light/Dark and Ky launcher icons in `app/src/main/res/`, operator line `"Built on Ky Technologies."`).
   - `channel`: `play` (default), `github`, `fdroid`.
