@@ -162,6 +162,11 @@ for form in phone tablet; do
     sleep 2
   done
   adb -s "$serial" logcat -G 8M || true
+  if [ "$form" = phone ]; then
+    # Play takes phone pictures of 1080x1920, but none that is more than twice as tall as wide.
+    adb -s "$serial" shell wm size 1080x1920 || fail "could not set the screen size"
+    adb -s "$serial" shell wm density 420 || fail "could not set the screen density"
+  fi
   adb -s "$serial" shell settings put global window_animation_scale 0
   adb -s "$serial" shell settings put global transition_animation_scale 0
   adb -s "$serial" shell settings put global animator_duration_scale 0
