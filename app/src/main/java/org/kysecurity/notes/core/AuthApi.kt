@@ -153,11 +153,13 @@ class ApiException(
 ) : IOException(message) {
     /**
      * The status to act on. An answer that is not the server's own is an outage, and so is a paused
-     * organization or person: neither ever drops or moves an edit.
+     * organization or person: neither ever drops or moves an edit. A request the server gave up waiting
+     * for (408, slow network) says nothing about the edit either, so it is tried again.
      */
     val verdict: Int get() = when {
         !fromServer -> 502
         status == 403 && code == "org_not_active" -> 503
+        status == 408 -> 503
         else -> status
     }
 }

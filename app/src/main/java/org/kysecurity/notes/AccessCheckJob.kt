@@ -77,7 +77,10 @@ class AccessCheckJob : JobService() {
     }
 }
 
-/** After an update nothing else may start the app, and a version without the check had none waiting. */
+/**
+ * After an update nothing else may start the app, and a version without the check had none waiting.
+ * Not exported, and only the system can send MY_PACKAGE_REPLACED.
+ */
 class UpdatedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
