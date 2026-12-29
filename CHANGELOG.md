@@ -11,6 +11,7 @@
 - A sync that is under way sends nothing more once you sign out or the phone is removed.
 - If a sign-in fails after the server has already accepted it, the app ends that access again. For a paired phone or a hosted account it keeps trying until the server confirms.
 - Signing out also ends this phone's own access on the server. The copy on this phone is deleted whatever the server answers, also offline. If the phone's storage is too full to note the sign-out, nothing is deleted, you stay signed in and the app says so. If the server can't be reached, the app keeps asking for up to 90 days and says so on the sign-in screen.
+- When a slow connection makes the server give up waiting for an edit, the edit stays queued and is sent again.
 - An edit the server can't take now, because it is too large, storage is full or the organization is paused, stays queued with the reason shown. It no longer holds up the other edits and the sync.
 - When a notebook's key changes and the new key isn't on this phone yet, the app says so. You can still read the notebook, and edits wait on the phone until the key arrives. The other notebooks keep syncing. The notebook's name also opens while it is still under the previous key.
 - Hosted accounts show no share button: the server makes share links only in the browser. Self-hosted servers and the demo keep it.

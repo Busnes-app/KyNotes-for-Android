@@ -444,14 +444,16 @@ class HostedDeviceAccessTest {
                 assertTrue(flush.rejectedEdits.isEmpty())
                 assertTrue("${flush.keptBack}", !flush.keptBack.isNullOrBlank())
             }
-            // Paused: nothing is moved out of the queue, and the rest isn't tried.
-            queued(e, identity, first, second)
-            answers["PUT /api/v1/objects/$first"] = refusal(403, "org_not_active")
-            asked.clear()
-            assertEquals(0, e.flushPendingEditsDetailed(creds).flushedCount)
-            assertEquals(setOf(first, second), e.pendingEditsSnapshot().map { it.objectId }.toSet())
-            assertTrue(e.rejectedEditsSnapshot().isEmpty())
-            assertTrue("PUT /api/v1/objects/$second" !in lines())
+            // Paused, or the network was too slow for the server: nothing is moved out of the queue, and the rest isn't tried.
+            for (wait in listOf(refusal(403, "org_not_active"), refusal(408, "request_timeout"))) {
+                queued(e, identity, first, second)
+                answers["PUT /api/v1/objects/$first"] = wait
+                asked.clear()
+                assertEquals(0, e.flushPendingEditsDetailed(creds).flushedCount)
+                assertEquals(setOf(first, second), e.pendingEditsSnapshot().map { it.objectId }.toSet())
+                assertTrue(e.rejectedEditsSnapshot().isEmpty())
+                assertTrue("PUT /api/v1/objects/$second" !in lines())
+            }
         }
     }
 }
