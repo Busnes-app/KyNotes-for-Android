@@ -46,7 +46,7 @@ Requires JDK 25 and Android SDK API 36 (`compileSdk = 36.1`, `minSdk = 31`, `tar
 
 ## Versions and Release Notes
 
-Current development version: `0.1.0` (`versionCode = 1`, pre-release). See [CHANGELOG.md](CHANGELOG.md) and [docs/src/releases.md](docs/src/releases.md) for current changes and release requirements.
+Current development version: `0.1.1` (`versionCode = 2`, pre-release). See [CHANGELOG.md](CHANGELOG.md) and [docs/src/releases.md](docs/src/releases.md) for current changes and release requirements.
 
 ## Contributing
 
